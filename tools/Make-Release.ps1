@@ -280,9 +280,26 @@ foreach ($file in $stagedFiles) {
 }
 
 # --- 5. The release ZIP ---------------------------------------------------------
+# Entries are written one by one with '/' separators (the ZIP standard):
+# ZipFile.CreateFromDirectory on Windows PowerShell 5.1 (.NET Framework) writes
+# '\', which Linux and SteamOS unzip tools turn into files named
+# "GoldenEye 007\resources\..." instead of folders.
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory($stageRoot, $zipPath,
-    [System.IO.Compression.CompressionLevel]::Optimal, $true)
+$baseName = Split-Path -Leaf $stageRoot
+$stageFull = (Resolve-Path -LiteralPath $stageRoot).Path.TrimEnd('\')
+$zipStream = [System.IO.File]::Open($zipPath, [System.IO.FileMode]::CreateNew)
+$archive = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    foreach ($file in (Get-ChildItem -LiteralPath $stageFull -Recurse -File -Force | Sort-Object FullName)) {
+        $relative = $file.FullName.Substring($stageFull.Length + 1).Replace('\', '/')
+        [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName,
+            "$baseName/$relative", [System.IO.Compression.CompressionLevel]::Optimal)
+    }
+} finally {
+    $archive.Dispose()
+    $zipStream.Dispose()
+}
 
 $releaseSize = ($stagedFiles | Measure-Object -Property Length -Sum).Sum
 $zip = Get-Item -LiteralPath $zipPath
