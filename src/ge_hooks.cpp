@@ -3655,12 +3655,22 @@ void ge_capture_presenter_output(const std::string& raw_name) {
     REXLOG_WARN("GE capture {}: no presenter output to capture", name);
     return;
   }
+#if defined(_WIN32)
   wchar_t exe[MAX_PATH];
-  std::wstring dir(exe, exe + GetModuleFileNameW(nullptr, exe, MAX_PATH));
-  dir = dir.substr(0, dir.find_last_of(L"\\/")) + L"\\screenshots";
-  CreateDirectoryW(dir.c_str(), nullptr);
-  const std::wstring path = dir + L"\\" + std::wstring(name.begin(), name.end()) + L".bmp";
+  const std::filesystem::path exe_path(std::wstring(exe, exe + GetModuleFileNameW(nullptr, exe, MAX_PATH)));
+#else
+  std::error_code ec;
+  const std::filesystem::path exe_path = std::filesystem::read_symlink("/proc/self/exe", ec);
+#endif
+  const std::filesystem::path dir = exe_path.parent_path() / "screenshots";
+  std::error_code dir_ec;
+  std::filesystem::create_directories(dir, dir_ec);
+  const std::filesystem::path path = dir / (name + ".bmp");
+#if defined(_WIN32)
   FILE* f = _wfopen(path.c_str(), L"wb");
+#else
+  FILE* f = std::fopen(path.c_str(), "wb");
+#endif
   if (f) {
     const uint32_t w = image.width, h = image.height, line = (w * 3 + 3) & ~3u, size = line * h;
     uint8_t hd[54] = {'B', 'M'};
@@ -3680,8 +3690,7 @@ void ge_capture_presenter_output(const std::string& raw_name) {
     }
     std::fclose(f);
   }
-  REXLOG_INFO("GE capture {} {}x{}: {}", f ? "saved" : "FAILED", image.width, image.height,
-              std::string(path.begin(), path.end()));
+  REXLOG_INFO("GE capture {} {}x{}: {}", f ? "saved" : "FAILED", image.width, image.height, path.string());
 }
 
 void ge_script_read_new_lines() {
