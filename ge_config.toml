@@ -883,6 +883,13 @@ registers = ["r1", "r18", "f0", "f11"]
 address = 0x820BB488
 name = "ge_pad_look_hold_pitch"
 registers = ["r11"]
+# Weapon Sway off (issue #26): not aiming and not locked on by Auto-Aim, the
+# point the aim point and gun drift toward (f1/f2, from the turn speed) is put
+# back to the centre before `bl 0x820a47d8` (ge_gun_sway_target in ge_hooks.cpp).
+[[midasm_hook]]
+address = 0x820BBB98
+name = "ge_gun_sway_target"
+registers = ["f1", "f2"]
 # Door windows and camera lenses take bullets the N64 way (issue #24): the hit
 # test passes the model node that was hit, a broken window is not hit any more
 # (see ge_obj_hit_part in ge_hit_fixes.cpp); the third window hit breaks the

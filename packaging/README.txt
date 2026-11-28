@@ -86,12 +86,17 @@ Help & Options on the main menu holds the PC settings:
                      letting go, and a small deadzone of your choosing.
                      Also response (linear, smooth, fine centre), look
                      speed, up/down speed, precise aim speed, deadzone and
-                     outer deadzone. Works for every pad in split-screen;
-                     up/down inversion stays each player's Look Up/Down
-                     option. Control styles that look up/down with the
-                     move stick keep the original controls.
+                     outer deadzone, Weapon Sway (below). Works for every
+                     pad in split-screen; up/down inversion stays each
+                     player's Look Up/Down option. Control styles that
+                     look up/down with the move stick keep the original
+                     controls.
   Keyboard & Mouse   mouse look, sensitivity, precise aim sensitivity,
-                     invert look, key bindings
+                     invert look, Weapon Sway, key bindings. Weapon Sway
+                     on (the original feel) lets the gun drift as you
+                     turn, and shots go where it points, not always to
+                     the centre of the screen; off keeps both centred
+                     when not aiming (same setting on Gamepad Look).
   Video Settings     windowed or fullscreen, window size (up to 3840x2160),
                      screen ratio (4:3, 16:9 or 21:9; the window sizes
                      offered follow it), V-Sync, render scale (1x =

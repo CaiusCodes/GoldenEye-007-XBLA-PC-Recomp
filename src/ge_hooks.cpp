@@ -1622,7 +1622,13 @@ REXCVAR_DEFINE_DOUBLE(ge_menu_sensitivity, 1.0, "Input",
                       "Mouse sensitivity in menus").range(0.05, 20.0);
 REXCVAR_DEFINE_DOUBLE(ge_aim_turn_distance, 0.4, "Input",
                       "Crosshair travel in aim-mode before the camera turns [0-1]").range(0.0, 1.0);
-REXCVAR_DEFINE_BOOL(ge_gun_sway, true, "Input", "Gun sway as the camera turns");
+// Weapon Sway (Keyboard & Mouse and Gamepad Look pages). On (the game's own
+// feel): turning drifts the gun AND the aim point shots go to, so a fixed
+// centre crosshair is not where shots land while turning. Off (issue #26): both
+// stay centred when not aiming (mouse: ge_mouse_camera; controller:
+// ge_gun_sway_target).
+REXCVAR_DEFINE_BOOL(ge_gun_sway, true, "Input",
+                    "Weapon sway: turning drifts the gun and where shots go (off = always centred)");
 
 REXCVAR_DEFINE_DOUBLE(ge_mouse_sens, 1.0, "Input", "Mouse look sensitivity").range(0.05, 20.0);
 REXCVAR_DEFINE_INT32(ge_window_width, 1280, "Video", "Window width in windowed mode");
@@ -3154,6 +3160,20 @@ void ge_pad_look_hold_pitch(PPCRegister& r11) {
   if (player && player == r11.u32) ST32(base, player + 524u, 0);
 }
 
+// Weapon Sway off (issue #26, ge_gun_sway). Not aiming, the end of the same
+// update hands sub_820A47D8 a point for the aim point (player+4264, where shots
+// go) and the gun (+4284) to drift toward: the player's turn speed (+600 left/
+// right, +620 up/down, from the look stick) scaled, unless Auto-Aim has locked
+// on. Shots then went off the centre of the screen while turning. At 0x820BBB98
+// (the call on the not-locked path) the point is put back to the centre, so
+// the aim point and gun stay centred; Auto-Aim's own path and aim mode are left
+// alone. The mouse's sway is ge_mouse_camera's (same cvar).
+void ge_gun_sway_target(PPCRegister& f1, PPCRegister& f2) {
+  if (REXCVAR_GET(ge_gun_sway)) return;
+  f1.f64 = 0.0;
+  f2.f64 = 0.0;
+}
+
 
 // ---------------------------------------------------------------------------
 // 100% completion (Setup extra, ge_unlock_all). The save data inside the
@@ -3591,6 +3611,7 @@ int g_test_aim = 0;  // test pipe: "AIM=n" holds aim (left trigger) for n polls
 bool g_test_kill_other = false;
 bool g_test_die = false;  // test pipe: "DIE" kills this PC's player (ge_view_turn_begin)
 int g_test_fire = 0;  // test pipe: "FIRE=n" pulls the right trigger n times (12 polls each)
+int g_test_mouse_dx = 0, g_test_mouse_dy = 0, g_test_mouse_polls = 0;  // test pipe: "MOUSE=dx,dy,polls"
 
 struct GeScriptPress {
   uint16_t buttons = 0;
@@ -3690,6 +3711,12 @@ void ge_script_read_new_lines() {
           g_test_fire = std::atoi(word.c_str() + 5) * 12;
           continue;
         }
+        if (word.rfind("MOUSE=", 0) == 0) {  // test: raw mouse motion dx,dy a poll for n polls
+          int n = 1;
+          if (std::sscanf(word.c_str() + 6, "%d,%d,%d", &g_test_mouse_dx, &g_test_mouse_dy, &n) >= 2)
+            g_test_mouse_polls = std::clamp(n, 1, 6000);
+          continue;
+        }
         if (word.rfind("AIM=", 0) == 0) {  // test: hold aim (left trigger) for n polls
           g_test_aim = std::atoi(word.c_str() + 4);
           continue;
@@ -3745,6 +3772,11 @@ void ge_script_read_new_lines() {
 
 void ge_script_apply(uint8_t* base) {
   ge_script_read_new_lines();
+  if (g_test_mouse_polls > 0) {  // consumed by ge_mouse_camera at the next poll
+    --g_test_mouse_polls;
+    g_mouse_dx.fetch_add(g_test_mouse_dx, std::memory_order_relaxed);
+    g_mouse_dy.fetch_add(g_test_mouse_dy, std::memory_order_relaxed);
+  }
   for (GeExtraPad& pad : g_extra_pads) {  // the same hold / gap rhythm as pad 1
     if (pad.phase > 0) {
       if (--pad.phase == 0) pad.phase = -8;

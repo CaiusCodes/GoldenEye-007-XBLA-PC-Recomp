@@ -262,8 +262,10 @@ void DrawFps(float W, float H) {
   dl->AddText(font, size, pos, IM_COL32(236, 222, 180, 255), line);
 }
 
-// Show Crosshair: a small white dot at the centre of the picture (where shots
-// go when not aiming), with a faint dark edge so it shows on snow and sky.
+// Show Crosshair: a small white dot at the centre of the picture, with a faint
+// dark edge so it shows on snow and sky. Shots go there when not aiming only
+// while the gun is not swaying: with Weapon Sway on (ge_gun_sway), turning
+// drifts the aim point off the centre (issue #26).
 void DrawCenterDot(float W, float H) {
   if (!ge::CenterDotVisible()) return;
   ImDrawList* dl = ImGui::GetForegroundDrawList();

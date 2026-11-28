@@ -598,6 +598,10 @@ std::vector<Row> BuildPage(Page page) {
       rows.push_back(Row{RowKind::Toggle, "Mouse Look:", "ge_mouselook_enable"});
       AddSlider(rows, "Mouse Sensitivity:", "ge_mouse_sens", 0.1f, 5.0f, 0.05f);
       AddSlider(rows, "Precise Aim Sensitivity:", "ge_aim_sens", 0.1f, 1.5f, 0.05f);
+      // Weapon Sway (ge_hooks.cpp, issue #26): off keeps the gun and where shots
+      // go centred while turning. One setting for mouse and controller; it is
+      // on the Gamepad Look page too.
+      rows.push_back(Row{RowKind::Toggle, "Weapon Sway:", "ge_gun_sway"});
       rows.push_back(Row{RowKind::Toggle, "Keyboard Controls:", "ge_keyboard_enable"});
       AddAction(rows, "Key Bindings: Movement", [] { g_page = Page::Bindings1; });
       AddAction(rows, "Key Bindings: Buttons", [] { g_page = Page::Bindings2; });
@@ -626,6 +630,7 @@ std::vector<Row> BuildPage(Page page) {
       AddSlider(rows, "Precise Aim Speed:", "ge_pad_aim_sens", 0.1f, 1.5f, 0.05f);
       AddSlider(rows, "Deadzone:", "ge_pad_deadzone", 0.0f, 0.5f, 0.01f);
       AddSlider(rows, "Outer Deadzone:", "ge_pad_outer_deadzone", 0.0f, 0.3f, 0.01f);
+      rows.push_back(Row{RowKind::Toggle, "Weapon Sway:", "ge_gun_sway"});  // = Keyboard & Mouse's
       AddAction(rows, "Done", [] { g_leave_page = true; });
       break;
     }
