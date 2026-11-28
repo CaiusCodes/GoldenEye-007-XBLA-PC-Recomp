@@ -3641,6 +3641,49 @@ int g_script_phase = 0;  // >0 holding, <0 gap
 GeScriptPress g_script_current;
 std::chrono::steady_clock::time_point g_script_last_read{};
 
+// Test pipe "CAPTURE=<name>": the SDK presenter's latest guest output (what is
+// on screen before scaling and the PC menus; either renderer, after the native
+// renderer's hand-off to the presenter) -> <exe>\screenshots\<name>.bmp.
+void ge_capture_presenter_output(const std::string& raw_name) {
+  std::string name;
+  for (char c : raw_name) name += (std::isalnum(uint8_t(c)) || c == '-' || c == '_') ? c : '_';
+  auto* ks = rex::system::kernel_state();
+  auto* gs = ks && ks->emulator() ? ks->emulator()->graphics_system() : nullptr;
+  rex::ui::Presenter* presenter = gs ? gs->presenter() : nullptr;
+  rex::ui::RawImage image;
+  if (!presenter || !presenter->CaptureGuestOutput(image) || !image.width || !image.height) {
+    REXLOG_WARN("GE capture {}: no presenter output to capture", name);
+    return;
+  }
+  wchar_t exe[MAX_PATH];
+  std::wstring dir(exe, exe + GetModuleFileNameW(nullptr, exe, MAX_PATH));
+  dir = dir.substr(0, dir.find_last_of(L"\\/")) + L"\\screenshots";
+  CreateDirectoryW(dir.c_str(), nullptr);
+  const std::wstring path = dir + L"\\" + std::wstring(name.begin(), name.end()) + L".bmp";
+  FILE* f = _wfopen(path.c_str(), L"wb");
+  if (f) {
+    const uint32_t w = image.width, h = image.height, line = (w * 3 + 3) & ~3u, size = line * h;
+    uint8_t hd[54] = {'B', 'M'};
+    auto put = [&](int at, uint32_t v) { std::memcpy(hd + at, &v, 4); };
+    put(2, 54 + size); put(10, 54); put(14, 40); put(18, w); put(22, uint32_t(-int32_t(h)));
+    hd[26] = 1; hd[28] = 24; put(34, size);
+    std::fwrite(hd, 1, 54, f);
+    std::vector<uint8_t> out(line, 0);
+    for (uint32_t y = 0; y < h; ++y) {
+      const uint8_t* src = image.data.data() + size_t(y) * image.stride;  // R8 G8 B8 X8
+      for (uint32_t x = 0; x < w; ++x) {
+        out[x * 3 + 0] = src[x * 4 + 2];
+        out[x * 3 + 1] = src[x * 4 + 1];
+        out[x * 3 + 2] = src[x * 4 + 0];
+      }
+      std::fwrite(out.data(), 1, line, f);
+    }
+    std::fclose(f);
+  }
+  REXLOG_INFO("GE capture {} {}x{}: {}", f ? "saved" : "FAILED", image.width, image.height,
+              std::string(path.begin(), path.end()));
+}
+
 void ge_script_read_new_lines() {
   const std::string path = REXCVAR_GET(ge_debug_input_file);
   if (path.empty()) return;
@@ -3723,6 +3766,10 @@ void ge_script_read_new_lines() {
         }
         if (word == "WHEELUP" || word == "WHEELDOWN") {  // test: one wheel notch
           (word == "WHEELUP" ? g_wheel_up_queue : g_wheel_down_queue).fetch_add(1);
+          continue;
+        }
+        if (word.rfind("CAPTURE=", 0) == 0) {  // test: the presenter's guest output -> screenshots\<name>.bmp
+          ge_capture_presenter_output(word.substr(8));
           continue;
         }
         if (word.rfind("CVAR=", 0) == 0) {  // test: CVAR=name=value sets a setting mid-run
