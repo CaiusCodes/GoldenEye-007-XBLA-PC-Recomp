@@ -49,6 +49,9 @@ void InstallCrashLog();
 // The native renderer's Texture Filtering (anisotropic_override; ge_native_gpu.cpp).
 void SetNativeAnisotropy(int value);
 int NativeAnisotropy();
+// Wine/Proton, and the native renderer's API this run (ge_native_gpu.cpp).
+bool RunningUnderWine();
+bool NativeUsesVulkan();
 // The release launcher's path (empty in a dev build), and "Run Setup Again":
 // open its setup window and end the game.
 std::wstring LauncherPath();
@@ -235,7 +238,7 @@ class GeApp : public rex::ReXApp {
         rex::cvar::RegisterFlag(std::move(flag));
       }
       // Vulkan: SPIR-V shaders and the SDK's Vulkan presenter (ge_native_vk_out.cpp).
-      const bool vulkan = REXCVAR_GET(gpu_native_api) == "vulkan";
+      const bool vulkan = ge::NativeUsesVulkan();  // "vulkan", or "auto" under Wine/Proton
       ge::native_shaders::SetSpirv(vulkan);
       using PresenterApi = rex::ui::PresenterGraphicsSystem::Api;
       const PresenterApi api = vulkan ? PresenterApi::kVulkan : PresenterApi::kD3D12;

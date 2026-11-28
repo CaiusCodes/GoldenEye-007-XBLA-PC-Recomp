@@ -58,6 +58,8 @@
 #include "ge_version_rc.h"  // GE_VERSION_STR, from VERSION
 
 namespace ge {
+bool RunningUnderWine();   // ge_native_gpu.cpp
+bool NativeUsesVulkan();   // ge_native_gpu.cpp: the native renderer's API this run
 void SetRebindCapturing(bool v);  // ge_hooks.cpp: swallow pad input while capturing
 std::string TakeWheelNotch();      // ge_hooks.cpp: "WheelUp"/"WheelDown" since last call
 void ApplyPlayerName(const std::string& name);  // ge_hooks.cpp
@@ -1784,7 +1786,9 @@ void LogSessionHeader() {
               GetB("fullscreen") ? "fullscreen, window" : "windowed", GetS("ge_window_width"),
               GetS("ge_window_height"));
   REXLOG_INFO("Settings: renderer {}, render scale {} ({}x), V-Sync {}, mouse look {}",
-              g_renderer_active == 1 ? "native (graphics API " + GetS("gpu_native_api") + ")"
+              g_renderer_active == 1 ? std::string("native (graphics API ") +
+                                           (NativeUsesVulkan() ? "Vulkan" : "Direct3D 12") + ", gpu_native_api " +
+                                           GetS("gpu_native_api") + (RunningUnderWine() ? ", Wine/Proton)" : ")")
                                      : "classic (graphics API " + GetS("gpu") + ")",
               GetS("ge_render_scale"), g_render_scale_active, GetS("vsync"),
               GetS("ge_mouselook_enable"));

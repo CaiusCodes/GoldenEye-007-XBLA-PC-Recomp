@@ -59,6 +59,11 @@ void PersistSettings();
 std::atomic<int> g_native_aniso{3};
 void SetNativeAnisotropy(int value) { g_native_aniso.store(value, std::memory_order_relaxed); }
 int NativeAnisotropy() { return g_native_aniso.load(std::memory_order_relaxed); }
+// Wine / Proton (SteamOS, Steam Deck, CachyOS...): its ntdll exports wine_get_version.
+bool RunningUnderWine() {
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  return ntdll && GetProcAddress(ntdll, "wine_get_version");
+}
 // True while the game draws a player who has no view on this PC (another PC's
 // player in a LAN match; ge_hooks.cpp ge_view_turn_begin). The game places that
 // view off screen, where the 360 clips it; here its draws are dropped.
@@ -170,6 +175,17 @@ REXCVAR_DEFINE_INT32(gpu_native_frame_stats, 0, "GPU",
                      "Log guest frame times (Swap to Swap) every this many frames, native or Xenos (0 = off)");
 REXCVAR_DEFINE_INT32(gpu_native_debug_clear, 0, "GPU",
                      "Native renderer test: clear to this 0xRRGGBB instead of the game's colour (0 = off)");
+
+namespace ge {
+// The native renderer's graphics API this run: gpu_native_api "vulkan", or
+// "auto" under Wine/Proton. There Direct3D 12 is vkd3d-proton over Vulkan, which
+// drew 16x16 stale/black tiles on AMD RDNA 4 (issue #25); Vulkan goes straight
+// to the driver. "auto" on Windows stays Direct3D 12 (Vulkan if that fails).
+bool NativeUsesVulkan() {
+  const std::string api = REXCVAR_GET(gpu_native_api);
+  return api == "vulkan" || (api == "auto" && RunningUnderWine());
+}
+}  // namespace ge
 
 HWND g_game_hwnd_for_resize();  // ge_hooks.cpp
 
@@ -1615,7 +1631,9 @@ bool ensure_device() {
     ID3D12Debug* dbg = nullptr;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) { dbg->EnableDebugLayer(); dbg->Release(); }
   }
-  g_vulkan = REXCVAR_GET(gpu_native_api) == "vulkan";
+  g_vulkan = ge::NativeUsesVulkan();
+  REXKRNL_INFO("GENATIVE graphics API: {} (gpu_native_api {}{})", g_vulkan ? "Vulkan" : "Direct3D 12",
+               REXCVAR_GET(gpu_native_api), ge::RunningUnderWine() ? ", running under Wine/Proton" : "");
   if (!g_vulkan) {
     g.api = CreateD3D12Interface();
     if (g.api) g.device = g.api->createDevice(sdk_adapter_name());
