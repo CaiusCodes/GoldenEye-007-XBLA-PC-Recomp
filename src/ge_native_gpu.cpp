@@ -175,6 +175,9 @@ REXCVAR_DEFINE_INT32(gpu_native_frame_stats, 0, "GPU",
                      "Log guest frame times (Swap to Swap) every this many frames, native or Xenos (0 = off)");
 REXCVAR_DEFINE_INT32(gpu_native_debug_clear, 0, "GPU",
                      "Native renderer test: clear to this 0xRRGGBB instead of the game's colour (0 = off)");
+REXCVAR_DEFINE_STRING(gpu_native_screenshot, "", "GPU",
+                      "Native renderer test: save the next picture the game shows to <exe>\\screenshots\\<name>.bmp "
+                      "(then cleared). The test pipe sets it with CVAR=gpu_native_screenshot=<name>");
 
 namespace ge {
 // The native renderer's graphics API this run: gpu_native_api "vulkan", or
@@ -3984,6 +3987,112 @@ constexpr uint32_t kFrontEndStage = 90u;
 constexpr int kWarmFrames = 2;
 constexpr uint32_t kWarmMinDraws = 100;  // a level scene, not a loading picture
 
+// Test screenshots (gpu_native_screenshot): the picture Swap was given (the
+// game's final 1280x720-times-scale image, before the presenter scales it and
+// draws the PC menus) is copied to a readback buffer in this frame's command
+// list, then written as a 24-bit BMP once the frame's fence passes. Works on
+// D3D12 and Vulkan, under Wine/Proton too, where desktop screenshots from a
+// remote shell are refused.
+struct ScreenshotJob {
+  std::unique_ptr<RenderBuffer> buffer;
+  uint64_t bytes = 0;
+  std::string name;
+  uint32_t w = 0, h = 0, row = 0;  // row = texels per buffer row (256-byte aligned)
+  bool pending = false;
+} g_shot;
+
+void screenshot_record() {
+  const std::string name = REXCVAR_GET(gpu_native_screenshot);
+  if (name.empty() || g_shot.pending) return;
+  const auto front = g.resolved.find(g.front_buffer);
+  if (front == g.resolved.end() || !front->second.texture) return;  // try again next frame
+  rex::cvar::SetFlagByName("gpu_native_screenshot", "");
+  g_shot.name.clear();
+  for (char c : name)  // a file name only
+    g_shot.name += (std::isalnum(uint8_t(c)) || c == '-' || c == '_') ? c : '_';
+  g_shot.w = g_scene_w;
+  g_shot.h = g_scene_h;
+  g_shot.row = (g_shot.w + 63) & ~63u;
+  const uint64_t bytes = uint64_t(g_shot.row) * g_shot.h * 4;
+  if (!g_shot.buffer || g_shot.bytes != bytes) {
+    g_shot.buffer = g.device->createBuffer(RenderBufferDesc::ReadbackBuffer(bytes));
+    g_shot.bytes = bytes;
+  }
+  RenderTexture* src = front->second.texture.get();
+  g.cmd->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(src, RenderTextureLayout::COPY_SOURCE));
+  // Texture -> buffer straight through the API: Plume's copyTextureRegion only
+  // copies buffer -> texture (on D3D12 it reads the destination as a texture).
+  if (g_vulkan) {
+    VkBufferImageCopy region{};
+    region.bufferRowLength = g_shot.row;
+    region.bufferImageHeight = g_shot.h;
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1;
+    region.imageExtent = {g_shot.w, g_shot.h, 1};
+    VkCommandBuffer cb = static_cast<VulkanCommandList*>(g.cmd)->vk;
+    vkCmdCopyImageToBuffer(cb, static_cast<VulkanTexture*>(src)->vk, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           static_cast<VulkanBuffer*>(g_shot.buffer.get())->vk, 1, &region);
+    VkMemoryBarrier to_host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0,
+                         nullptr);
+  } else {
+    D3D12_TEXTURE_COPY_LOCATION dst{}, from{};
+    dst.pResource = static_cast<D3D12Buffer*>(g_shot.buffer.get())->d3d;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint.Footprint = {DXGI_FORMAT_B8G8R8A8_UNORM, g_shot.w, g_shot.h, 1, g_shot.row * 4};
+    from.pResource = static_cast<D3D12Texture*>(src)->d3d;
+    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    from.SubresourceIndex = 0;
+    static_cast<D3D12CommandList*>(g.cmd)->d3d->CopyTextureRegion(&dst, 0, 0, 0, &from, nullptr);
+  }
+  g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(src, RenderTextureLayout::SHADER_READ));
+  g_shot.pending = true;
+}
+
+// After the frame is submitted: waits for it (once) and writes the file.
+void screenshot_write() {
+  if (!g_shot.pending) return;
+  g_shot.pending = false;
+  if (g_vulkan) {
+    // Wait without resetting: Plume's Vulkan wait resets the fence, which the
+    // presenter hand-off worker (present_to_presenter_vk) and the next use of
+    // this slot still wait for.
+    VkFence fence = static_cast<VulkanCommandFence*>(g.fence)->vk;
+    vkWaitForFences(static_cast<VulkanDevice*>(g.device.get())->vk, 1, &fence, VK_TRUE, UINT64_MAX);
+  } else if (g.pending[g.slot]) {
+    g.queue->waitForCommandFence(g.fence);  // D3D12: an auto-reset event, waited for once
+    g.pending[g.slot] = false;
+  }
+  const std::wstring dir = exe_dir() + L"\\screenshots";
+  CreateDirectoryW(dir.c_str(), nullptr);
+  const std::wstring path = dir + L"\\" + std::wstring(g_shot.name.begin(), g_shot.name.end()) + L".bmp";
+  const uint8_t* px = static_cast<const uint8_t*>(g_shot.buffer->map());
+  if (px && g_vulkan) {  // host-cached memory may not be coherent
+    auto* vb = static_cast<VulkanBuffer*>(g_shot.buffer.get());
+    vmaInvalidateAllocation(static_cast<VulkanDevice*>(g.device.get())->allocator, vb->allocation, 0, VK_WHOLE_SIZE);
+  }
+  FILE* f = px ? _wfopen(path.c_str(), L"wb") : nullptr;
+  if (f) {
+    const uint32_t w = g_shot.w, h = g_shot.h, line = (w * 3 + 3) & ~3u, image = line * h;
+    uint8_t hd[54] = {'B', 'M'};
+    auto put = [&](int at, uint32_t v) { std::memcpy(hd + at, &v, 4); };
+    put(2, 54 + image); put(10, 54); put(14, 40); put(18, w); put(22, uint32_t(-int32_t(h)));
+    hd[26] = 1; hd[28] = 24; put(34, image);
+    std::fwrite(hd, 1, 54, f);
+    std::vector<uint8_t> out(line, 0);
+    for (uint32_t y = 0; y < h; ++y) {
+      const uint8_t* src = px + size_t(y) * g_shot.row * 4;  // B8G8R8A8: BMP's own order
+      for (uint32_t x = 0; x < w; ++x) std::memcpy(&out[x * 3], src + x * 4, 3);
+      std::fwrite(out.data(), 1, line, f);
+    }
+    std::fclose(f);
+  }
+  if (px) g_shot.buffer->unmap();
+  REXKRNL_INFO("GENATIVE screenshot {}: {}", f ? "saved" : "FAILED", std::string(path.begin(), path.end()));
+}
+
 void present_frame() {
   if (!ensure_device()) return;
   const bool hide = g_mode_warm.left > 0;
@@ -3997,6 +4106,7 @@ void present_frame() {
     const uint32_t c = uint32_t(debug);
     g.cmd->clearColor(0, RenderColor(((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, (c & 0xFF) / 255.0f, 1.0f));
   }
+  if (!hide) screenshot_record();
   uint32_t index = 0;
   bool have_image = false;
   uint32_t vk_frame = UINT32_MAX;  // Vulkan presenter: the shared frame written
@@ -4096,6 +4206,7 @@ void present_frame() {
       REXKRNL_INFO("GENATIVE profile kind {:.3f} ms {}", ks[i].first, ks[i].second);
     g.prof_active = false;
   }
+  screenshot_write();
   if (have_image) {
     pace_present();
     if (g.out.vk) {
