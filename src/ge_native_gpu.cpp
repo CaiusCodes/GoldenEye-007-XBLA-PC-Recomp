@@ -262,6 +262,7 @@ RenderSampleCounts pick_msaa();
 // A shader hash this run has seen (created, registered or drawn): pipelines
 // remembered with it can be built ahead (see "pipeline recipes" below).
 void pipelines_shader_seen(uint64_t hash, bool vertex);
+void lower_thread_priority();
 void prebuild_device_ready();
 void prebuild_collect();
 void prebuild_check_stage();
@@ -2042,6 +2043,114 @@ void request_translation(uint32_t object, bool vertex) {
   const uint64_t hash = fnv1a(blob.data(), blob.size());  // before the move: argument order is unspecified
   ge::native_shaders::Request(hash, std::move(blob));
   pipelines_shader_seen(hash, vertex);
+}
+
+// --- shaders registered during a level load -----------------------------------
+//
+// A level registers its shaders in place while it loads (one long game-thread
+// call: 0.5-1.3 s on a Steam Deck), and their microcode streams in during that
+// load. warm_registered_shaders only runs at a frame's first draw, i.e. after
+// the load: on a new install a level's translations then all started at its
+// first frame, which waited 1.5-2 s for them. This thread watches the shaders
+// registered since, and sends each to translation once its bytes are filled in
+// and have read the same for 25 ms, while the game thread is still loading.
+// It only reads guest memory; the per-frame pass stays as the fallback.
+struct LoadWatch {
+  struct Entry {
+    uint32_t object;
+    bool vertex;
+    uint64_t last = 0;  // XXH3 of the bytes at the last look
+    double since = 0;   // when registered
+    double steady = 0;  // since when the bytes have read the same
+  };
+  std::mutex m;
+  std::condition_variable wake;
+  std::vector<Entry> pending;
+  bool started = false;
+  uint32_t requested = 0;
+  double first_ms = 0, last_ms = 0;
+  // Bytes already sent (watcher thread only): the game registers some shaders
+  // again and again (the front end every frame); those are let go at once.
+  std::unordered_set<uint64_t> sent;
+};
+LoadWatch& load_watch() {
+  static LoadWatch* w = new LoadWatch;  // never destroyed: its thread runs for the life of the process
+  return *w;
+}
+
+void load_watch_run() {
+  LoadWatch& w = load_watch();
+  std::vector<uint8_t> blob;
+  for (;;) {
+    std::vector<LoadWatch::Entry> entries;
+    {
+      std::unique_lock lock(w.m);
+      w.wake.wait(lock, [&] { return !w.pending.empty(); });
+      entries = w.pending;
+    }
+    const double now = now_ms();
+    std::vector<uint32_t> done;  // objects requested or given up this pass
+    std::vector<std::pair<uint32_t, uint64_t>> seen;  // changed (or not filled yet): look again
+    for (const LoadWatch::Entry& e : entries) {
+      if (now - e.since > 20000) { done.push_back(e.object); continue; }  // never filled: the frame pass may still
+      if (!container_at(e.object + (e.vertex ? 872 : 40), gpu_view(g32(e.object + (e.vertex ? 32 : 24))), blob))
+        continue;
+      const uint32_t vsize = (uint32_t(blob[4]) << 24) | (uint32_t(blob[5]) << 16) | (uint32_t(blob[6]) << 8) | blob[7];
+      bool filled = false;
+      for (size_t i = vsize; i < blob.size() && !filled; ++i) filled = blob[i] != 0;
+      const uint64_t look = filled ? XXH3_64bits(blob.data(), blob.size()) : 0;
+      if (filled && w.sent.count(look)) { done.push_back(e.object); continue; }
+      if (!filled || look != e.last) { seen.emplace_back(e.object, look); continue; }
+      if (now - e.steady < 25) continue;
+      const uint64_t hash = fnv1a(blob.data(), blob.size());  // the cache's key, as host_shader computes it
+      ge::native_shaders::Request(hash, blob);
+      w.sent.insert(look);
+      done.push_back(e.object);
+      std::lock_guard lock(w.m);
+      if (w.requested++ == 0) w.first_ms = now;
+      w.last_ms = now;
+    }
+    {
+      std::lock_guard lock(w.m);
+      for (LoadWatch::Entry& e : w.pending)
+        for (const auto& [object, look] : seen)
+          if (e.object == object) { e.last = look; e.steady = now; }
+      std::erase_if(w.pending, [&](const LoadWatch::Entry& e) {
+        return std::find(done.begin(), done.end(), e.object) != done.end();
+      });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+// Game thread, at each in-place registration.
+void load_watch_add(uint32_t object, bool vertex) {
+  if (!REXCVAR_GET(gpu_native_warm_shaders) || !REXCVAR_GET(gpu_native_translate)) return;
+  LoadWatch& w = load_watch();
+  {
+    std::lock_guard lock(w.m);
+    if (!w.started) {
+      w.started = true;
+      std::thread([] {
+        lower_thread_priority();
+        load_watch_run();
+      }).detach();
+    }
+    for (LoadWatch::Entry& e : w.pending)
+      if (e.object == object) { e.vertex = vertex; e.last = 0; e.since = e.steady = now_ms(); return; }
+    w.pending.push_back({object, vertex, 0, now_ms(), now_ms()});
+  }
+  w.wake.notify_one();
+}
+
+// Logged at a stage's first frame: how many translations the load started.
+void load_watch_report(uint32_t stage) {
+  LoadWatch& w = load_watch();
+  std::lock_guard lock(w.m);
+  if (w.requested)
+    REXKRNL_INFO("GENATIVE stage {}: {} shaders sent to translation during the load ({:.0f} ms from first to last), "
+                 "{} still unread", stage, w.requested, w.last_ms - w.first_ms, w.pending.size());
+  w.requested = 0;
 }
 
 RenderShader* host_shader(uint32_t object, bool vertex) {
@@ -5227,13 +5336,13 @@ extern "C" REX_FUNC(sub_8218DFF8) {
   const uint32_t object = ctx.r3.u32;
   if (NATIVE_ON()) { g.shaders.erase(object); g.created_blobs.erase(object); prebuild_check_stage(); }
   __imp__sub_8218DFF8(ctx, base);
-  if (NATIVE_ON() && object) g.warm[object] = {true, 0, g.frames};
+  if (NATIVE_ON() && object) { g.warm[object] = {true, 0, g.frames}; load_watch_add(object, true); }
 }
 extern "C" REX_FUNC(sub_8218DE00) {
   const uint32_t object = ctx.r3.u32;
   if (NATIVE_ON()) { g.shaders.erase(object); g.created_blobs.erase(object); prebuild_check_stage(); }
   __imp__sub_8218DE00(ctx, base);
-  if (NATIVE_ON() && object) g.warm[object] = {false, 0, g.frames};
+  if (NATIVE_ON() && object) { g.warm[object] = {false, 0, g.frames}; load_watch_add(object, false); }
 }
 
 // D3DDevice_SetStreamSource(pDevice, Stream, pVB, Offset, Stride).
@@ -5477,6 +5586,7 @@ extern "C" REX_FUNC(sub_821996F8) {
     const uint32_t stage = g32(0x82423E00u);
     if (stage != w.stage) {
       w.stage = stage;
+      load_watch_report(stage);
       w.done = stage == kFrontEndStage || !REXCVAR_GET(gpu_native_warm_modes);
       w.left = 0;
     }
