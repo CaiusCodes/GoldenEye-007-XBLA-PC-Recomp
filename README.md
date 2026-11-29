@@ -19,8 +19,9 @@ tip me on [Ko-fi](https://ko-fi.com/caiuscodes).
 
 **[Download the latest release](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest)**, then pick the file for your system:
 
-- **Windows:** [`GoldenEye-007-XBLA-PC-Recomp-vX.Y.Z.zip`](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest) (setup below)
-- **Linux and Steam Deck (experimental):** [`GoldenEye-007-XBLA-PC-Recomp-vX.Y.Z-linux-x86_64.tar.gz`](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest) (see [Linux and Steam Deck](#linux-and-steam-deck-experimental))
+- **Windows:** [`GoldenEye-007-XBLA-PC-Recomp-vX.Y.Z.zip`](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest)
+- **Linux and Steam Deck (experimental):** [`GoldenEye-007-XBLA-PC-Recomp-vX.Y.Z-linux-x86_64.tar.gz`](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest)
+(see [Linux and Steam Deck](#linux-and-steam-deck-experimental))
 
 ### Windows
 
