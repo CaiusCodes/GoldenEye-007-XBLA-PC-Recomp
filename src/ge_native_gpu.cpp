@@ -18,15 +18,21 @@
 // textures that weren't resolved sample white. Render states, guest textures
 // and render-target switching come next.
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
+// Direct3D 12 (and the Win32 around it) exists on Windows only; elsewhere the
+// renderer runs on Plume's Vulkan backend and hands its frames to the SDK's
+// Vulkan presenter (ge_native_vk_out.cpp).
+#if defined(_WIN32)
+#define GE_NATIVE_D3D12 1
+#else
+#define GE_NATIVE_D3D12 0
 #endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+
+#include "ge_win32_compat.h"  // <windows.h> on Windows; the few calls used here elsewhere
+#include "ge_guarded_read.h"
+#include "ge_guest_memory.h"
 
 #include <algorithm>
+#include <functional>
 #include <bit>
 #include <condition_variable>
 #include <deque>
@@ -42,7 +48,11 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/resource.h>  // setpriority: pipeline workers run at a lower priority
+#endif
 
 #include "ge_init.h"  // PPCContext, generated function declarations
 #include "ge_native_shaders.h"
@@ -61,8 +71,12 @@ void SetNativeAnisotropy(int value) { g_native_aniso.store(value, std::memory_or
 int NativeAnisotropy() { return g_native_aniso.load(std::memory_order_relaxed); }
 // Wine / Proton (SteamOS, Steam Deck, CachyOS...): its ntdll exports wine_get_version.
 bool RunningUnderWine() {
+#if defined(_WIN32)
   HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
   return ntdll && GetProcAddress(ntdll, "wine_get_version");
+#else
+  return false;  // a native build
+#endif
 }
 // True while the game draws a player who has no view on this PC (another PC's
 // player in a LAN match; ge_hooks.cpp ge_view_turn_begin). The game places that
@@ -75,19 +89,25 @@ extern bool g_hidden_view;
 #include <rex/runtime.h>
 #include <rex/system/interfaces/graphics.h>
 #include <rex/system/kernel_state.h>
+#if GE_NATIVE_D3D12
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
+#endif
 #include <rex/ui/image_decode.h>
 #include <rex/filesystem.h>
 #include <rex/system/xmemory.h>
 
 #include "plume_render_interface.h"
+#if GE_NATIVE_D3D12
 #include "plume_d3d12.h"
+#endif
 #include "plume_vulkan.h"
 
+#if GE_NATIVE_D3D12
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
 #include <psapi.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -163,6 +183,12 @@ REXCVAR_DEFINE_BOOL(gpu_native_warm_modes, true, "GPU",
                     "first switch (F / RB) doesn't stutter");
 REXCVAR_DEFINE_BOOL(gpu_native_warm_shaders, true, "GPU",
                     "Native renderer: translate a level's shaders while it loads, not at their first draw");
+REXCVAR_DEFINE_BOOL(gpu_native_prebuild_pipelines, true, "GPU",
+                    "Native renderer: remember the pipelines the game uses (native_shaders/pipelines.bin, plus the "
+                    "release's native_pipelines.bin) and build them on worker threads as soon as their shaders are "
+                    "known, so a first visit to an area doesn't stutter");
+REXCVAR_DEFINE_INT32(gpu_native_pipeline_threads, 0, "GPU",
+                     "Native renderer: worker threads that build remembered pipelines ahead (0 = automatic)");
 REXCVAR_DEFINE_BOOL(gpu_native_stage_textures, true, "GPU",
                     "Native renderer: start the texture cache afresh on each new stage (level or front end)");
 REXCVAR_DEFINE_BOOL(gpu_native_async_textures, true, "GPU",
@@ -185,15 +211,21 @@ namespace ge {
 // drew 16x16 stale/black tiles on AMD RDNA 4 (issue #25); Vulkan goes straight
 // to the driver. "auto" on Windows stays Direct3D 12 (Vulkan if that fails).
 bool NativeUsesVulkan() {
+#if !GE_NATIVE_D3D12
+  return true;  // the only API outside Windows
+#else
   const std::string api = REXCVAR_GET(gpu_native_api);
   return api == "vulkan" || (api == "auto" && RunningUnderWine());
+#endif
 }
 }  // namespace ge
 
 HWND g_game_hwnd_for_resize();  // ge_hooks.cpp
 
 namespace plume {
+#if GE_NATIVE_D3D12
 std::unique_ptr<RenderInterface> CreateD3D12Interface();
+#endif
 std::unique_ptr<RenderInterface> CreateVulkanInterface();
 }
 
@@ -216,7 +248,8 @@ inline uint16_t g16(uint32_t a) {
 }
 // Physical memory at 0xE0000000+ is seen 4 KB further on than the raw guest
 // address reads (see ge_native_probe.cpp); shader microcode pointers need it.
-inline uint32_t gpu_view(uint32_t a) { return a >= 0xE0000000u ? a + 0x1000 : a; }
+// (Windows only: the offset is the host mapping's, see ge_guest_memory.h.)
+inline uint32_t gpu_view(uint32_t a) { return a >= 0xE0000000u ? a + ge::E0HostOffset() : a; }
 
 uint64_t fnv1a(const uint8_t* p, size_t n) {
   uint64_t h = 0xCBF29CE484222325ull;
@@ -226,6 +259,13 @@ uint64_t fnv1a(const uint8_t* p, size_t n) {
 
 void create_scene_targets();
 RenderSampleCounts pick_msaa();
+// A shader hash this run has seen (created, registered or drawn): pipelines
+// remembered with it can be built ahead (see "pipeline recipes" below).
+void pipelines_shader_seen(uint64_t hash, bool vertex);
+void prebuild_device_ready();
+void prebuild_collect();
+void prebuild_check_stage();
+void prebuild_scan();
 
 // Device fields (offsets into the guest D3D device; see native/d3d_functions.toml).
 constexpr uint32_t kDevVsConsts = 1920;     // 256 float4, big-endian
@@ -381,6 +421,7 @@ struct Native {
   // written again only after that.
   struct Out {
     rex::ui::Presenter* presenter = nullptr;
+#if GE_NATIVE_D3D12
     ID3D12Device* pdev = nullptr;  // the presenter's device and direct queue
     ID3D12CommandQueue* pqueue = nullptr;
     ID3D12Resource* tex[3] = {};   // shared frames, opened by our device ...
@@ -409,6 +450,7 @@ struct Native {
     uint32_t ramp_version = 0;
     bool ramp_ready = false;
     HANDLE event = nullptr;
+#endif
     bool vk = false;  // Vulkan: frames go through ge_native_vk_out.cpp
     uint64_t vk_handoff[kFrames] = {};  // per frame slot: its hand-off's number (ge::native_vk::WaitPresent)
   } out;
@@ -488,7 +530,11 @@ struct Native {
   struct WarmEntry { bool vertex; uint64_t last_hash; uint64_t frame; };
   std::unordered_map<uint32_t, WarmEntry> warm;
   uint32_t warm_requested = 0;
-  std::unordered_map<uint64_t, std::unique_ptr<RenderPipeline>> pipelines;
+  struct PipeEntry {
+    std::unique_ptr<RenderPipeline> pipeline;  // null: creation failed (its draws are skipped)
+    uint32_t stage = ~0u;                      // the stage it was last used in (pipeline recipes)
+  };
+  std::unordered_map<uint64_t, PipeEntry> pipelines;
   std::unordered_map<uint32_t, ResolvedTexture> resolved;      // guest texture -> host copy
   std::unordered_map<uint64_t, ResolvedTexture> textures_by_fetch;  // fetch constant hash -> upload
   uint32_t textures_stage = 0;  // the stage textures_by_fetch was filled in (begin_frame)
@@ -660,7 +706,10 @@ uint64_t upload_alloc(uint64_t size, uint64_t align = 256) {
 
 // D3D12 debug layer (gpu_native_debug_layer): messages are copied to the game log.
 void drain_debug_messages(const char* where) {
-  if (!REXCVAR_GET(gpu_native_debug_layer) || !g.device) return;
+#if !GE_NATIVE_D3D12
+  (void)where;
+#else
+  if (!REXCVAR_GET(gpu_native_debug_layer) || !g.device || g_vulkan) return;
   auto* dev = static_cast<D3D12Device*>(g.device.get())->d3d;
   ID3D12InfoQueue* q = nullptr;
   if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&q)))) return;
@@ -676,6 +725,7 @@ void drain_debug_messages(const char* where) {
   q->ClearStoredMessages();
   q->Release();
   rex::FlushLogging();
+#endif
 }
 
 void create_swap_framebuffers() {
@@ -686,6 +736,7 @@ void create_swap_framebuffers() {
   }
 }
 
+#if GE_NATIVE_D3D12
 rex::ui::d3d12::D3D12Provider* sdk_provider() {
   auto* ks = rex::system::kernel_state();
   auto* rt = ks ? ks->emulator() : nullptr;
@@ -716,6 +767,7 @@ std::string sdk_adapter_name() {
   factory->Release();
   return name;
 }
+#endif  // GE_NATIVE_D3D12
 
 // The output pass on the presenter's device: converts a shared B8G8R8A8 frame
 // into its R10G10B10A2 guest output, with the port's own touches that the
@@ -920,14 +972,6 @@ float3 fxaa(uint2 id, bool extreme) {
 }
 )";
 
-bool share_handle(ID3D12Device* from, ID3D12DeviceChild* object, ID3D12Device* to, REFIID iid, void** opened) {
-  HANDLE h = nullptr;
-  if (FAILED(from->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &h))) return false;
-  const bool ok = SUCCEEDED(to->OpenSharedHandle(h, iid, opened));
-  CloseHandle(h);
-  return ok;
-}
-
 struct OutputConstants {  // kOutputShader's push_consts
   uint32_t size[2];
   float uv_scale[2], uv_offset[2];
@@ -936,6 +980,15 @@ struct OutputConstants {  // kOutputShader's push_consts
   float brightness, contrast, saturation, vibrance, temperature, gamma;
   float tint_r, tint_g, tint_b, tint_strength;
 };
+
+#if GE_NATIVE_D3D12
+bool share_handle(ID3D12Device* from, ID3D12DeviceChild* object, ID3D12Device* to, REFIID iid, void** opened) {
+  HANDLE h = nullptr;
+  if (FAILED(from->CreateSharedHandle(object, nullptr, GENERIC_ALL, nullptr, &h))) return false;
+  const bool ok = SUCCEEDED(to->OpenSharedHandle(h, iid, opened));
+  CloseHandle(h);
+  return ok;
+}
 
 bool setup_presenter_output() {
   rex::ui::d3d12::D3D12Provider* provider = REXCVAR_GET(gpu_native_presenter) ? sdk_provider() : nullptr;
@@ -1117,6 +1170,7 @@ bool ensure_backdrop(int kind, ID3D12GraphicsCommandList* list) {
   REXKRNL_INFO("GENATIVE menu backdrop picture {}x{} loaded", w, h);
   return true;
 }
+#endif  // GE_NATIVE_D3D12
 
 float cvar_float(const char* name, float def) {
   const std::string v = rex::cvar::GetFlagByName(name);
@@ -1130,6 +1184,7 @@ float cvar_float(const char* name, float def) {
 using BackdropFn = std::function<bool(int kind, uint32_t& width, uint32_t& height)>;
 int fill_output_constants(OutputConstants& c, const BackdropFn& backdrop);
 
+#if GE_NATIVE_D3D12
 ID3D12Resource* output_constants(OutputConstants& c, ID3D12GraphicsCommandList* list) {
   Native::Out& o = g.out;
   const int kind = fill_output_constants(c, [&](int k, uint32_t& w, uint32_t& h) {
@@ -1140,6 +1195,7 @@ ID3D12Resource* output_constants(OutputConstants& c, ID3D12GraphicsCommandList* 
   });
   return kind >= 0 ? o.backdrop[kind] : nullptr;
 }
+#endif
 
 int fill_output_constants(OutputConstants& c, const BackdropFn& backdrop) {
   int used = -1;
@@ -1215,6 +1271,7 @@ uint16_t for_display(uint16_t value) {
   return uint16_t(std::clamp(out, 0.0, 1.0) * 65535.0 + 0.5);
 }
 
+#if GE_NATIVE_D3D12
 // Uploads the game's gamma ramp when it changed (recorded into `list`; list
 // slot `a` owns the upload buffer). Returns whether the ramp texture exists.
 bool update_gamma_ramp(ID3D12GraphicsCommandList* list, uint32_t a) {
@@ -1344,6 +1401,7 @@ void present_to_presenter(uint32_t k) {
     return true;
   });
 }
+#endif  // GE_NATIVE_D3D12
 
 void prof_mark(std::string label);
 
@@ -1438,6 +1496,7 @@ void present_to_presenter_vk(uint32_t k) {
       [presenter, paced] { report_frame_to_presenter(presenter, paced, 9000); });
 }
 
+#if GE_NATIVE_D3D12
 // Copies the frame Swap was given into shared frame k (recorded at the end of
 // the frame's command list).
 bool copy_to_presenter_texture(uint32_t k) {
@@ -1460,6 +1519,7 @@ bool copy_to_presenter_texture(uint32_t k) {
   prof_mark("present copy");
   return true;
 }
+#endif  // GE_NATIVE_D3D12
 
 // Last-gasp diagnostics. A lost graphics device (a driver reset after a GPU
 // hang, or the GPU running out of memory) can end the game without an
@@ -1469,6 +1529,7 @@ bool copy_to_presenter_texture(uint32_t k) {
 std::atomic<double> g_last_present_ms{0};
 std::atomic<uint64_t> g_present_count{0};
 
+#if GE_NATIVE_D3D12
 const char* removed_reason_name(HRESULT hr) {
   switch (hr) {
     case DXGI_ERROR_DEVICE_HUNG: return "device hung (GPU stopped responding)";
@@ -1529,7 +1590,26 @@ void log_dred(ID3D12Device* dev) {
   }
   dred->Release();
 }
+using WatchAdapter = IDXGIAdapter3;
+using WatchDevice = ID3D12Device;
+#else
+using WatchAdapter = void;
+using WatchDevice = void;
+#endif  // GE_NATIVE_D3D12
 
+#if !GE_NATIVE_D3D12
+// The process's resident memory (no per-heap video memory query here).
+std::string memory_line(WatchAdapter*) {
+  long rss_kb = 0;
+  if (FILE* f = std::fopen("/proc/self/status", "r")) {
+    char line[128];
+    while (std::fgets(line, sizeof(line), f))
+      if (std::sscanf(line, "VmRSS: %ld kB", &rss_kb) == 1) break;
+    std::fclose(f);
+  }
+  return fmt::format("resident {} MB", rss_kb >> 10);
+}
+#else
 std::string memory_line(IDXGIAdapter3* adapter) {
   PROCESS_MEMORY_COUNTERS_EX pmc = {sizeof(pmc)};
   K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
@@ -1541,6 +1621,7 @@ std::string memory_line(IDXGIAdapter3* adapter) {
                      local.Budget >> 20, shared.CurrentUsage >> 20, shared.Budget >> 20);
   return s;
 }
+#endif
 
 // Depth resolves get the real scene depth (a compute copy). Not on Intel
 // integrated graphics: an HD 620 (driver 31.0.101.2145) hung every 5-30 minutes
@@ -1556,8 +1637,8 @@ void choose_depth_copy() {
   if (intel_igpu) REXKRNL_INFO("GENATIVE Intel integrated graphics: depth copy {}", g_depth_copy ? "on" : "off");
 }
 
-ID3D12Device* g_watch_dev = nullptr;
-IDXGIAdapter3* g_watch_adapter = nullptr;
+WatchDevice* g_watch_dev = nullptr;
+WatchAdapter* g_watch_adapter = nullptr;
 std::mutex g_lost_mutex;
 bool g_lost_reported = false;
 
@@ -1565,6 +1646,7 @@ bool g_lost_reported = false;
 // thread notices first (the watchdog, or the presenter's loss callback,
 // which ends the process right after).
 void report_device_lost() {
+#if GE_NATIVE_D3D12
   std::lock_guard<std::mutex> lock(g_lost_mutex);
   if (g_lost_reported || !g_watch_dev) return;
   const HRESULT hr = g_watch_dev->GetDeviceRemovedReason();
@@ -1575,11 +1657,13 @@ void report_device_lost() {
   rex::FlushLogging();
   log_dred(g_watch_dev);
   rex::FlushLogging();
+#endif
 }
 
 void start_watchdog() {
-  ID3D12Device* dev = nullptr;
-  IDXGIAdapter3* adapter = nullptr;
+  WatchDevice* dev = nullptr;
+  WatchAdapter* adapter = nullptr;
+#if GE_NATIVE_D3D12
   if (!g_vulkan) {
     dev = static_cast<D3D12Device*>(g.device.get())->d3d;
     IDXGIFactory4* factory = nullptr;
@@ -1588,6 +1672,7 @@ void start_watchdog() {
       factory->Release();
     }
   }
+#endif
   g_watch_dev = dev;
   g_watch_adapter = adapter;
   std::thread([dev, adapter] {
@@ -1596,6 +1681,7 @@ void start_watchdog() {
     for (;;) {
       Sleep(250);
       const double now = now_ms(), last = g_last_present_ms.load();
+#if GE_NATIVE_D3D12
       if (const int at = REXCVAR_GET(gpu_native_test_remove); dev && at > 0 && g_present_count.load() >= uint64_t(at)) {
         static bool removed = false;
         ID3D12Device5* d5 = nullptr;
@@ -1611,6 +1697,7 @@ void start_watchdog() {
         report_device_lost();
         return;
       }
+#endif
       if (last > 0 && now - last > 1500 && stall_logged != last) {
         stall_logged = last;
         REXKRNL_WARN("GENATIVE no frame for {:.0f} ms (after {} frames, stage {}); {}", now - last,
@@ -1630,13 +1717,16 @@ bool ensure_device() {
   if (g.failed) return false;
   HWND hwnd = g_game_hwnd_for_resize();
   if (!hwnd) return false;  // window not up yet; try again next frame
+#if GE_NATIVE_D3D12
   if (REXCVAR_GET(gpu_native_debug_layer)) {
     ID3D12Debug* dbg = nullptr;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) { dbg->EnableDebugLayer(); dbg->Release(); }
   }
+#endif
   g_vulkan = ge::NativeUsesVulkan();
   REXKRNL_INFO("GENATIVE graphics API: {} (gpu_native_api {}{})", g_vulkan ? "Vulkan" : "Direct3D 12",
                REXCVAR_GET(gpu_native_api), ge::RunningUnderWine() ? ", running under Wine/Proton" : "");
+#if GE_NATIVE_D3D12
   if (!g_vulkan) {
     g.api = CreateD3D12Interface();
     if (g.api) g.device = g.api->createDevice(sdk_adapter_name());
@@ -1646,6 +1736,7 @@ bool ensure_device() {
       g_vulkan = true;
     }
   }
+#endif
   if (g_vulkan) {
     ge::native_shaders::SetSpirv(true);
     g.api = plume::CreateVulkanInterface();
@@ -1685,7 +1776,12 @@ bool ensure_device() {
   g_scene_w = uint32_t(std::lround(kGuestW * g_scene_scale));
   g_scene_h = uint32_t(std::lround(kGuestH * g_scene_scale));
   REXKRNL_INFO("GENATIVE scene {}x{} (render scale {}x)", g_scene_w, g_scene_h, g_scene_scale);
-  if (g_vulkan ? !setup_presenter_output_vk() : !setup_presenter_output()) {
+#if GE_NATIVE_D3D12
+  const bool presenter_output = g_vulkan ? setup_presenter_output_vk() : setup_presenter_output();
+#else
+  const bool presenter_output = setup_presenter_output_vk();
+#endif
+  if (!presenter_output) {
     g.out = {};
     g.swapchain = g.queue->createSwapChain(RenderSwapChainDesc(hwnd, kSceneFormat, 3, true, 2));
     g.swapchain->resize();
@@ -1786,6 +1882,7 @@ bool ensure_device() {
     REXKRNL_INFO("GENATIVE D3D12 device up, swapchain {}x{}", g.swapchain->getWidth(), g.swapchain->getHeight());
   else
     REXKRNL_INFO("GENATIVE {} device up, frames go to the SDK presenter", g_vulkan ? "Vulkan" : "D3D12");
+  prebuild_device_ready();
   return true;
 }
 
@@ -1881,7 +1978,7 @@ RenderShader* load_cached_shader(HostShader& hs, bool vertex) {
   const std::wstring& dir = ge::native_shaders::CacheDir();
   wchar_t name[64];
   for (const wchar_t* kind : {vertex ? L"vs." : L"ps.", L""}) {
-    swprintf(name, 64, L"\\%016llX.%s%s", static_cast<unsigned long long>(hs.hash), kind,
+    swprintf(name, 64, L"\\%016llX.%ls%ls", static_cast<unsigned long long>(hs.hash), kind,
              ge::native_shaders::FinalExtension());
     FILE* f = _wfopen((dir + name).c_str(), L"rb");
     if (!f) continue;
@@ -1931,6 +2028,7 @@ void warm_registered_shaders() {
       continue;
     }
     ge::native_shaders::Request(hash, std::move(blob));
+    pipelines_shader_seen(hash, w.vertex);
     ++g.warm_requested;
     it = g.warm.erase(it);
   }
@@ -1943,6 +2041,7 @@ void request_translation(uint32_t object, bool vertex) {
   if (!container_bytes(object, vertex, blob)) return;
   const uint64_t hash = fnv1a(blob.data(), blob.size());  // before the move: argument order is unspecified
   ge::native_shaders::Request(hash, std::move(blob));
+  pipelines_shader_seen(hash, vertex);
 }
 
 RenderShader* host_shader(uint32_t object, bool vertex) {
@@ -1960,7 +2059,10 @@ RenderShader* host_shader(uint32_t object, bool vertex) {
   // (usually already started when the game created it, see request_translation)
   // and this draw waits for it, so nothing is drawn with pieces missing.
   for (int attempt = 0; attempt < 2; ++attempt) {
-    if (RenderShader* shader = load_cached_shader(hs, vertex)) return shader;
+    if (RenderShader* shader = load_cached_shader(hs, vertex)) {
+      pipelines_shader_seen(hs.hash, vertex);
+      return shader;
+    }
     if (attempt == 0) {
       ge::native_shaders::Request(hs.hash, blob);
       if (!ge::native_shaders::Wait(hs.hash)) break;
@@ -1972,7 +2074,7 @@ RenderShader* host_shader(uint32_t object, bool vertex) {
     const std::wstring missing = ge::native_shaders::CacheDir() + L"\\missing";
     CreateDirectoryW(missing.c_str(), nullptr);
     wchar_t name[64];
-    swprintf(name, 64, L"\\%016llX.%s.bin", static_cast<unsigned long long>(hs.hash), vertex ? L"vs" : L"ps");
+    swprintf(name, 64, L"\\%016llX.%ls.bin", static_cast<unsigned long long>(hs.hash), vertex ? L"vs" : L"ps");
     if (FILE* f = _wfopen((missing + name).c_str(), L"wb")) {
       std::fwrite(blob.data(), 1, blob.size(), f);
       std::fclose(f);
@@ -2202,20 +2304,24 @@ void decode_element(const Element& el, uint32_t addr, uint32_t endian, uint8_t* 
 // mapped pages used to fall back to view + phys - 4 KB: the Rare logo read
 // from 4 KB early and drew as a flat sliver.
 bool readable_seh(uint32_t a, uint32_t b) {
-  __try {
+  GE_GUARD_BEGIN
     volatile uint8_t x = gmem()[a];
     volatile uint8_t y = gmem()[b];
     (void)x; (void)y;
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  GE_GUARD_FAULT
     return false;
-  }
+  GE_GUARD_END
   return true;
 }
 
 uint32_t cpu_view_of_physical(uint32_t phys, uint32_t size) {
   if (!phys) return 0;
   const uint32_t last = size ? size - 1 : 0;
-  for (uint32_t base : {0xA0000000u + phys, 0xE0000000u + phys, 0xC0000000u + phys})
+  // The 0xE0000000 view itself starts 4 KB into physical memory where the host
+  // maps it at that offset (Linux, macOS; ge_guest_memory.h): phys sits 4 KB earlier there.
+  const uint32_t e_shift = 0x1000u - ge::E0HostOffset();
+  const uint32_t e_view = phys >= e_shift ? 0xE0000000u + phys - e_shift : 0xA0000000u + phys;
+  for (uint32_t base : {0xA0000000u + phys, e_view, 0xC0000000u + phys})
     if (readable_seh(base, base + last)) return base;
   return 0;
 }
@@ -2324,7 +2430,7 @@ bool decode_texture_seh(uint32_t addr, uint32_t fmt, uint32_t endian, bool tiled
   if (!tex_format(fmt, tf)) return false;
   const uint32_t bw = (width + tf.block - 1) / tf.block, bh = (height + tf.block - 1) / tf.block;
   const uint32_t pitch_blocks = std::max<uint32_t>(pitch / tf.block, bw);
-  __try {
+  GE_GUARD_BEGIN
     for (uint32_t by = 0; by < bh; ++by) {
       for (uint32_t bx = 0; bx < bw; ++bx) {
         const uint32_t idx = tiled ? tiled_offset(bx + ox, by + oy, pitch_blocks, tf.bpb)
@@ -2353,9 +2459,9 @@ bool decode_texture_seh(uint32_t addr, uint32_t fmt, uint32_t endian, bool tiled
           }
       }
     }
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  GE_GUARD_FAULT
     return false;
-  }
+  GE_GUARD_END
   return true;
 }
 
@@ -2402,7 +2508,7 @@ void packed_base_offset(const uint32_t* f, uint32_t width, uint32_t height, uint
 // each 16-bit word (DXT data is 8in16): the result is a little-endian BCn level.
 bool untile_blocks_seh(uint32_t addr, uint32_t endian, bool tiled, uint32_t bw, uint32_t bh, uint32_t pitch_blocks,
                        uint32_t bpb, uint8_t* out, uint32_t row_pitch, uint32_t ox = 0, uint32_t oy = 0) {
-  __try {
+  GE_GUARD_BEGIN
     for (uint32_t by = 0; by < bh; ++by) {
       uint8_t* row = out + size_t(by) * row_pitch;
       for (uint32_t bx = 0; bx < bw; ++bx) {
@@ -2415,9 +2521,9 @@ bool untile_blocks_seh(uint32_t addr, uint32_t endian, bool tiled, uint32_t bw, 
           std::memcpy(dst, src, bpb);
       }
     }
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  GE_GUARD_FAULT
     return false;
-  }
+  GE_GUARD_END
   return true;
 }
 
@@ -2959,24 +3065,24 @@ uint32_t sampler_slot(uint32_t dev, uint32_t sampler, uint32_t tex) {
 }
 
 bool hash_bytes_seh(uint32_t addr, uint32_t bytes, uint64_t* out) {
-  __try {
+  GE_GUARD_BEGIN
     *out = XXH3_64bits(gmem() + addr, bytes);
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  GE_GUARD_FAULT
     return false;
-  }
+  GE_GUARD_END
   return true;
 }
 
 // xxHash of every source's bytes for vertices [first, first + vcount).
 bool hash_sources_seh(const Source* srcs, size_t n, uint32_t first, uint32_t vcount, uint64_t* out) {
-  __try {
+  GE_GUARD_BEGIN
     uint64_t h = 0;
     for (size_t i = 0; i < n; ++i)
       h = XXH3_64bits_withSeed(gmem() + srcs[i].addr + size_t(first) * srcs[i].stride, size_t(vcount) * srcs[i].stride, h);
     *out = h;
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  GE_GUARD_FAULT
     return false;
-  }
+  GE_GUARD_END
   return true;
 }
 
@@ -3072,7 +3178,7 @@ RenderComparisonFunction to_cmp(uint8_t c) {
 bool decode_vertices_seh(const Element* els, size_t n_els, const Source* srcs, const uint16_t* keys,
                          size_t n_keys, uint32_t first, uint32_t vcount, uint8_t* out, uint32_t host_stride,
                          const HostFmt* fmts, const uint32_t* offsets) {
-  __try {
+  GE_GUARD_BEGIN
     for (uint32_t v = 0; v < vcount; ++v) {
       uint8_t* dst = out + uint64_t(v) * host_stride;
       for (size_t e = 0; e < n_els; ++e) {
@@ -3082,9 +3188,9 @@ bool decode_vertices_seh(const Element* els, size_t n_els, const Source* srcs, c
         decode_element(els[e], src.addr + (first + v) * src.stride + els[e].offset, src.endian, dst + offsets[e], fmts[e]);
       }
     }
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  GE_GUARD_FAULT
     return false;
-  }
+  GE_GUARD_END
   return true;
 }
 
@@ -3226,7 +3332,9 @@ void bind_target() {
 
 void begin_frame() {
   if (g.recording) return;
+  prebuild_check_stage();
   if (!g.warm.empty() && REXCVAR_GET(gpu_native_warm_shaders)) warm_registered_shaders();
+  prebuild_collect();
   // The Anti-Aliasing setting changed: wait for the frames in flight, then new
   // scene targets with the new sample count (pipelines are keyed by it, and
   // the depth resolve pass is rebuilt for it).
@@ -3255,6 +3363,7 @@ void begin_frame() {
     g.depth_view.reset();
     g.depth_pass_failed = false;
     REXKRNL_INFO("GENATIVE anti-aliasing: {}x MSAA", uint32_t(want));
+    prebuild_scan();  // the scene's pipelines again, for the new sample count
   }
   // A new stage (a level, or the front end) loads its textures where the last
   // one's were: the same fetch constants can then name a different picture
@@ -3425,71 +3534,580 @@ void set_common_state(uint32_t dev) {
   }
 }
 
-RenderPipeline* pipeline_for(RenderShader* vs, RenderShader* ps, uint32_t decl,
-                             const std::vector<Element>& els, RenderPrimitiveTopology topo,
-                             std::vector<RenderInputSlot>& slots) {
-  uint64_t key = fnv1a(reinterpret_cast<const uint8_t*>(&vs), sizeof(vs));
-  key ^= fnv1a(reinterpret_cast<const uint8_t*>(&ps), sizeof(ps)) * 3;
-  key ^= (uint64_t(decl) << 8) ^ uint64_t(topo);
-  for (const Element& el : els) key = key * 31 + (uint64_t(el.usage) << 8 | el.index | uint64_t(el.type) << 16);
-  key = key * 1000003 + fnv1a(reinterpret_cast<const uint8_t*>(&g_draw_state), sizeof(g_draw_state));
-  key ^= g.bound_scene ? uint64_t(g.msaa.sampleCount) << 56 : 0x5A5A5A5A5A5A5A5Aull;  // (else single-sample, no depth)
-  const bool known = g.pipelines.count(key) != 0;
-  auto& p = g.pipelines[key];
-  if (p || known) return p.get();  // known && !p: creation failed before
-  std::vector<RenderInputElement> inputs;
-  uint32_t offset = 0;
-  for (size_t e = 0; e < els.size(); ++e) {
-    const Element& el = els[e];
-    const HostFmt hf = host_format(el);
-    if (el.usage < std::size(kSemantics))
-      inputs.emplace_back(kSemantics[el.usage], el.index, vk_location(el.usage, el.index), hf.format, 0, offset);
-    offset += hf.size;
+// --- pipeline recipes and pre-building ----------------------------------------
+//
+// A pipeline made the first time costs ~10 ms on a Steam Deck (the driver
+// compiles its shaders for that exact state), and a new area or effect wants a
+// few at once: 30-80 ms freezes while a level is played the first time. So a
+// pipeline is described by a recipe that is the same in every run (shader
+// hashes, the host vertex layout, blend / depth / cull state; no guest
+// addresses or object pointers). Recipes the game thread makes are appended to
+// native_shaders\pipelines.bin, and the release brings the ones recorded
+// playing the game (native_pipelines.txt beside the exe), each with the stages
+// (levels, front end) it was used in. When a stage starts loading, worker
+// threads build that stage's pipelines from the translated shaders in the
+// cache, while the game thread loads the level; recipes first used elsewhere
+// follow once this run has seen both their shaders. Draws then find their
+// pipelines ready. Equal pipelines also share one now: alpha test values and
+// guest addresses made duplicates before.
+
+constexpr uint32_t kRecipeMaxInputs = 32;  // as parse_vertex_inputs / read_decl
+struct PipeRecipe {
+  uint64_t vs = 0, ps = 0;  // shader container hashes (HostShader::hash)
+  uint8_t topo = 0;         // RenderPrimitiveTopology
+  uint8_t scene = 0;        // 1: the multisampled scene target with depth; 0: single-sample, no depth
+  uint8_t a2c = 0;          // alpha to coverage (scene only; on when MSAA is)
+  uint8_t cull = 0;         // 0 none, 1 front, 2 back
+  uint8_t blend = 0, src = 0, dst = 0, op = 0, src_a = 0, dst_a = 0, op_a = 0, write_mask = 0;
+  uint8_t z_enable = 0, z_write = 0, z_func = 0, inputs = 0;
+  uint32_t reserved[2] = {};
+  struct Input {
+    uint8_t usage, index, format, size;  // host RenderFormat and its bytes, as host_format
+  } in[kRecipeMaxInputs] = {};
+};
+static_assert(sizeof(PipeRecipe) == 168, "recipe files depend on this layout");
+// Bump when the pipeline made from a recipe changes (old recipes are then dropped).
+constexpr uint32_t kRecipeVersion = 1;
+
+PipeRecipe make_recipe(uint64_t vs, uint64_t ps, const std::vector<Element>& els, RenderPrimitiveTopology topo,
+                       bool scene, const DrawState& st) {
+  PipeRecipe r{};
+  r.vs = vs;
+  r.ps = ps;
+  r.topo = uint8_t(topo);
+  r.scene = scene;
+  r.a2c = scene && st.alpha_to_mask;
+  r.cull = (st.cull & 3) == 0 ? 0 : st.cull == 2 ? 1 : 2;
+  if (st.blend) {
+    r.blend = 1;
+    r.src = st.src; r.dst = st.dst; r.op = st.op;
+    r.src_a = st.src_a; r.dst_a = st.dst_a; r.op_a = st.op_a;
   }
+  r.write_mask = st.write_mask;
+  if (scene && st.z_enable) {
+    r.z_enable = 1;
+    r.z_write = st.z_write;
+    r.z_func = st.z_func;
+  }
+  r.inputs = uint8_t(std::min<size_t>(els.size(), kRecipeMaxInputs));
+  for (uint32_t i = 0; i < r.inputs; ++i) {
+    const HostFmt hf = host_format(els[i]);
+    r.in[i] = {els[i].usage, els[i].index, uint8_t(hf.format), uint8_t(hf.size)};
+  }
+  return r;
+}
+
+uint64_t recipe_id(const PipeRecipe& r) { return XXH3_64bits(&r, sizeof(r)); }
+// The pipeline's key this run: scene pipelines also by the MSAA sample count.
+uint64_t pipe_key(const PipeRecipe& r, RenderSampleCounts samples) {
+  return r.scene ? XXH3_64bits_withSeed(&r, sizeof(r), uint64_t(samples)) : recipe_id(r);
+}
+
+struct PipeDescStorage {
+  std::vector<RenderInputElement> inputs;
+  RenderInputSlot slot{0, 0};
+};
+RenderGraphicsPipelineDesc recipe_desc(const PipeRecipe& r, RenderShader* vs, RenderShader* ps,
+                                       const RenderMultisampling& msaa, PipeDescStorage& s) {
+  s.inputs.clear();
+  uint32_t offset = 0;
+  for (uint32_t i = 0; i < r.inputs; ++i) {
+    const PipeRecipe::Input& in = r.in[i];
+    if (in.usage < std::size(kSemantics))
+      s.inputs.emplace_back(kSemantics[in.usage], in.index, vk_location(in.usage, in.index), RenderFormat(in.format), 0,
+                            offset);
+    offset += in.size;
+  }
+  s.slot = RenderInputSlot(0, offset);
   RenderGraphicsPipelineDesc d;
   d.pipelineLayout = g.layout.get();
   d.vertexShader = vs;
   d.pixelShader = ps;
-  d.primitiveTopology = topo;
+  d.primitiveTopology = RenderPrimitiveTopology(r.topo);
   d.renderTargetFormat[0] = kSceneFormat;
-  d.multisampling = g.bound_scene ? g.msaa : RenderMultisampling();
-  const DrawState& st = g_draw_state;
-  d.alphaToCoverageEnabled = g.bound_scene && st.alpha_to_mask && g.msaa.sampleCount > 1;
+  d.multisampling = r.scene ? msaa : RenderMultisampling();
+  d.alphaToCoverageEnabled = r.scene && r.a2c && msaa.sampleCount > 1;
   RenderBlendDesc blend = RenderBlendDesc::Copy();
-  blend.blendEnabled = st.blend;
-  blend.srcBlend = to_blend(st.src); blend.dstBlend = to_blend(st.dst); blend.blendOp = to_blend_op(st.op);
-  blend.srcBlendAlpha = to_blend_alpha(st.src_a); blend.dstBlendAlpha = to_blend_alpha(st.dst_a); blend.blendOpAlpha = to_blend_op(st.op_a);
-  blend.renderTargetWriteMask = st.write_mask;
+  blend.blendEnabled = r.blend != 0;
+  blend.srcBlend = to_blend(r.src); blend.dstBlend = to_blend(r.dst); blend.blendOp = to_blend_op(r.op);
+  blend.srcBlendAlpha = to_blend_alpha(r.src_a); blend.dstBlendAlpha = to_blend_alpha(r.dst_a); blend.blendOpAlpha = to_blend_op(r.op_a);
+  blend.renderTargetWriteMask = r.write_mask;
   d.renderTargetBlend[0] = blend;
-  d.depthEnabled = g.bound_scene && st.z_enable;
-  d.depthWriteEnabled = g.bound_scene && st.z_enable && st.z_write;
-  d.depthFunction = to_cmp(st.z_func);
+  d.depthEnabled = r.z_enable != 0;
+  d.depthWriteEnabled = r.z_enable && r.z_write;
+  d.depthFunction = to_cmp(r.z_func);
   d.frontFace = RenderFrontFace::CLOCKWISE;
-  d.cullMode = (st.cull & 3) == 0 ? RenderCullMode::NONE : st.cull == 2 ? RenderCullMode::FRONT : RenderCullMode::BACK;
+  d.cullMode = r.cull == 0 ? RenderCullMode::NONE : r.cull == 1 ? RenderCullMode::FRONT : RenderCullMode::BACK;
   d.renderTargetCount = 1;
-  d.depthTargetFormat = g.bound_scene ? RenderFormat::D32_FLOAT : RenderFormat::UNKNOWN;
-  d.inputSlots = slots.data();
-  d.inputSlotsCount = uint32_t(slots.size());
-  d.inputElements = inputs.data();
-  d.inputElementsCount = uint32_t(inputs.size());
+  d.depthTargetFormat = r.scene ? RenderFormat::D32_FLOAT : RenderFormat::UNKNOWN;
+  d.inputSlots = &s.slot;
+  d.inputSlotsCount = 1;
+  d.inputElements = s.inputs.data();
+  d.inputElementsCount = uint32_t(s.inputs.size());
+  return d;
+}
+
+// A pipeline Plume could not create still comes back, holding no native object
+// (each backend's own type: a D3D12 cast of a Vulkan pipeline reads garbage).
+bool pipeline_valid(RenderPipeline* p) {
+  if (!p) return false;
+#if GE_NATIVE_D3D12
+  if (!g_vulkan) return static_cast<D3D12GraphicsPipeline*>(p)->d3d != nullptr;
+#endif
+  return static_cast<VulkanGraphicsPipeline*>(p)->vk != VK_NULL_HANDLE;
+}
+
+struct PipeJob {
+  PipeRecipe r;
+  RenderMultisampling msaa;
+  uint64_t key = 0;
+  enum State : uint8_t { kQueued, kRunning, kDone } state = kQueued;
+  std::unique_ptr<RenderPipeline> pipeline;
+  double ms = 0;
+};
+
+// File: header, then records (recipe + the stage it was first used in).
+struct RecipeFileHeader {
+  char magic[8];
+  uint32_t version, record_bytes;
+};
+struct RecipeRecord {
+  PipeRecipe r;
+  uint32_t stage = 0, reserved = 0;
+};
+constexpr char kRecipeMagic[8] = {'G', 'E', 'P', 'I', 'P', 'E', 'S', '\0'};
+
+struct Prebuild {
+  // Game thread only.
+  bool loaded = false, ready = false, user_file_ok = false;
+  std::vector<PipeRecipe> recipes;
+  std::unordered_map<uint64_t, uint32_t> ids;             // recipe_id -> index in recipes
+  std::unordered_set<uint64_t> stage_ids;                 // (recipe, stage) pairs known
+  std::unordered_map<uint32_t, std::vector<uint32_t>> by_stage;  // stage -> recipes used there
+  uint32_t stage = ~0u;                                   // the stage being loaded or played
+  std::unordered_multimap<uint64_t, uint32_t> by_shader;  // shader hash -> recipe (as its vs or ps)
+  std::unordered_set<uint64_t> live_vs, live_ps;          // shader hashes seen this run
+  std::unordered_set<uint64_t> handed;                    // pipeline keys given to the workers
+  FILE* record = nullptr;
+  uint32_t shipped = 0, user = 0, recorded = 0;
+  uint32_t waits = 0, taken_over = 0, game_thread_builds = 0, missing = 0;
+  double wait_ms = 0;
+  uint32_t batch = 0;        // jobs handed out since the workers were last idle
+  double batch_start = 0;
+  // Shared with the workers (under m).
+  std::mutex m;
+  std::condition_variable work, done;
+  std::deque<std::shared_ptr<PipeJob>> queue;
+  std::unordered_map<uint64_t, std::shared_ptr<PipeJob>> jobs;  // queued or running
+  std::vector<std::shared_ptr<PipeJob>> finished;               // for the game thread to pick up
+  std::unordered_map<uint64_t, std::unique_ptr<RenderShader>> modules;  // the workers' shaders, by hash
+  uint32_t threads = 0, running = 0, busy = 0, built = 0, failed = 0;
+  double build_ms = 0;
+  bool stopping = false;
+};
+Prebuild& prebuild() {
+  static Prebuild* p = new Prebuild;  // never destroyed: its threads may outlive static destruction
+  return *p;
+}
+
+std::wstring user_recipes_path() {
+  std::wstring dir = ge::native_shaders::CacheDir();  // ...\native_shaders\v<translation>
+  const size_t slash = dir.find_last_of(L"\\/");
+  if (slash != std::wstring::npos) dir.resize(slash);  // recipes don't depend on the translation
+  return dir + L"\\pipelines.bin";
+}
+
+// A recipe used in a stage; false if that pair is known already.
+bool add_record(const PipeRecipe& r, uint32_t stage) {
+  Prebuild& p = prebuild();
+  const uint64_t id = recipe_id(r);
+  if (!p.stage_ids.insert(id ^ (uint64_t(stage) + 1) * 0x9E3779B97F4A7C15ull).second) return false;
+  auto [it, added] = p.ids.try_emplace(id, uint32_t(p.recipes.size()));
+  if (added) {
+    p.recipes.push_back(r);
+    p.by_shader.emplace(r.vs, it->second);
+    if (r.ps != r.vs) p.by_shader.emplace(r.ps, it->second);
+  }
+  p.by_stage[stage].push_back(it->second);
+  return true;
+}
+
+// Reads a recipe file; false if it is missing or not this version's.
+bool load_recipe_file(const std::wstring& path, uint32_t& added) {
+  FILE* f = _wfopen(path.c_str(), L"rb");
+  if (!f) return false;
+  RecipeFileHeader h{};
+  bool ok = std::fread(&h, sizeof(h), 1, f) == 1 && std::memcmp(h.magic, kRecipeMagic, 8) == 0 &&
+            h.version == kRecipeVersion && h.record_bytes == sizeof(RecipeRecord);
+  RecipeRecord rec;
+  while (ok && std::fread(&rec, sizeof(rec), 1, f) == 1)
+    if (rec.r.inputs <= kRecipeMaxInputs && add_record(rec.r, rec.stage)) ++added;
+  std::fclose(f);
+  return ok;
+}
+
+// The release's list (native_pipelines.txt, tools/export_pipeline_recipes.py):
+// a "GEPIPES <version> <record bytes>" line, then one record a line in hex.
+bool load_recipe_text(const std::wstring& path, uint32_t& added) {
+  FILE* f = _wfopen(path.c_str(), L"rb");
+  if (!f) return false;
+  auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+  char line[512];
+  bool header = false;
+  while (std::fgets(line, sizeof(line), f)) {
+    if (line[0] == '#' || line[0] == '\r' || line[0] == '\n') continue;
+    if (!header) {
+      unsigned version = 0, bytes = 0;
+      header = std::sscanf(line, "GEPIPES %u %u", &version, &bytes) == 2 && version == kRecipeVersion &&
+               bytes == sizeof(RecipeRecord);
+      if (!header) break;
+      continue;
+    }
+    RecipeRecord rec;
+    uint8_t* out = reinterpret_cast<uint8_t*>(&rec);
+    size_t i = 0;
+    for (; i < sizeof(rec); ++i) {
+      const int hi = hex(line[2 * i]), lo = hi < 0 ? -1 : hex(line[2 * i + 1]);
+      if (lo < 0) break;
+      out[i] = uint8_t(hi << 4 | lo);
+    }
+    if (i == sizeof(rec) && rec.r.inputs <= kRecipeMaxInputs && add_record(rec.r, rec.stage)) ++added;
+  }
+  std::fclose(f);
+  return header;
+}
+
+void load_recipes() {
+  Prebuild& p = prebuild();
+  if (p.loaded) return;
+  p.loaded = true;
+  const std::wstring exe = exe_dir();
+  for (const std::wstring& file : {exe + L"\\resources\\native_pipelines.txt", exe + L"\\native_pipelines.txt"})
+    if (load_recipe_text(file, p.shipped)) break;
+  p.user_file_ok = load_recipe_file(user_recipes_path(), p.user);
+  REXKRNL_INFO("GENATIVE pipeline recipes: {} from the release, {} recorded on this PC ({} pipelines, {} stages)",
+               p.shipped, p.user, p.recipes.size(), p.by_stage.size());
+}
+
+// A pipeline used in a stage for the first time this run: remembered for the
+// next runs (if that pair is new).
+void record_recipe(const PipeRecipe& r, uint32_t stage) {
+  Prebuild& p = prebuild();
+  if (!p.loaded || !add_record(r, stage)) return;
+  if (!p.record) {
+    // A file from another recipe version (or none) starts again.
+    p.record = _wfopen(user_recipes_path().c_str(), p.user_file_ok ? L"ab" : L"wb");
+    if (!p.record) return;
+    if (!p.user_file_ok) {
+      RecipeFileHeader h{};
+      std::memcpy(h.magic, kRecipeMagic, 8);
+      h.version = kRecipeVersion;
+      h.record_bytes = sizeof(RecipeRecord);
+      std::fwrite(&h, sizeof(h), 1, p.record);
+      p.user_file_ok = true;
+    }
+  }
+  RecipeRecord rec;
+  rec.r = r;
+  rec.stage = stage;
+  std::fwrite(&rec, sizeof(rec), 1, p.record);
+  std::fflush(p.record);
+  ++p.recorded;
+}
+
+void lower_thread_priority() {
+#if defined(_WIN32)
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#else
+  setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 5);  // a per-thread nice on Linux
+#endif
+}
+
+// The workers' copy of a translated shader (waiting for its translation if
+// that is still running).
+RenderShader* worker_shader(uint64_t hash, bool vertex) {
+  Prebuild& p = prebuild();
+  const uint64_t id = hash ^ (vertex ? 0x9E3779B97F4A7C15ull : 0);
+  {
+    std::lock_guard lock(p.m);
+    if (const auto it = p.modules.find(id); it != p.modules.end()) return it->second.get();
+  }
+  std::vector<uint8_t> code;
+  const std::wstring& dir = ge::native_shaders::CacheDir();
+  auto read = [&] {
+    wchar_t name[64];
+    for (const wchar_t* kind : {vertex ? L"vs." : L"ps.", L""}) {
+      swprintf(name, 64, L"\\%016llX.%ls%ls", static_cast<unsigned long long>(hash), kind,
+               ge::native_shaders::FinalExtension());
+      FILE* f = _wfopen((dir + name).c_str(), L"rb");
+      if (!f) continue;
+      std::fseek(f, 0, SEEK_END);
+      code.resize(size_t(std::max(0L, std::ftell(f))));
+      std::fseek(f, 0, SEEK_SET);
+      const bool ok = !code.empty() && std::fread(code.data(), 1, code.size(), f) == code.size();
+      std::fclose(f);
+      if (ok) return true;
+    }
+    return false;
+  };
+  const bool have = read() || (ge::native_shaders::Wait(hash) && read());
+  {
+    std::lock_guard lock(p.m);
+    if (!have) return nullptr;  // not translated (yet): handed out again once this run sees it
+    if (p.stopping) return nullptr;
+    ++p.busy;
+  }
+  std::unique_ptr<RenderShader> shader = g.device->createShader(
+      code.data(), code.size(), "main", g_vulkan ? RenderShaderFormat::SPIRV : RenderShaderFormat::DXIL);
+  std::lock_guard lock(p.m);
+  --p.busy;
+  auto& slot = p.modules[id];
+  if (!slot) slot = std::move(shader);
+  return slot.get();
+}
+
+void prebuild_worker() {
+  lower_thread_priority();
+  Prebuild& p = prebuild();
+  for (;;) {
+    std::shared_ptr<PipeJob> job;
+    {
+      std::unique_lock lock(p.m);
+      p.work.wait(lock, [&] { return p.stopping || !p.queue.empty(); });
+      if (p.stopping) return;
+      job = std::move(p.queue.front());
+      p.queue.pop_front();
+      job->state = PipeJob::kRunning;
+      ++p.running;
+    }
+    const double t0 = now_ms();
+    std::unique_ptr<RenderPipeline> pipe;
+    RenderShader* vs = worker_shader(job->r.vs, true);
+    RenderShader* ps = vs ? worker_shader(job->r.ps, false) : nullptr;
+    if (vs && ps) {
+      bool go = false;
+      {
+        std::lock_guard lock(p.m);
+        if (!p.stopping) { ++p.busy; go = true; }
+      }
+      if (go) {
+        PipeDescStorage s;
+        pipe = g.device->createGraphicsPipeline(recipe_desc(job->r, vs, ps, job->msaa, s));
+        if (!pipeline_valid(pipe.get())) pipe.reset();
+        std::lock_guard lock(p.m);
+        --p.busy;
+      }
+    }
+    {
+      std::lock_guard lock(p.m);
+      job->ms = now_ms() - t0;
+      job->pipeline = std::move(pipe);
+      job->state = PipeJob::kDone;
+      ++(job->pipeline ? p.built : p.failed);
+      p.build_ms += job->ms;
+      p.jobs.erase(job->key);
+      p.finished.push_back(std::move(job));
+      --p.running;
+      if (p.queue.empty() && p.running == 0) p.modules.clear();  // nothing left that needs them
+    }
+    p.done.notify_all();
+  }
+}
+
+// Exit: no worker may still be using the device when it is destroyed.
+void prebuild_stop() {
+  Prebuild& p = prebuild();
+  std::unique_lock lock(p.m);
+  p.stopping = true;
+  p.queue.clear();
+  p.work.notify_all();
+  p.done.wait_for(lock, std::chrono::seconds(3), [&] { return p.busy == 0; });
+}
+
+void hand_to_workers(const PipeRecipe& r) {
+  Prebuild& p = prebuild();
+  const uint64_t key = pipe_key(r, g.msaa.sampleCount);
+  if (g.pipelines.count(key) || !p.handed.insert(key).second) return;
+  auto job = std::make_shared<PipeJob>();
+  job->r = r;
+  job->msaa = g.msaa;
+  job->key = key;
+  {
+    std::lock_guard lock(p.m);
+    if (p.stopping) return;
+    if (!p.threads) {
+      int32_t n = REXCVAR_GET(gpu_native_pipeline_threads);
+      if (n <= 0) {
+        const unsigned hc = std::thread::hardware_concurrency();
+        n = hc >= 16 ? 4 : hc >= 8 ? 3 : hc >= 4 ? 2 : 1;  // the Deck (8): 3; shader translation has its own
+      }
+      p.threads = uint32_t(std::min(n, 8));
+      for (uint32_t i = 0; i < p.threads; ++i) std::thread(prebuild_worker).detach();
+      std::atexit(prebuild_stop);
+    }
+    if (p.batch == 0) p.batch_start = now_ms();
+    ++p.batch;
+    p.jobs[key] = job;
+    p.queue.push_back(std::move(job));
+  }
+  p.work.notify_one();
+}
+
+// Every known recipe whose shaders this run has seen (device up, or a new
+// sample count).
+void prebuild_scan() {
+  Prebuild& p = prebuild();
+  if (!p.ready) return;
+  for (const PipeRecipe& r : p.recipes)
+    if (p.live_vs.count(r.vs) && p.live_ps.count(r.ps)) hand_to_workers(r);
+}
+
+// The stage changed (checked as the game registers a level's shaders, early in
+// its load, and at each frame's first draw): its pipelines go to the workers.
+void prebuild_check_stage() {
+  Prebuild& p = prebuild();
+  const uint32_t stage = g32(0x82423E00u);
+  if (stage == p.stage) return;
+  p.stage = stage;
+  if (!p.ready) return;
+  const auto it = p.by_stage.find(stage);
+  if (it == p.by_stage.end()) return;
+  for (uint32_t index : it->second) hand_to_workers(p.recipes[index]);
+  REXKRNL_INFO("GENATIVE stage {}: building its {} remembered pipelines on worker threads", stage, it->second.size());
+}
+
+void prebuild_device_ready() {
+  Prebuild& p = prebuild();
+  if (!REXCVAR_GET(gpu_native_prebuild_pipelines)) return;
+  load_recipes();
+  p.ready = true;
+  p.stage = ~0u;
+  prebuild_check_stage();
+  prebuild_scan();
+}
+
+void pipelines_shader_seen(uint64_t hash, bool vertex) {
+  if (!REXCVAR_GET(gpu_native_prebuild_pipelines)) return;
+  Prebuild& p = prebuild();
+  if (!(vertex ? p.live_vs : p.live_ps).insert(hash).second || !p.ready) return;
+  const auto [first, last] = p.by_shader.equal_range(hash);
+  for (auto it = first; it != last; ++it) {
+    const PipeRecipe& r = p.recipes[it->second];
+    if ((vertex ? r.vs : r.ps) == hash && p.live_vs.count(r.vs) && p.live_ps.count(r.ps)) hand_to_workers(r);
+  }
+}
+
+// Once a frame: pipelines the workers finished go into the game thread's map.
+void prebuild_collect() {
+  Prebuild& p = prebuild();
+  if (p.batch == 0) return;
+  std::vector<std::shared_ptr<PipeJob>> got;
+  bool idle;
+  uint32_t built;
+  double build_ms;
+  {
+    std::lock_guard lock(p.m);
+    got.swap(p.finished);
+    idle = p.queue.empty() && p.running == 0;
+    built = p.built; build_ms = p.build_ms;
+  }
+  for (const std::shared_ptr<PipeJob>& job : got) {
+    if (job->pipeline) {
+      g.pipelines.try_emplace(job->key).first->second.pipeline = std::move(job->pipeline);
+    } else {
+      // Not built there (a shader not translated yet, or creation failed): its
+      // draw makes it (and says why), or it is handed out again once both its
+      // shaders have been seen.
+      p.handed.erase(job->key);
+      ++p.missing;
+    }
+  }
+  if (idle) {
+    REXKRNL_INFO("GENATIVE pre-built {} pipelines in {:.0f} ms on {} threads (this run: {} built, {} not, {:.0f} ms "
+                 "of work; draws waited for {} ({:.1f} ms), took {} back from the queue, built {} unknown ones; {} "
+                 "recipes known)",
+                 p.batch, now_ms() - p.batch_start, p.threads, built, p.missing, build_ms, p.waits, p.wait_ms,
+                 p.taken_over, p.game_thread_builds, p.recipes.size());
+    p.batch = 0;
+  }
+}
+
+// The draw's pipeline from the workers, if they have it: waited for while
+// being built; a queued one is taken back (false: build it here).
+bool prebuild_take(uint64_t key, std::unique_ptr<RenderPipeline>& out) {
+  Prebuild& p = prebuild();
+  if (!p.handed.count(key)) return false;
+  std::unique_lock lock(p.m);
+  if (const auto it = p.jobs.find(key); it != p.jobs.end()) {
+    std::shared_ptr<PipeJob> job = it->second;
+    if (job->state == PipeJob::kQueued) {
+      p.queue.erase(std::find(p.queue.begin(), p.queue.end(), job));
+      p.jobs.erase(it);
+      ++p.taken_over;
+      return false;
+    }
+    const double t0 = now_ms();
+    p.done.wait(lock, [&] { return job->state == PipeJob::kDone; });
+    const double waited = now_ms() - t0;
+    ++p.waits;
+    p.wait_ms += waited;
+    g.pipe_ms += waited;  // (the long-frame log's pipeline time on the game thread)
+    ++g.pipe_n;
+  }
+  for (auto it = p.finished.begin(); it != p.finished.end(); ++it) {
+    if ((*it)->key != key) continue;
+    out = std::move((*it)->pipeline);
+    p.finished.erase(it);
+    break;
+  }
+  return out != nullptr;
+}
+
+RenderPipeline* pipeline_for(RenderShader* vs, RenderShader* ps, uint64_t vs_hash, uint64_t ps_hash,
+                             const std::vector<Element>& els, RenderPrimitiveTopology topo) {
+  const PipeRecipe r = make_recipe(vs_hash, ps_hash, els, topo, g.bound_scene, g_draw_state);
+  const uint64_t key = pipe_key(r, g.msaa.sampleCount);
+  const uint32_t stage = prebuild().stage;
+  if (const auto it = g.pipelines.find(key); it != g.pipelines.end()) {
+    Native::PipeEntry& e = it->second;
+    if (e.stage != stage && e.pipeline) record_recipe(r, stage);  // first use in this stage
+    e.stage = stage;
+    return e.pipeline.get();  // null: failed before
+  }
+  std::unique_ptr<RenderPipeline> p;
+  if (prebuild_take(key, p)) {
+    record_recipe(r, stage);
+    Native::PipeEntry& e = g.pipelines[key];
+    e.pipeline = std::move(p);
+    e.stage = stage;
+    return e.pipeline.get();
+  }
+  PipeDescStorage s;
+  const RenderGraphicsPipelineDesc d = recipe_desc(r, vs, ps, g.msaa, s);
   if (REXCVAR_GET(gpu_native_log_creation)) {
     std::string desc;
-    for (const RenderInputElement& in : inputs)
+    for (const RenderInputElement& in : s.inputs)
       desc += fmt::format(" {}{}:slot{}+{}:fmt{}", in.semanticName, in.semanticIndex, in.slotIndex,
                           in.alignedByteOffset, int(in.format));
-    for (const RenderInputSlot& sl : slots) desc += fmt::format(" [slot {} stride {}]", sl.index, sl.stride);
-    REXKRNL_INFO("GENATIVE pipeline {:016X}:{}", key, desc);
+    desc += fmt::format(" [slot {} stride {}]", s.slot.index, s.slot.stride);
+    REXKRNL_INFO("GENATIVE pipeline {:016X} (vs {:016X} ps {:016X}):{}", key, vs_hash, ps_hash, desc);
   }
   const double t0 = now_ms();
   p = g.device->createGraphicsPipeline(d);
   g.pipe_ms += now_ms() - t0;
   ++g.pipe_n;
   drain_debug_messages("pipeline");
-  if (p && !static_cast<D3D12GraphicsPipeline*>(p.get())->d3d) {
+  ++prebuild().game_thread_builds;
+  if (!pipeline_valid(p.get())) {
     REXKRNL_WARN("GENATIVE pipeline {:016X} failed to create; its draws are skipped", key);
     p.reset();
+  } else {
+    record_recipe(r, stage);
   }
-  return p.get();
+  Native::PipeEntry& e = g.pipelines[key];
+  e.pipeline = std::move(p);
+  e.stage = stage;
+  return e.pipeline.get();
 }
 
 // One draw. indices == nullptr: non-indexed, `count` vertices from `first`.
@@ -3791,7 +4409,7 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
     g.depth_written = true;
     ++g.depth_gen;
   }
-  RenderPipeline* pipe = pipeline_for(vs, ps, from_shader ? vs_obj : decl, els, topo, slots);
+  RenderPipeline* pipe = pipeline_for(vs, ps, vsh.hash, g.shaders[g32(dev + kDevPixelShader)].hash, els, topo);
   if (!pipe) { ++g.skipped; ++g.skip_reason[5]; return; }
   g_vs_cb_bytes = g.shaders[vs_obj].cb_bytes;
   g_ps_cb_bytes = g.shaders[g32(dev + kDevPixelShader)].cb_bytes;
@@ -3923,14 +4541,18 @@ void copy_scene_to(RenderTexture* dst) {
 // keeps them there. Frames arriving after their moment present at once (and
 // the schedule re-anchors after a real hitch).
 void precise_wait_until(double target_ms) {
-  static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
   const double ahead = 0.7;
   const double now = now_ms();
+#if defined(_WIN32)
+  static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
   if (timer && target_ms - now > ahead) {
     LARGE_INTEGER due;
     due.QuadPart = -int64_t((target_ms - now - ahead) * 10000.0);
     if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
   }
+#else
+  if (target_ms - now > ahead) PreciseSleepMicroseconds(uint64_t((target_ms - now - ahead) * 1000.0));
+#endif
   while (now_ms() < target_ms) std::this_thread::yield();
 }
 
@@ -4038,6 +4660,7 @@ void screenshot_record() {
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0,
                          nullptr);
   } else {
+#if GE_NATIVE_D3D12
     D3D12_TEXTURE_COPY_LOCATION dst{}, from{};
     dst.pResource = static_cast<D3D12Buffer*>(g_shot.buffer.get())->d3d;
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -4046,6 +4669,7 @@ void screenshot_record() {
     from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     from.SubresourceIndex = 0;
     static_cast<D3D12CommandList*>(g.cmd)->d3d->CopyTextureRegion(&dst, 0, 0, 0, &from, nullptr);
+#endif
   }
   g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(src, RenderTextureLayout::SHADER_READ));
   g_shot.pending = true;
@@ -4124,6 +4748,7 @@ void present_frame() {
     p1 = p2 = now_ms();
     submit_frame_lists(nullptr, 0, nullptr, 0);
     p3 = now_ms();
+#if GE_NATIVE_D3D12
   } else if (g.out.presenter) {
     const uint32_t k = g.out.next;
     have_image = !hide && copy_to_presenter_texture(k);
@@ -4139,6 +4764,7 @@ void present_frame() {
       g.out.tex_ready[k] = g.out.ready_value;
     }
     p3 = now_ms();
+#endif
   } else {
   if (g.swapchain->needsResize()) {
     for (uint32_t i = 0; i < kFrames; ++i)
@@ -4211,6 +4837,7 @@ void present_frame() {
     pace_present();
     if (g.out.vk) {
       present_to_presenter_vk(vk_frame);  // (reports the vblank itself, once handed over)
+#if GE_NATIVE_D3D12
     } else if (g.out.presenter) {
       present_to_presenter(g.out.next);
       g.out.next = (g.out.next + 1) % 3;
@@ -4220,6 +4847,7 @@ void present_frame() {
       // something else repainted the window (the black main menu). This frame
       // is already paced: report a vblank that puts its moment just after now.
       report_frame_to_presenter(g.out.presenter, std::chrono::steady_clock::now(), 2000);
+#endif
     } else {
       g.swapchain->present(index, &signal, 1);
     }
@@ -4522,6 +5150,7 @@ void NativeReportDeviceLost() { report_device_lost(); }
 // D3D12 breadcrumbs and page-fault data for the devices made from here on. Called
 // before the presenter makes its device: the native renderer's D3D12CreateDevice
 // on the same GPU gets that same device back.
+#if GE_NATIVE_D3D12
 void NativeEnableDred() {
   if (!REXCVAR_GET(gpu_native_dred)) return;
   ID3D12DeviceRemovedExtendedDataSettings* dred = nullptr;
@@ -4532,6 +5161,10 @@ void NativeEnableDred() {
   }
 }
 bool NativeDeviceLost() { return g_watch_dev && g_watch_dev->GetDeviceRemovedReason() != S_OK; }
+#else
+void NativeEnableDred() {}
+bool NativeDeviceLost() { return false; }
+#endif
 }  // namespace ge
 #define NATIVE_ON() ge::NativeRendererActive()
 
@@ -4545,11 +5178,15 @@ void ge_native_frame_wait(PPCRegister& r3, PPCRegister& r31, PPCRegister& r23) {
   const uint64_t frame_us = r23.u64 / 60;
   constexpr uint64_t kMarginUs = 1500;
   if (r3.u64 < r31.u64 || elapsed >= frame_us || frame_us - elapsed <= kMarginUs || frame_us > 100000) return;
+#if defined(_WIN32)
   static thread_local HANDLE timer =
       CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
   LARGE_INTEGER due;
   due.QuadPart = -int64_t(frame_us - elapsed - kMarginUs) * 10;  // 100 ns units
   if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+#else
+  PreciseSleepMicroseconds(frame_us - elapsed - kMarginUs);
+#endif
 }
 
 // D3DDevice_SetGammaRamp(pDevice, Flags, pRamp): D3DGAMMARAMP, 256 big-endian
@@ -4588,13 +5225,13 @@ extern "C" REX_FUNC(sub_8218F820) {
 // and watch it for translating ahead (warm_registered_shaders).
 extern "C" REX_FUNC(sub_8218DFF8) {
   const uint32_t object = ctx.r3.u32;
-  if (NATIVE_ON()) { g.shaders.erase(object); g.created_blobs.erase(object); }
+  if (NATIVE_ON()) { g.shaders.erase(object); g.created_blobs.erase(object); prebuild_check_stage(); }
   __imp__sub_8218DFF8(ctx, base);
   if (NATIVE_ON() && object) g.warm[object] = {true, 0, g.frames};
 }
 extern "C" REX_FUNC(sub_8218DE00) {
   const uint32_t object = ctx.r3.u32;
-  if (NATIVE_ON()) { g.shaders.erase(object); g.created_blobs.erase(object); }
+  if (NATIVE_ON()) { g.shaders.erase(object); g.created_blobs.erase(object); prebuild_check_stage(); }
   __imp__sub_8218DE00(ctx, base);
   if (NATIVE_ON() && object) g.warm[object] = {false, 0, g.frames};
 }
@@ -4773,7 +5410,8 @@ void frame_stats(double interval_ms, double swap_ms) {
 // Test: with RenderDoc attached (renderdoccmd capture), CVAR=gpu_native_rdc_capture=true
 // on the pipe captures the next whole frame: the native renderer's device Swap to
 // Swap in native mode, the next presented frame (the Xenos path's) otherwise.
-#if GE_HAS_RENDERDOC
+// (Windows only: the capture test runs against renderdoc.dll.)
+#if GE_HAS_RENDERDOC && GE_NATIVE_D3D12
 RENDERDOC_API_1_0_1* renderdoc_api() {
   static RENDERDOC_API_1_0_1* api = []() -> RENDERDOC_API_1_0_1* {
     HMODULE m = GetModuleHandleA("renderdoc.dll");

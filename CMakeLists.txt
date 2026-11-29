@@ -42,15 +42,37 @@ set(GE_SOURCES
     src/ge_username.cpp
     src/ge_ce_patches.cpp
     src/ge_native_menu.cpp
-    src/ge_lan_adapters.cpp
-    src/ge_lan_diagnostics.cpp
     src/ge_portraits.cpp
-    src/ge_gpu_detect.cpp
-    src/ge_native_probe.cpp
-    src/ge_native_gpu.cpp
-    src/ge_native_shaders.cpp
     src/ge_hit_fixes.cpp
+    src/ge_setup.cpp
 )
+# The native renderer (Plume, XenosRecomp, Microsoft's shader compiler), the
+# GPU detection behind Render Scale "Auto" and the LAN adapter names / firewall
+# log lines are Windows only; elsewhere the classic renderer runs,
+# ge_native_stubs.cpp stands in for the rest and ge_lan_adapters_posix.cpp
+# lists the adapters.
+if(WIN32)
+    list(APPEND GE_SOURCES
+        src/ge_lan_adapters.cpp
+        src/ge_lan_diagnostics.cpp
+        src/ge_gpu_detect.cpp
+        src/ge_native_probe.cpp
+        src/ge_native_gpu.cpp
+        src/ge_native_shaders.cpp
+    )
+else()
+    list(APPEND GE_SOURCES src/ge_native_stubs.cpp src/ge_lan_adapters_posix.cpp)
+    # Linux also builds the native renderer (Plume on Vulkan only, see below);
+    # ge_native_stubs.cpp then keeps only the display / GPU-detection stand-ins.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        list(APPEND GE_SOURCES
+            src/ge_native_probe.cpp
+            src/ge_native_gpu.cpp
+            src/ge_native_shaders.cpp
+            src/ge_guarded_read.cpp
+        )
+    endif()
+endif()
 
 # The release version: VERSION is the single source of truth (Make-Release.ps1
 # and Build-Stubs.ps1 read the same file). It goes into the exe's version
@@ -98,15 +120,39 @@ endif()
 # internal target/app name "ge" (which still drives ge.toml / the user data dir).
 set_target_properties(ge PROPERTIES OUTPUT_NAME "GoldenEye 007")
 
+# The SDK sets REXGLUE_ROOT in its own directory scope only; its macOS helper
+# (staging MoltenVK next to the game) reads it from ours.
+if(APPLE AND REXSDK_DIR AND NOT REXGLUE_ROOT)
+    set(REXGLUE_ROOT "${REXSDK_DIR}")
+endif()
+
 rexglue_setup_target(ge GPU_PLUGINS xenos)
+
+# macOS file systems are case-insensitive by default: with the project folder on
+# the include path, the VERSION file shadows the C++ <version> header. Nothing
+# includes from the project folder itself (src/ and generated/ are on the path),
+# so it is taken off again.
+if(APPLE)
+    foreach(_ge_target ge ge_recomp)
+        if(TARGET ${_ge_target})
+            get_target_property(_ge_dirs ${_ge_target} INCLUDE_DIRECTORIES)
+            list(REMOVE_ITEM _ge_dirs "${CMAKE_CURRENT_SOURCE_DIR}")
+            set_target_properties(${_ge_target} PROPERTIES INCLUDE_DIRECTORIES "${_ge_dirs}")
+        endif()
+    endforeach()
+endif()
 
 # x86-64-v2 (SSE4.2) so pre-2013 CPUs without AVX2 run it too (issue #22);
 # v3 was ~7-12% less CPU time. -ffp-contract=off keeps
-# float results identical to the guest (no fused multiply-add).
-if(NOT REX_X86_MARCH)  # set by the SDK's CMakeLists; an installed SDK doesn't
-  set(REX_X86_MARCH "x86-64-v2" CACHE STRING "x86-64 CPU level for the game code")
+# float results identical to the guest (no fused multiply-add). No -march on
+# arm64 (Apple Silicon, ARM Linux).
+target_compile_options(ge PRIVATE -ffp-contract=off)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
+  if(NOT REX_X86_MARCH)  # set by the SDK's CMakeLists; an installed SDK doesn't
+    set(REX_X86_MARCH "x86-64-v2" CACHE STRING "x86-64 CPU level for the game code")
+  endif()
+  target_compile_options(ge PRIVATE -march=${REX_X86_MARCH})
 endif()
-target_compile_options(ge PRIVATE -march=${REX_X86_MARCH} -ffp-contract=off)
 
 # Character pictures are read with WIC (ge_portraits.cpp).
 if(WIN32)
@@ -196,4 +242,71 @@ if(WIN32)
         target_include_directories(ge SYSTEM PRIVATE "${REXSDK_DIR}/thirdparty/renderdoc")
     endif()
     target_link_libraries(ge PRIVATE ge_vk_out)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The same renderer on Linux: Plume's Vulkan backend only (with SDL windows,
+    # so a fallback swap chain takes the game's SDL_Window), XenosRecomp, and
+    # DXC's libdxcompiler.so (HLSL -> SPIR-V; no dxil needed), staged beside the
+    # game. Frames go to the SDK's Vulkan presenter (ge_native_vk_out.cpp).
+    include(cmake/RendererPatches.cmake)
+    add_library(ge_plume STATIC "${GE_PLUME_DIR}/plume_vulkan.cpp")
+    target_include_directories(ge_plume PUBLIC "${GE_PLUME_DIR}")
+    set(_ge_plume_vk_includes
+        "${GE_PLUME_DIR}/contrib/volk"
+        "${GE_PLUME_DIR}/contrib/Vulkan-Headers/include"
+        "${GE_PLUME_DIR}/contrib/VulkanMemoryAllocator/include")
+    target_include_directories(ge_plume PRIVATE ${_ge_plume_vk_includes})
+    set_source_files_properties(src/ge_native_gpu.cpp PROPERTIES INCLUDE_DIRECTORIES "${_ge_plume_vk_includes}")
+    target_compile_definitions(ge_plume PUBLIC PLUME_SDL_VULKAN_ENABLED)
+    target_compile_options(ge_plume PRIVATE -w)
+    target_link_libraries(ge_plume PUBLIC SDL3::SDL3 ${CMAKE_DL_LIBS})
+    target_link_libraries(ge PRIVATE ge_plume)
+
+    set(_ge_xr "${GE_XENOSRECOMP_DIR}/XenosRecomp")
+    set(_ge_dxc "${GE_XENOSRECOMP_DIR}/thirdparty/dxc-bin")
+    add_library(ge_xenosrecomp STATIC "${_ge_xr}/shader_recompiler.cpp")
+    target_include_directories(ge_xenosrecomp PUBLIC
+        "${_ge_xr}"
+        "${_ge_dxc}/inc"
+        "${GE_XENOSRECOMP_DIR}/thirdparty/smol-v/source"
+        "${GE_XENOSRECOMP_DIR}/thirdparty/zstd/lib"
+        "${GE_XENOSRECOMP_DIR}/thirdparty/xxHash")
+    target_precompile_headers(ge_xenosrecomp PRIVATE "${_ge_xr}/pch.h")
+    target_compile_options(ge_xenosrecomp PRIVATE -w -fms-extensions)
+    target_link_libraries(ge_xenosrecomp PUBLIC fmt::fmt)
+    target_link_libraries(ge PRIVATE ge_xenosrecomp)
+    # DXC's WinAdapter.h declares its COM interfaces with __declspec(uuid(...)).
+    set_property(SOURCE src/ge_native_shaders.cpp APPEND PROPERTY COMPILE_OPTIONS -fms-extensions)
+    file(READ "${_ge_xr}/shader_common.h" _ge_shader_common)
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated_include/ge_shader_common.inc"
+        CONTENT "// Generated from XenosRecomp/shader_common.h by CMakeLists.txt.\nR\"GESC(@_ge_shader_common@)GESC\"\n"
+        @ONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ge_xr}/shader_common.h")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+        set(_ge_dxc_so "${_ge_dxc}/lib/arm64/libdxcompiler.so")
+    else()
+        set(_ge_dxc_so "${_ge_dxc}/lib/x64/libdxcompiler.so")
+    endif()
+    add_custom_command(TARGET ge POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_ge_dxc_so}" "$<TARGET_FILE_DIR:ge>")
+
+    add_library(ge_vk_out OBJECT src/ge_native_vk_out.cpp)
+    target_compile_features(ge_vk_out PRIVATE cxx_std_23)
+    target_link_libraries(ge_vk_out PRIVATE rex::runtime)
+    # renderdoc_app.h, which the SDK's Vulkan headers include.
+    if(rexglue_DIR AND EXISTS "${rexglue_DIR}/../../../include/renderdoc/renderdoc_app.h")
+        target_include_directories(ge_vk_out SYSTEM PRIVATE "${rexglue_DIR}/../../../include/renderdoc")
+    elseif(REXSDK_DIR AND EXISTS "${REXSDK_DIR}/thirdparty/renderdoc/renderdoc_app.h")
+        target_include_directories(ge_vk_out SYSTEM PRIVATE "${REXSDK_DIR}/thirdparty/renderdoc")
+    endif()
+    target_link_libraries(ge PRIVATE ge_vk_out)
+endif()
+
+# Pipeline recipes recorded playing the game (tools/export_pipeline_recipes.py): the
+# native renderer builds them while a level loads, so first visits don't stutter.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/native_pipelines.txt")
+    add_custom_command(TARGET ge POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/native_pipelines.txt" "$<TARGET_FILE_DIR:ge>")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/native_pipelines.txt")
 endif()

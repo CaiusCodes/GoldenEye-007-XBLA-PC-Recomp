@@ -208,6 +208,10 @@ foreach ($folder in @("textures", "portraits")) {
     Get-ChildItem -LiteralPath (Join-Path $packagingRoot $folder) -Filter *.png -File |
         ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $target }
 }
+# Pipeline recipes recorded playing the game: the native renderer builds them
+# while a level loads (tools/export_pipeline_recipes.py makes this list).
+$pipelineList = Join-Path $packagingRoot "native_pipelines.txt"
+if (Test-Path -LiteralPath $pipelineList) { Copy-Item -LiteralPath $pipelineList -Destination $runtimeStage }
 [System.IO.File]::WriteAllText((Join-Path $runtimeStage "version.txt"), $Version)
 
 # --- 4. Audit: nothing from the game package, no debug output, no user state -

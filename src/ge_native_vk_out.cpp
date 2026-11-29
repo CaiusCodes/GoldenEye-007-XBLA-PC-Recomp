@@ -5,6 +5,9 @@
 #include "ge_native_vk_out.h"
 
 #include <array>
+#if !defined(_WIN32)
+#include <unistd.h>  // close
+#endif
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -32,7 +35,13 @@ namespace util = rex::ui::vulkan::util;
 
 constexpr uint32_t kFrames = 3;
 constexpr VkFormat kFrameFormat = VK_FORMAT_B8G8R8A8_UNORM;  // the renderer's scene format
+// Frames are shared between the two devices as exported memory: a Win32 handle
+// on Windows, a file descriptor elsewhere.
+#if defined(_WIN32)
 constexpr VkExternalMemoryHandleTypeFlagBits kHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+#else
+constexpr VkExternalMemoryHandleTypeFlagBits kHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+#endif
 
 // The renderer's device functions (loaded through its own loader entry).
 struct RendererFns {
@@ -183,6 +192,7 @@ bool make_shared_frame(uint32_t k) {
     return false;
   img.width = s.width;
   img.height = s.height;
+#if defined(_WIN32)
   auto get_handle = reinterpret_cast<PFN_vkGetMemoryWin32HandleKHR>(
       s.vd->vulkan_instance()->functions().vkGetDeviceProcAddr(s.dev, "vkGetMemoryWin32HandleKHR"));
   if (!get_handle) return false;
@@ -192,16 +202,34 @@ bool make_shared_frame(uint32_t k) {
   get.handleType = kHandleType;
   HANDLE handle = nullptr;
   if (get_handle(s.dev, &get, &handle) != VK_SUCCESS || !handle) return false;
+#else
+  auto get_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+      s.vd->vulkan_instance()->functions().vkGetDeviceProcAddr(s.dev, "vkGetMemoryFdKHR"));
+  if (!get_fd) return false;
+  VkMemoryGetFdInfoKHR get{};
+  get.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+  get.memory = img.memory;
+  get.handleType = kHandleType;
+  int fd = -1;
+  if (get_fd(s.dev, &get, &fd) != VK_SUCCESS || fd < 0) return false;
+#endif
 
   // The renderer's side: the same image description, on the imported memory.
   bool ok = s.r.vkCreateImage(s.rdev, &info, nullptr, &s.rframe[k]) == VK_SUCCESS;
   VkMemoryRequirements rreq{};
   if (ok) s.r.vkGetImageMemoryRequirements(s.rdev, s.rframe[k], &rreq);
   ok = ok && rreq.size <= req.size;
+#if defined(_WIN32)
   VkImportMemoryWin32HandleInfoKHR import{};
   import.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
   import.handleType = kHandleType;
   import.handle = handle;
+#else
+  VkImportMemoryFdInfoKHR import{};
+  import.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+  import.handleType = kHandleType;
+  import.fd = fd;
+#endif
   VkMemoryDedicatedAllocateInfo rdedicated{};
   rdedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
   rdedicated.image = s.rframe[k];
@@ -217,10 +245,14 @@ bool make_shared_frame(uint32_t k) {
       break;
     }
   }
-  ok = ok && ralloc.memoryTypeIndex != UINT32_MAX &&
-       s.r.vkAllocateMemory(s.rdev, &ralloc, nullptr, &s.rmemory[k]) == VK_SUCCESS &&
-       s.r.vkBindImageMemory(s.rdev, s.rframe[k], s.rmemory[k], 0) == VK_SUCCESS;
+  const bool imported = ok && ralloc.memoryTypeIndex != UINT32_MAX &&
+                        s.r.vkAllocateMemory(s.rdev, &ralloc, nullptr, &s.rmemory[k]) == VK_SUCCESS;
+  ok = imported && s.r.vkBindImageMemory(s.rdev, s.rframe[k], s.rmemory[k], 0) == VK_SUCCESS;
+#if defined(_WIN32)
   CloseHandle(handle);
+#else
+  if (!imported) close(fd);  // a successful import owns the descriptor
+#endif
   return ok;
 }
 
@@ -405,7 +437,12 @@ bool Setup(const Renderer& renderer, rex::ui::Presenter* presenter, uint32_t wid
   s = State{};
   s.presenter = static_cast<VulkanPresenter*>(presenter);
   s.vd = s.presenter ? s.presenter->vulkan_device() : nullptr;
-  if (!s.vd || !s.vd->extensions().ext_KHR_external_memory_win32) {
+#if defined(_WIN32)
+  const bool can_share = s.vd && s.vd->extensions().ext_KHR_external_memory_win32;
+#else
+  const bool can_share = s.vd && s.vd->extensions().ext_KHR_external_memory_fd;
+#endif
+  if (!can_share) {
     REXKRNL_WARN("GENATIVE Vulkan: the presenter's device cannot share images; using a swap chain of our own");
     return false;
   }

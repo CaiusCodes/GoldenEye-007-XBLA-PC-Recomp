@@ -14,13 +14,9 @@
 //   microcode.csv every in-place shader registration (vertex/pixel), with its microcode hash
 //   resolves.csv resolves and binds of resolved textures, on frame 0 and every 300th frame
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "ge_win32_compat.h"  // <windows.h> on Windows; the few calls used here elsewhere
+#include "ge_guarded_read.h"
+#include "ge_guest_memory.h"
 
 #include <atomic>
 #include <chrono>
@@ -63,11 +59,11 @@ inline uint32_t be32(uint32_t v) { return __builtin_bswap32(v); }
 bool safe_copy(void* dst, uint32_t guest, size_t n) {
   if (!guest) return false;
   const uint8_t* src = guest_base() + guest;
-  __try {
+  GE_GUARD_BEGIN
     std::memcpy(dst, src, n);
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
+  GE_GUARD_FAULT
     return false;
-  }
+  GE_GUARD_END
   return true;
 }
 
@@ -212,8 +208,10 @@ bool ensure_open() {
 void save_shader(uint64_t hash, const char* ext, const uint8_t* data, size_t n) {
   if (!g_saved_shaders.insert(hash ^ (ext[0] == 'h' ? 1 : 0)).second) return;
   wchar_t name[48];
-  swprintf(name, 48, L"\\shaders\\%016llX.%hs", static_cast<unsigned long long>(hash), ext);
-  if (FILE* f = _wfopen((g_dir + name).c_str(), L"wb")) {
+  swprintf(name, 48, L"\\shaders\\%016llX.", static_cast<unsigned long long>(hash));
+  std::wstring file = g_dir + name;
+  for (const char* c = ext; *c; ++c) file += wchar_t(*c);  // (a narrow %hs / %s differs between C libraries)
+  if (FILE* f = _wfopen(file.c_str(), L"wb")) {
     std::fwrite(data, 1, n, f);
     std::fclose(f);
   }
@@ -341,7 +339,7 @@ static void capture_shader(uint32_t object, uint32_t data, bool vertex) {
   // Physical memory mapped at 0xE0000000+ is seen by the GPU 4 KB further on
   // than the same guest address reads here (the 0xE heap's physical offset);
   // reading at the raw pointer returned the data 4 KB before the microcode.
-  if (data >= 0xE0000000u) data += 0x1000;
+  if (data >= 0xE0000000u) data += ge::E0HostOffset();  // 0x1000 on Windows, 0 on Linux
   const uint32_t container = object + (vertex ? 872 : 40);
   const uint32_t flags = guest_u32(container), vsize = guest_u32(container + 4),
                  psize = guest_u32(container + 8);

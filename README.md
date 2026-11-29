@@ -41,6 +41,18 @@ The installation is portable, with imported game files, saves and settings store
 - Integrated graphics supported, including Intel HD 620
 - Your own GoldenEye 007 XBLA package (Title ID `584108A9`, supported build only)
 
+### Linux and Steam Deck (experimental)
+
+A native Linux build is available from the same [releases page](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases) (`...-linux-x86_64.tar.gz`). It runs without Proton.
+
+1. Extract the download to a folder you can write to.
+2. Run `GoldenEye 007.sh`. On first run it imports the game files from your package (it looks beside the script and in Downloads, or asks you to pick it).
+3. After that, `GoldenEye 007.sh` starts the game straight away.
+
+**Steam Deck:** in desktop mode, import once as above, then in Steam choose **Games → Add a Non-Steam Game to My Library**, browse to `GoldenEye 007.sh` (file type "All files") and add it. Do not set a Proton version for it. It then plays in Game Mode with the Deck's controls.
+
+Requirements: 64-bit Linux with glibc 2.38 or newer (SteamOS 3.6+, current Arch / CachyOS, Fedora 39+, Ubuntu 24.04+), a Vulkan driver and Python 3 for the first import. So far it has only been tested on a Steam Deck OLED. The Windows release also runs under Proton.
+
 ## Features
 
 ### Graphics & Performance
@@ -136,7 +148,7 @@ Older installations using a separate setup executable and `Game` folder can also
 
 ## Known Limitations
 
-- Windows only.
+- The Linux build is experimental and has only been tested on a Steam Deck OLED; it has no in-game updater (download the new release instead).
 - Only the supported GoldenEye 007 XBLA build (Title ID `584108A9`) is accepted.
 - Some issues inherited from the original incomplete unreleased build may remain.
 - Windows SmartScreen may warn about the unsigned executable.
@@ -159,6 +171,21 @@ Found a bug? [Open a GitHub Issue](https://github.com/CaiusCodes/GoldenEye-007-X
 5. Set diagnostics back to `false` afterwards.
 
 For NPC pathfinding or mission progression problems, use `npc_path_log = true` instead.
+
+## Building on Linux
+
+You need clang 20 or newer, CMake, Ninja, Python 3, `patchelf` and a Vulkan driver; the SDK builds SDL3 itself. The release is built in an Ubuntu 24.04 container (`clang-20`), which keeps the glibc requirement at 2.38. On distributions where `clang` is older, pass `-DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20` to the configure steps.
+
+```bash
+python3 tools/extract_stfs.py <your package> game
+cmake --preset linux-amd64-release
+cmake --build --preset linux-amd64-release --target ge_codegen
+cmake --preset linux-amd64-release
+cmake --build --preset linux-amd64-release
+tools/make_linux_release.sh      # out/release/...-linux-x86_64.tar.gz
+```
+
+To run a development build directly, link the extracted game data beside it: `ln -sfn ../../../game "out/build/linux-amd64-release/assets"`.
 
 ## Development & Credits
 
