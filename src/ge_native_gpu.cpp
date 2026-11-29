@@ -3959,7 +3959,29 @@ RenderShader* worker_shader(uint64_t hash, bool vertex) {
     }
     return false;
   };
-  const bool have = read() || (ge::native_shaders::Wait(hash) && read());
+  // On a new install a stage's recipes reach the workers before the load has
+  // sent their shaders to translation (load_watch_run): give each shader up to
+  // 2 s to be requested, then wait for its translation. A shader that never
+  // turns up is remembered, so the next job using it fails at once.
+  static std::mutex gone_m;
+  static std::unordered_set<uint64_t> gone;
+  {
+    std::lock_guard lock(gone_m);
+    if (gone.count(id)) return nullptr;
+  }
+  bool have = read() || (ge::native_shaders::Wait(hash) && read());
+  for (int tries = 0; !have && tries < 100; ++tries) {
+    {
+      std::lock_guard lock(p.m);
+      if (p.stopping) return nullptr;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    have = read() || (ge::native_shaders::Wait(hash) && read());
+  }
+  if (!have) {
+    std::lock_guard lock(gone_m);
+    gone.insert(id);
+  }
   {
     std::lock_guard lock(p.m);
     if (!have) return nullptr;  // not translated (yet): handed out again once this run sees it
