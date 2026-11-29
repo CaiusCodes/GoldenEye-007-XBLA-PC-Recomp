@@ -44,6 +44,9 @@ namespace ge {
 void LaunchSelfDetached();
 // Start a fresh copy of the game and end this one at once (settings saved first).
 [[noreturn]] void RestartSelf();
+// End the game at once (its own Exit Game, the pause menu's Quit), logging `why`; skips the
+// emulator teardown as the window's close button does (ge_hooks.cpp).
+[[noreturn]] void ExitGame(const char* why);
 // A crash's exception and place as the log's last line (a filter installed at
 // start; ge_hooks.cpp). A normal close already ends with the SDK's "Window
 // closing" / "Title terminated" lines.
@@ -389,6 +392,14 @@ class GeApp : public rex::ReXApp {
     // prompt. They apply on the Save & Restart the ONLINE tab triggers.
   }
 
+  // The game's own Exit Game (main menu) ended its main thread. Without this the SDK quits the
+  // app normally and runs the whole emulator teardown, which ended in a heap-corruption crash
+  // (0xc0000374) every time; end the process here instead, as the window's close button does.
+  void OnGuestThreadExit(rex::system::XThread* thread) override {
+    (void)thread;
+    ge::ExitGame("closing (Exit Game)");
+  }
+
   // Tear down the menu, overlay and keybind before the drawer is destroyed.
   void OnShutdown() override {
     rex::ui::UnregisterBind("bind_pause_menu");
@@ -421,11 +432,9 @@ class GeApp : public rex::ReXApp {
         if (window()) window()->SetCursorVisibility(rex::ui::Window::CursorVisibility::kHidden);
       });
     };
-    cb.on_quit = [this] {
-      if (runtime() && runtime()->kernel_state()) {
-        runtime()->kernel_state()->TerminateTitle();
-      }
-      app_context().QuitFromUIThread();
+    cb.on_quit = [] {
+      // As the window's close button: no emulator teardown (it crashed at the end, 0xc0000374).
+      ge::ExitGame("closing (pause menu Quit)");
     };
     cb.get_fullscreen = [this] { return window() && window()->IsFullscreen(); };
     cb.request_fullscreen = [this](bool v) {

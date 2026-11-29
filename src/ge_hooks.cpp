@@ -192,6 +192,15 @@ void RestartSelf() {
   _exit(0);
 }
 
+// The game's own Exit Game (and the pause menu's Quit): end the process here, as the window's
+// close button does (ReXApp::OnClosing), instead of running the whole emulator teardown, which on
+// Windows ended in a heap-corruption crash (0xc0000374) every time.
+void ExitGame(const char* why) {
+  REXLOG_INFO("Game {}", why);
+  rex::FlushLogging();
+  _exit(0);
+}
+
 // No crash records to collect and no release launcher outside Windows: the
 // Run Setup Again row and Check for Updates stay hidden (empty launcher path).
 void InstallCrashLog() {}
@@ -404,6 +413,16 @@ void InstallCrashLog() {
 void RestartSelf() {
   LaunchSelfDetached();
   log_closing("restarting (settings change)");
+  TerminateProcess(GetCurrentProcess(), 0);
+  for (;;) {
+  }
+}
+
+// The game's own Exit Game (and the pause menu's Quit): end the process here, as the window's
+// close button does (ReXApp::OnClosing), instead of running the whole emulator teardown, which
+// ended in a heap-corruption crash (0xc0000374) every time.
+void ExitGame(const char* why) {
+  log_closing(why);
   TerminateProcess(GetCurrentProcess(), 0);
   for (;;) {
   }
