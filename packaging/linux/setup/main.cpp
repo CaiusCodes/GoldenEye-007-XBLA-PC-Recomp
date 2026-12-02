@@ -1,11 +1,17 @@
 // GoldenEye 007 XBLA PC Recomp - setup on Linux, entry point.
 //
+// "GoldenEye 007.sh" (the release root) runs this program with its own
+// arguments when no game data has been imported yet, or with --setup:
+//
+//   GoldenEye 007 Setup [--setup] [--package <file or folder>]
+//       the setup window; Play starts the game in place of this program
+//
 // For a terminal and for automated tests (no window, the game is not started):
-//   GoldenEye 007 Setup --unattended [--package <file or folder>]
-//                       [--extras fullscreen,shortcut,complete] [--shortcut-folder <dir>]
+//   --unattended [--package <file or folder>] [--extras fullscreen,shortcut,complete]
+//                [--shortcut-folder <dir>]
 //   Exit code 0 imported, 1 failed, 2 several packages found (pass --package), 3 none found.
 //
-// Any other arguments are kept for the game.
+// Any other arguments are passed on to the game.
 #include "setup.h"
 
 #include <fcntl.h>
@@ -84,7 +90,7 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--setup") {
-      // What this program is for.
+      // What this program is for; the script passes its arguments on as they are.
     } else if (arg == "--unattended") {
       unattended = true;
     } else if (arg == "--package" && i + 1 < argc) {
@@ -118,6 +124,19 @@ int main(int argc, char** argv) {
   options.reason = installed ? "--setup" : "missing " + missing;
   RepairShortcut(p, options.shortcut_folder);
   if (unattended) return RunUnattended(p, options, extras);
-  fprintf(stderr, "GoldenEye 007 Setup: pass --unattended to import from a terminal.\n");
+
+  const SetupEnd end = RunSetupWindow(p, options);
+  if (end == SetupEnd::NoWindow) {
+    fprintf(stderr,
+            "GoldenEye 007 Setup could not open its window. To import from a terminal:\n"
+            "  \"%s\" --setup --unattended --package <your package>\n",
+            p.script.c_str());
+    return 1;
+  }
+  if (end == SetupEnd::Closed) return 0;
+  std::string error;
+  LaunchGame(p, options.game_args, &error);
+  Log("FAILED to start the game: " + error);
+  fprintf(stderr, "%s\n", error.c_str());
   return 1;
 }

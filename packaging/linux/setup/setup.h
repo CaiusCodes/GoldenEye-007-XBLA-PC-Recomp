@@ -150,6 +150,10 @@ struct SetupOptions {
   std::vector<std::string> game_args;  // passed to the game on Play
   std::string reason;                  // why setup opened (a missing file), for the log
 };
+enum class SetupEnd { Closed, Play, NoWindow };
+// The setup window (window.cpp). Play: the player pressed Play and the window
+// is gone, so the caller starts the game. NoWindow: it could not be opened.
+SetupEnd RunSetupWindow(const Paths& p, const SetupOptions& options);
 
 // ---------------------------------------------------------------- utils --
 std::string FormatMB(uint64_t bytes);
