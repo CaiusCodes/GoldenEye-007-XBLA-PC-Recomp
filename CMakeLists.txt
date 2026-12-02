@@ -313,3 +313,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/native_pipelines.txt")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/packaging/native_pipelines.txt")
 endif()
+
+# Linux: the setup program GoldenEye 007.sh starts before the first run (the
+# import of the player's package, with its window). It compiles two ImGui
+# backends from the SDK's source tree, so it needs REXSDK_DIR as the presets set it.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND REXSDK_DIR)
+    add_subdirectory(packaging/linux/setup)
+endif()
