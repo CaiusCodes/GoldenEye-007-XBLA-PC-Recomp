@@ -62,14 +62,16 @@ if(WIN32)
     )
 else()
     list(APPEND GE_SOURCES src/ge_native_stubs.cpp src/ge_lan_adapters_posix.cpp)
-    # Linux also builds the native renderer (Plume on Vulkan only, see below);
-    # ge_native_stubs.cpp then keeps only the display / GPU-detection stand-ins.
+    # Linux also builds the native renderer (Plume on Vulkan only, see below)
+    # and its own GPU detection; ge_native_stubs.cpp then keeps only the display
+    # stand-ins.
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         list(APPEND GE_SOURCES
             src/ge_native_probe.cpp
             src/ge_native_gpu.cpp
             src/ge_native_shaders.cpp
             src/ge_guarded_read.cpp
+            src/ge_gpu_detect_linux.cpp
         )
     endif()
 endif()
