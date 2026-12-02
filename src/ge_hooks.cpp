@@ -160,6 +160,19 @@ void ResizeGameWindow(int w, int h) {
   int x = 0, y = 0, cw = 0, ch = 0;
   SDL_GetWindowPosition(win, &x, &y);
   SDL_GetWindowSize(win, &cw, &ch);
+#if defined(__linux__)
+  // w x h is in pixels, as on Windows. SDL sizes a window in desktop units,
+  // each more than a pixel on a scaled display (Wayland at 150%: 1.5), where a
+  // 1920x1080 window came out at 2880x1620 pixels. A window that has the size
+  // already (it is asked for at every start, see GeApp::OnCreateDialogs) is
+  // left where it is.
+  const float density = SDL_GetWindowPixelDensity(win);
+  if (density > 0.0f) {
+    w = std::max(1, static_cast<int>(std::lround(w / density)));
+    h = std::max(1, static_cast<int>(std::lround(h / density)));
+  }
+  if (!(flags & SDL_WINDOW_MAXIMIZED) && cw == w && ch == h) return;
+#endif
   SDL_Rect wa{};
   if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(win), &wa)) {
     w = std::min(w, wa.w);
