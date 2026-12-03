@@ -18,8 +18,8 @@
 #include "ge_native_shaders.h"
 
 // GE_NATIVE_STUBS: the native renderer isn't built here (macOS). Linux builds it
-// (ge_native_gpu.cpp and friends) and uses only the display / GPU-detection
-// stand-ins below.
+// (ge_native_gpu.cpp and friends) and uses only the display stand-ins below;
+// its GPU detection is ge_gpu_detect_linux.cpp.
 #if !defined(__linux__)
 #define GE_NATIVE_STUBS 1
 #else
@@ -93,7 +93,9 @@ int PixelHeight(const SDL_DisplayMode* mode) {
 
 }  // namespace
 
+#if !defined(__linux__)
 GpuForScale DetectGpuForScale() { return {}; }  // unknown: Render Scale "Auto" stays at its default
+#endif
 
 int StartupDisplayHeight(int /*monitor_option*/) { return PixelHeight(StartupMode()); }
 
@@ -117,7 +119,9 @@ std::string StartupDisplayMode(int /*monitor_option*/) {
          " @ " + std::to_string(std::lround(mode->refresh_rate)) + " Hz";
 }
 
+#if !defined(__linux__)
 bool NvidiaGpuClocks(unsigned&, unsigned&, int&) { return false; }
+#endif
 
 #if GE_NATIVE_STUBS
 void SetNativeAnisotropy(int) {}
