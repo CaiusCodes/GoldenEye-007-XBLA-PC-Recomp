@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <mutex>
 #include <deque>
 #include <unordered_map>
 #include <vector>
@@ -1737,6 +1738,61 @@ std::atomic<bool> g_watch_open{false};
 // switching to relative mode, so the crosshair can follow it.
 std::atomic<bool> g_frontend_menus{false};
 
+// Mouse buttons for the binds (issue #31). The game reads its pad once per
+// frame, so a click that went down and up between two frames was never seen,
+// and a release and re-press inside one frame looked like one long hold (no
+// new trigger pull). The mouse thread records every press as it happens
+// (ge_mouse_button_event); once per frame ge_mouse_buttons_tick turns that into
+// the state the binds read: each press is down for at least one frame, and
+// back-to-back presses get an up frame between them.
+constexpr int kMouseButtons = 5;  // left, right, middle, X1, X2
+int ge_mouse_button_index(int vk) {
+  switch (vk) {
+    case 0x01: return 0;  // VK_LBUTTON
+    case 0x02: return 1;  // VK_RBUTTON
+    case 0x04: return 2;  // VK_MBUTTON
+    case 0x05: return 3;  // VK_XBUTTON1
+    case 0x06: return 4;  // VK_XBUTTON2
+    default: return -1;
+  }
+}
+constexpr int kMouseButtonVk[kMouseButtons] = {0x01, 0x02, 0x04, 0x05, 0x06};
+std::mutex g_mouse_btn_mutex;                 // guards the two arrays below
+bool g_mouse_btn_down[kMouseButtons] = {};    // mouse thread: held now
+int g_mouse_btn_presses[kMouseButtons] = {};  // mouse thread: presses since the last frame
+// Game thread only.
+bool g_mouse_btn_frame[kMouseButtons] = {};  // this frame's state, read by the binds
+bool g_mouse_btn_seen[kMouseButtons] = {};   // that state came from a recorded press
+int g_mouse_btn_pending[kMouseButtons] = {};  // presses not shown to the game yet
+int g_mouse_btn_hold[kMouseButtons] = {};     // frames a shown press stays down
+// A recorded press is shown down for at least this many frames. One frame was
+// not enough: a pull of a single frame that lands while the gun is still
+// recovering from the last shot is dropped by the game (PP7 in Dam: 4 pulls
+// 12 frames apart fired 4 times at 4 frames each, 2 times at 1 frame each).
+constexpr int kMouseMinHoldFrames = 4;
+// Test pipe: "MCLICK=n[,gap]" makes n left clicks that go down and up between
+// two frames, one every `gap` frames; "MBURST=n" makes n of them inside one
+// frame. While they run, the left-button bind state drives RT even unfocused.
+int g_test_mclicks = 0;
+int g_test_mclick_gap = 6;
+int g_test_mclick_phase = 0;
+int g_test_mburst = 0;
+int g_test_mouse_frames = 0;  // frames left in which the test drives RT
+
+// From the mouse thread. `count_press` is false for a press that should not
+// fire (the window is not focused: the click that brings it to the front).
+void ge_mouse_button_event(int index, bool down, bool count_press) {
+  if (index < 0 || index >= kMouseButtons) return;
+  std::lock_guard lock(g_mouse_btn_mutex);
+  if (down) {
+    if (!g_mouse_btn_down[index] && count_press && g_mouse_btn_presses[index] < 8)
+      ++g_mouse_btn_presses[index];
+    g_mouse_btn_down[index] = true;
+  } else {
+    g_mouse_btn_down[index] = false;
+  }
+}
+
 // Cursor-capture state (touched from the mouse thread + SetMouselookSuppressed).
 HWND g_game_hwnd = nullptr;
 #if defined(_WIN32)
@@ -1920,6 +1976,30 @@ LRESULT CALLBACK GeRawWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         queue.fetch_add(1, std::memory_order_relaxed);
       }
     }
+    // Buttons (#31): record each press as it arrives, so the once-per-frame
+    // binds still see clicks shorter than a frame. Raw input reports the
+    // physical buttons; with "switch primary and secondary buttons" on, the
+    // left button is VK_RBUTTON, as GetAsyncKeyState reports it.
+    sz = sizeof(ri);
+    if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
+        ri.header.dwType == RIM_TYPEMOUSE) {
+      const USHORT flags = ri.data.mouse.usButtonFlags;
+      if (flags & 0x03FFu) {
+        static const USHORT kDown[kMouseButtons] = {RI_MOUSE_BUTTON_1_DOWN, RI_MOUSE_BUTTON_2_DOWN,
+                                                    RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_4_DOWN,
+                                                    RI_MOUSE_BUTTON_5_DOWN};
+        static const USHORT kUp[kMouseButtons] = {RI_MOUSE_BUTTON_1_UP, RI_MOUSE_BUTTON_2_UP,
+                                                  RI_MOUSE_BUTTON_3_UP, RI_MOUSE_BUTTON_4_UP,
+                                                  RI_MOUSE_BUTTON_5_UP};
+        const bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        const bool focused = ge_game_has_focus();
+        for (int b = 0; b < kMouseButtons; ++b) {
+          const int index = (swapped && b < 2) ? 1 - b : b;
+          if (flags & kDown[b]) ge_mouse_button_event(index, true, focused);
+          if (flags & kUp[b]) ge_mouse_button_event(index, false, false);
+        }
+      }
+    }
     return 0;
   }
   if (msg == WM_TIMER) {
@@ -2019,6 +2099,19 @@ bool ge_mouse_event_watch(void*, SDL_Event* e) {
       std::atomic<int>& queue = notches > 0 ? g_wheel_up_queue : g_wheel_down_queue;
       if (queue.load(std::memory_order_relaxed) < 4) queue.fetch_add(1, std::memory_order_relaxed);
     }
+  } else if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN || e->type == SDL_EVENT_MOUSE_BUTTON_UP) {
+    // Buttons (#31): record each press as it arrives (see ge_mouse_button_event).
+    int index = -1;
+    switch (e->button.button) {
+      case SDL_BUTTON_LEFT: index = 0; break;
+      case SDL_BUTTON_RIGHT: index = 1; break;
+      case SDL_BUTTON_MIDDLE: index = 2; break;
+      case SDL_BUTTON_X1: index = 3; break;
+      case SDL_BUTTON_X2: index = 4; break;
+      default: break;
+    }
+    const bool down = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+    ge_mouse_button_event(index, down, down && ge_game_has_focus());
   }
   return true;
 }
@@ -2039,6 +2132,71 @@ void ge_start_mouse_once() {
   if (started.compare_exchange_strong(expected, true)) {
     std::thread(ge_mouse_thread).detach();
   }
+}
+
+// Once per game frame, before anything reads a bind: this frame's state of
+// each mouse button (#31). A press the game has not seen yet is shown as down
+// for kMouseMinHoldFrames frames even if the button is already up again (a
+// longer press follows the button); when the button was
+// already shown down from an earlier press, it is shown up for one frame first,
+// so each click is a new trigger pull. With no recorded press it follows the
+// button as held (raw state, or GetAsyncKeyState if raw input stopped).
+void ge_mouse_buttons_tick() {
+  if (g_test_mclicks > 0 && ++g_test_mclick_phase >= g_test_mclick_gap) {
+    g_test_mclick_phase = 0;
+    --g_test_mclicks;
+    ge_mouse_button_event(0, true, true);
+    ge_mouse_button_event(0, false, false);
+  }
+  for (; g_test_mburst > 0; --g_test_mburst) {
+    ge_mouse_button_event(0, true, true);
+    ge_mouse_button_event(0, false, false);
+  }
+  bool down[kMouseButtons];
+  int presses[kMouseButtons];
+  {
+    std::lock_guard lock(g_mouse_btn_mutex);
+    for (int i = 0; i < kMouseButtons; ++i) {
+      down[i] = g_mouse_btn_down[i];
+      presses[i] = g_mouse_btn_presses[i];
+      g_mouse_btn_presses[i] = 0;
+    }
+  }
+  // Clicks on the open watch are menu clicks; don't keep them for afterwards.
+  const bool drop = g_watch_open.load(std::memory_order_relaxed);
+  for (int i = 0; i < kMouseButtons; ++i) {
+    int& pending = g_mouse_btn_pending[i];
+    pending = drop ? 0 : std::min(pending + presses[i], 8);
+    if (drop) g_mouse_btn_hold[i] = 0;
+    const bool held = down[i] || (GetAsyncKeyState(kMouseButtonVk[i]) & 0x8000) != 0;
+    if (g_mouse_btn_hold[i] > 0) {  // a short click, still shown down
+      --g_mouse_btn_hold[i];
+      g_mouse_btn_frame[i] = true;
+      g_mouse_btn_seen[i] = true;
+    } else if (pending > 0) {
+      if (g_mouse_btn_frame[i] && g_mouse_btn_seen[i]) {
+        g_mouse_btn_frame[i] = false;  // the up frame between two presses
+      } else {
+        // Also the case where GetAsyncKeyState showed this press a frame
+        // before its event arrived: the same press, no up frame.
+        g_mouse_btn_frame[i] = true;
+        g_mouse_btn_seen[i] = true;
+        g_mouse_btn_hold[i] = kMouseMinHoldFrames - 1;
+        --pending;
+      }
+    } else {
+      g_mouse_btn_frame[i] = held;
+      g_mouse_btn_seen[i] = held && down[i];
+    }
+  }
+}
+
+// The bind state of a key for this frame: mouse buttons from the tick above,
+// everything else as held now.
+bool ge_bind_key_held(int vk) {
+  const int i = ge_mouse_button_index(vk);
+  if (i >= 0) return g_mouse_btn_frame[i];
+  return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
 int ge_take_mouse_dx() { return g_mouse_dx.exchange(0, std::memory_order_relaxed); }
@@ -3980,6 +4138,20 @@ void ge_script_read_new_lines() {
             g_test_pointer = true;
           continue;
         }
+        if (word.rfind("MCLICK=", 0) == 0) {  // test: n sub-frame left clicks (#31)
+          int n = 0, gap = 6;
+          std::sscanf(word.c_str() + 7, "%d,%d", &n, &gap);
+          g_test_mclicks = std::max(0, n);
+          g_test_mclick_gap = std::clamp(gap, 1, 600);
+          g_test_mclick_phase = 0;
+          g_test_mouse_frames = g_test_mclicks * g_test_mclick_gap + 120;
+          continue;
+        }
+        if (word.rfind("MBURST=", 0) == 0) {  // test: n left clicks inside one frame (#31)
+          g_test_mburst = std::clamp(std::atoi(word.c_str() + 7), 0, 8);
+          g_test_mouse_frames = 120;
+          continue;
+        }
         if (word.rfind("FIRE=", 0) == 0) {  // test: n trigger pulls, alongside any stick hold
           g_test_fire = std::atoi(word.c_str() + 5) * 12;
           continue;
@@ -4231,7 +4403,7 @@ bool ge_key_down(const char* name) {
       rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(one);
       if (vk != rex::ui::VirtualKey::kNone && !(g_menu_back_keys && ge_is_menu_back_key(vk)) &&
           !(g_watch_mouse_keys && ge_is_mouse_button(vk)) &&
-          (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0)
+          ge_bind_key_held(static_cast<int>(vk)))
         return true;
     }
     if (comma == std::string::npos) break;
@@ -5600,6 +5772,8 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   // controller input (buttons, triggers, both sticks) so the key/button being
   // bound doesn't also drive the game, and skip keyboard injection + mouse-look.
   ge::WatchKbdCaptureTick();  // pause menu Keyboard Controls: waiting for a key
+  ge_start_mouse_once();
+  ge_mouse_buttons_tick();  // this frame's mouse button state for the binds (#31)
   if (g_rebind_capturing.load(std::memory_order_relaxed)) {
     ge_script_read_new_lines();   // test pipe: a WHEELUP word can be the key
     if (g_script_phase > 0) g_script_phase = -8;  // test pipe: the press that began the capture is over
@@ -5653,6 +5827,16 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   if (g_test_fire > 0) {
     --g_test_fire;
     if (g_test_fire % 12 >= 8) base[GE_PAD0 + 3] = 0xFF;
+  }
+  if (g_test_mouse_frames > 0) {  // test pipe MCLICK / MBURST: the left-button bind drives RT
+    --g_test_mouse_frames;
+    static uint32_t frame = 0;
+    static bool was = false;
+    ++frame;
+    const bool rt = g_mouse_btn_frame[0];
+    if (rt) base[GE_PAD0 + 3] = 0xFF;
+    if (rt != was) REXKRNL_INFO("GECLICK frame {} rt {}", frame, rt ? 1 : 0);
+    was = rt;
   }
   ge_sniper_aim_tick(base);
   if (REXCVAR_GET(ge_keyboard_enable) && ge_input_active()) {
