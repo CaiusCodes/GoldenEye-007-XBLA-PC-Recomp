@@ -8,6 +8,12 @@
 #   ./GoldenEye\ 007.sh                     start (import first if needed)
 #   ./GoldenEye\ 007.sh --setup [package]   import again (from <package>, or pick one)
 #   ./GoldenEye\ 007.sh --package <package> import from <package> if needed, then start
+#   ./GoldenEye\ 007.sh --prepare [--package=<package>]
+#                                           RecompLauncher's setup step: import only,
+#                                           no dialogs, "progress" lines on stdout
+#
+# Under RecompLauncher (recomplauncher.json) --prepare imports once; after that
+# (and after every update) it prints "progress 1 Already built" and needs no package.
 #
 # Steam Deck / Steam: add this file as a non-Steam game. No Proton is needed.
 
@@ -21,8 +27,11 @@ TITLE="GoldenEye 007"
 # The supported build's default.xex (XBLA LIVE package 30BA9271...).
 XEX_SHA256="00b9197180cb044142dd78f2591ff721b1884f1b87aca5b566a325770054b8fa"
 
+PREPARE=0  # --prepare: RecompLauncher's setup step, which shows what we print
+
 say() {  # message box when a desktop is there, else the terminal
   local kind="$1"; shift
+  if [ "$PREPARE" = 1 ]; then printf '%b\n' "$*"; return; fi
   if command -v kdialog >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
     kdialog --title "$TITLE" "--$kind" "$*" 2>/dev/null && return
   elif command -v zenity >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
@@ -60,10 +69,19 @@ find_package() {  # the 30BA... file in the usual places
   return 1
 }
 
+bad_package() {  # the chosen package is the problem: RecompLauncher asks for another
+  if [ "$PREPARE" = 1 ]; then echo "wrong-input game $*"; else say error "$*"; fi
+}
+
+progress() {  # a progress line for RecompLauncher's setup screen
+  [ "$PREPARE" = 1 ] && echo "progress $*"
+  return 0
+}
+
 import_package() {
   local pkg="$1" staging="$RES/.assets-import"
   if ! is_ge_package "$pkg"; then
-    say error "This is not the GoldenEye 007 XBLA package (title ID 584108A9):\n$pkg"
+    bad_package "This is not the GoldenEye 007 XBLA package (title ID 584108A9): $pkg"
     return 1
   fi
   if ! command -v python3 >/dev/null 2>&1; then
@@ -72,16 +90,18 @@ import_package() {
   fi
   rm -rf "$staging"; mkdir -p "$staging"
   echo "$TITLE: importing from $pkg ..." >&2
+  progress 0.05 Importing your game data
   if ! python3 "$RUNTIME/extract_stfs.py" "$pkg" "$staging" >&2; then
     rm -rf "$staging"
-    say error "The package could not be read. Check that it is complete and try again."
+    bad_package "The package could not be read. Check that it is complete and try again."
     return 1
   fi
+  progress 0.9 Checking the game build
   local got
   got="$(sha256sum "$staging/default.xex" 2>/dev/null | cut -d' ' -f1)"
   if [ "$got" != "$XEX_SHA256" ]; then
     rm -rf "$staging"
-    say error "This package holds a different build of GoldenEye 007, which this version does not support."
+    bad_package "This package holds a different build of GoldenEye 007, which this version does not support."
     return 1
   fi
   : > "$staging/.ge-import-ok"
@@ -98,6 +118,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --setup) setup=1; if [ $# -gt 1 ] && [ "${2#--}" = "$2" ]; then package="$2"; shift; fi ;;
     --package) package="${2:-}"; shift ;;
+    --package=*) package="${1#--package=}" ;;
+    --prepare) PREPARE=1 ;;
     *) args+=("$1") ;;
   esac
   shift
@@ -106,6 +128,21 @@ done
 if [ ! -x "$GAME" ]; then
   say error "resources/runtime/GoldenEye 007 is missing. Extract the whole download again."
   exit 1
+fi
+
+# RecompLauncher's setup step: import once, never start the game.
+if [ "$PREPARE" = 1 ]; then
+  if [ -f "$ASSETS/.ge-import-ok" ]; then
+    echo "progress 1 Already built"
+    exit 0
+  fi
+  if [ -z "$package" ]; then
+    echo "Choose your GoldenEye 007 Xbox Live Arcade package (the file named 30BA92710985645EF623D4A6BA9E8EFFAEC62617) and set up again."
+    exit 3
+  fi
+  import_package "$package" || exit 1
+  echo "progress 1 Game data imported"
+  exit 0
 fi
 
 if [ "$setup" = 1 ] || [ ! -f "$ASSETS/.ge-import-ok" ]; then

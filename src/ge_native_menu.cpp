@@ -463,8 +463,9 @@ void AddAction(std::vector<Row>& rows, const char* label, std::function<void()> 
 // exists; nothing is checked at start or in the background. "Update Now"
 // (front end only, never in a LAN / online game) starts the launcher with
 // --update and ends the game; the launcher downloads, verifies and installs
-// the release and offers Play.
-enum class UpdateState { Idle, Checking, UpToDate, Failed, NoLauncher, Available, Blocked };
+// the release and offers Play. Under RecompLauncher (RECOMPLAUNCHER=1), which
+// installs every release itself, nothing is checked and the page says so.
+enum class UpdateState { Idle, Checking, UpToDate, Failed, NoLauncher, Available, Blocked, RecompLauncher };
 struct UpdateStatus {
   UpdateState state = UpdateState::Idle;
   std::string latest, error;  // the latest release's version; why a check failed
@@ -484,7 +485,11 @@ void StartUpdateCheck() {
   {
     std::lock_guard<std::mutex> lock(g_update_mutex);
     g_update = UpdateStatus{};
-    g_update.state = ge::LauncherPath().empty() ? UpdateState::NoLauncher : UpdateState::Checking;
+    const char* recomplauncher = std::getenv("RECOMPLAUNCHER");
+    if (recomplauncher && std::strcmp(recomplauncher, "1") == 0)
+      g_update.state = UpdateState::RecompLauncher;
+    else
+      g_update.state = ge::LauncherPath().empty() ? UpdateState::NoLauncher : UpdateState::Checking;
     if (g_update.state != UpdateState::Checking) return;
     check = ++g_update_check;
   }
@@ -591,6 +596,10 @@ void BuildUpdatePage(std::vector<Row>& rows) {
     case UpdateState::Failed:
       AddTextLines(rows, "Could not check for updates: " + s.error + ".");
       AddTextLines(rows, "Please try again later.");
+      AddAction(rows, "Done", [] { LeaveUpdatePage(); });
+      break;
+    case UpdateState::RecompLauncher:
+      AddTextLines(rows, "RecompLauncher keeps GoldenEye 007 up to date (v" + current + ").");
       AddAction(rows, "Done", [] { LeaveUpdatePage(); });
       break;
     case UpdateState::NoLauncher:

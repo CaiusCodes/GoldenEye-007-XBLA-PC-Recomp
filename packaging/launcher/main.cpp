@@ -20,6 +20,13 @@
 //   Exit code 0 imported, 1 failed, 2 several packages found (pass --package), 3 none found.
 //   (lan: the Windows Firewall rule for LAN play; Windows asks for permission)
 //
+// RecompLauncher's setup step (recomplauncher.json "prepare"; no window):
+//   --prepare [--package=<file or folder>]
+//   Imports the game data like --setup --unattended, printing "progress <0..1> <text>"
+//   lines on stdout. Already imported: prints "progress 1 Already built" and needs no
+//   package (RecompLauncher runs the step again after every release). A wrong package:
+//   "wrong-input game <reason>". Exit code 0 ready, 1 failed, 3 no package given.
+//
 //   GoldenEye 007.exe --firewall on|off   (run elevated by setup's "Allow LAN play"):
 //                                     adds or removes this folder's firewall rule, no window
 //
@@ -80,12 +87,90 @@ int RunUnattended(Paths& p, const SetupOptions& options, const std::wstring& ext
   return 0;
 }
 
+// A line on stdout (UTF-8) for RecompLauncher, which reads the step's output
+// through a pipe. This is a GUI-subsystem program, so with no pipe there is
+// nowhere to write and the line only goes to the log.
+void Print(const std::wstring& line) {
+  Log(L"prepare: " + line);
+  HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+  if (!out || out == INVALID_HANDLE_VALUE) return;
+  const std::string text = Narrow(line) + "\n";
+  DWORD written = 0;
+  WriteFile(out, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+}
+
+// "IMPORTING YOUR GAME DATA" -> "Importing your game data".
+std::wstring Sentence(const std::wstring& caps) {
+  std::wstring s = caps;
+  for (size_t i = 1; i < s.size(); ++i) s[i] = static_cast<wchar_t>(towlower(s[i]));
+  return s;
+}
+
+// --prepare: RecompLauncher's setup step (see the top of this file).
+int RunPrepare(Paths& p, const fs::path& package) {
+  Log(L"RecompLauncher setup step");
+  RecoverInterruptedSwap(p);
+  std::wstring missing;
+  if (IsInstalled(p, &missing)) {
+    // Imported before (the game data stays through updates): nothing to do.
+    if (GetFileAttributesW(p.config.c_str()) == INVALID_FILE_ATTRIBUTES) EnsureSettings(p);
+    Print(L"progress 1 Already built");
+    return 0;
+  }
+  if (package.empty()) {
+    Print(L"Choose your GoldenEye 007 Xbox Live Arcade package (the file named "
+          L"30BA92710985645EF623D4A6BA9E8EFFAEC62617) and set up again.");
+    return 3;
+  }
+  std::wstring why;
+  const std::vector<Source> found = SourcesIn(package, &why);
+  if (found.size() != 1) {
+    Print(L"wrong-input game " +
+          (found.empty() ? why : L"That folder holds more than one GoldenEye 007 package. Choose the package file itself."));
+    return 1;
+  }
+  Print(L"progress 0 Checking your package");
+  std::atomic<bool> cancel{false};
+  int last_percent = -1;
+  const ImportResult result =
+      Import(p, found[0], {}, cancel, [&](int percent, const std::wstring& phase, const std::wstring& detail) {
+        if (percent == last_percent) return;
+        last_percent = percent;
+        wchar_t fraction[16];
+        swprintf(fraction, 16, L"%.2f", percent / 100.0);
+        Print(L"progress " + std::wstring(fraction) + L" " + Sentence(phase) + (detail.empty() ? L"" : L": " + detail));
+      });
+  if (!result.ok) {
+    Print((result.bad_source ? L"wrong-input game " : L"") + result.message);
+    return 1;
+  }
+  EnsureSettings(p);
+  Print(L"progress 1 Game data imported");
+  return 0;
+}
+
+// Setup (window, unattended or --prepare) runs once at a time per folder.
+std::wstring SetupMutexName(const Paths& p) {
+  std::wstring name = L"Local\\GoldenEye007Setup-";
+  for (wchar_t c : p.root.wstring()) name += (c == L'\\' || c == L':') ? L'_' : static_cast<wchar_t>(towlower(c));
+  if (name.size() > 250) name.resize(250);
+  return name;
+}
+
+// RecompLauncher sets RECOMPLAUNCHER=1 for the game and its setup step: it
+// installs every release itself, so this copy must never update itself then.
+bool UnderRecompLauncher() {
+  wchar_t value[8] = {};
+  const DWORD n = GetEnvironmentVariableW(L"RECOMPLAUNCHER", value, 8);
+  return n == 1 && value[0] == L'1';
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   int argc = 0;
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-  bool setup = false, unattended = false, update = false;
+  bool setup = false, unattended = false, update = false, prepare = false;
   int firewall = -1;  // --firewall on (1) / off (0)
   std::wstring extras;
   fs::path saves_folder;
@@ -96,6 +181,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       setup = true;
     } else if (arg == L"--update") {
       update = true;
+    } else if (arg == L"--prepare") {
+      prepare = true;
+    } else if (arg.rfind(L"--package=", 0) == 0) {
+      options.package = arg.substr(10);
     } else if (arg == L"--firewall" && i + 1 < argc) {
       firewall = std::wstring(argv[++i]) == L"on" ? 1 : 0;
     } else if (arg == L"--unattended") {
@@ -134,6 +223,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   // look at the program folders only.
   RecoverInterruptedUpdate(p);
   // --update: the latest release replaces the program files. One window at a time.
+  // Never under RecompLauncher, which installs every release itself.
+  if (update && UnderRecompLauncher()) {
+    MessageBoxW(nullptr, L"RecompLauncher keeps GoldenEye 007 up to date. Check for updates there.", L"GoldenEye 007",
+                MB_OK | MB_ICONINFORMATION);
+    CoUninitialize();
+    return 1;
+  }
   if (update) {
     HANDLE update_mutex = CreateMutexW(nullptr, TRUE, L"Local\\GoldenEye007Update");
     if (update_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -151,6 +247,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       ReleaseMutex(update_mutex);
       CloseHandle(update_mutex);
     }
+    CoUninitialize();
+    return code;
+  }
+
+  // RecompLauncher's setup step: no window, one at a time per folder like setup.
+  if (prepare) {
+    LogTo(p.logs);
+    HANDLE prepare_mutex = CreateMutexW(nullptr, TRUE, SetupMutexName(p).c_str());
+    int code;
+    if (prepare_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+      Print(L"GoldenEye 007's setup is already open for this folder. Close it, then set up again.");
+      code = 1;
+    } else {
+      code = RunPrepare(p, options.package);
+      if (prepare_mutex) ReleaseMutex(prepare_mutex);
+    }
+    if (prepare_mutex) CloseHandle(prepare_mutex);
     CoUninitialize();
     return code;
   }
@@ -196,10 +309,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   }
 
   // Setup. One window per folder: a second launch brings the first to the front.
-  std::wstring mutex_name = L"Local\\GoldenEye007Setup-";
-  for (wchar_t c : p.root.wstring()) mutex_name += (c == L'\\' || c == L':') ? L'_' : static_cast<wchar_t>(towlower(c));
-  if (mutex_name.size() > 250) mutex_name.resize(250);
-  HANDLE mutex = CreateMutexW(nullptr, TRUE, mutex_name.c_str());
+  HANDLE mutex = CreateMutexW(nullptr, TRUE, SetupMutexName(p).c_str());
   if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
     if (HWND other = FindWindowW(L"GoldenEye007Setup", nullptr)) {
       ShowWindow(other, SW_RESTORE);

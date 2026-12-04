@@ -96,6 +96,7 @@ using Report = std::function<void(int percent, const std::wstring& phase, const 
 struct ImportResult {
   bool ok = false;
   bool cancelled = false;
+  bool bad_source = false; // it failed because of the chosen copy (wrong build, damaged)
   std::wstring message;    // why it failed
   std::wstring migrated;   // what was carried over from a previous install
 };
