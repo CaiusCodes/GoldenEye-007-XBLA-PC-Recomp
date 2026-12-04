@@ -2220,6 +2220,53 @@ bool ge_bind_key_held(int vk) {
 
 int ge_take_mouse_dx() { return g_mouse_dx.exchange(0, std::memory_order_relaxed); }
 int ge_take_mouse_dy() { return g_mouse_dy.exchange(0, std::memory_order_relaxed); }
+
+#if !defined(_WIN32)
+// Steam Deck desktop mode with the game started outside Steam: SDL reads the
+// Deck's own controller (28DE:1205), and at the same time Steam's desktop
+// layout turns that right stick into a mouse ("joystick mouse"). The look stick
+// then turned the camera twice, as a stick and as a mouse (j, 2026-11-29: the
+// right stick far too fast after using the trackpad). Started through Steam,
+// the game gets Steam's virtual pad and the Deck itself is hidden from SDL, so
+// this never applies there. True while the Deck's right stick is off centre
+// and for a few frames after: mouse motion then is Steam's copy of the stick.
+// Called once a game frame. The trackpad still moves the view whenever the
+// stick is at rest (one thumb can't use both).
+bool ge_deck_stick_is_mouse() {
+  constexpr int kRest = 2500;     // of 32767: above stick noise, below Steam's mouse
+  constexpr int kAfterFrames = 6;  // Steam's mouse stops a moment after the stick does
+  static int after = 0;
+  static bool logged = false;
+  bool pushed = false;
+  int count = 0;
+  if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
+    for (int i = 0; i < count; ++i) {
+      if (SDL_GetGamepadVendorForID(ids[i]) != 0x28DE || SDL_GetGamepadProductForID(ids[i]) != 0x1205)
+        continue;
+      SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i]);
+      if (!pad) continue;
+      const int x = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
+      const int y = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY);
+      if (x * x + y * y > kRest * kRest) pushed = true;
+    }
+    SDL_free(ids);
+  }
+  if (pushed) {
+    after = kAfterFrames;
+    if (!logged) {
+      logged = true;
+      REXKRNL_INFO("GEPAD Steam Deck read directly (started outside Steam): mouse motion is "
+                   "ignored while the right stick is pushed (Steam's desktop layout mouses it)");
+    }
+    return true;
+  }
+  if (after > 0) {
+    --after;
+    return true;
+  }
+  return false;
+}
+#endif
 }  // namespace
 
 namespace ge {
@@ -3074,8 +3121,11 @@ void ge_mouse_camera(uint8_t* base) {
   const bool gun_sway = REXCVAR_GET(ge_gun_sway);
 
   // Consume this frame's raw mouse delta once; used for both menu and camera.
-  const float mdx = static_cast<float>(ge_take_mouse_dx());
-  const float mdy = static_cast<float>(ge_take_mouse_dy());
+  float mdx = static_cast<float>(ge_take_mouse_dx());
+  float mdy = static_cast<float>(ge_take_mouse_dy());
+#if !defined(_WIN32)
+  if (ge_deck_stick_is_mouse()) mdx = mdy = 0.f;  // Steam's mouse copy of the Deck's stick
+#endif
 
   // Move the menu selection crosshair (the game's own menus read these). While
   // the (hidden) Windows pointer is confined to the window, the crosshair sits
