@@ -372,7 +372,14 @@ class GeApp : public rex::ReXApp {
     {
       const int w = std::atoi(rex::cvar::GetFlagByName("ge_window_width").c_str());
       const int h = std::atoi(rex::cvar::GetFlagByName("ge_window_height").c_str());
+#if defined(__linux__)
+      // Linux: at 1280x720 too. The SDK opens the window in desktop units, more
+      // pixels than that on a scaled display; ResizeGameWindow makes it pixels
+      // and leaves a window of the right size alone.
+      if (window() && !window()->IsFullscreen())
+#else
       if ((w != 1280 || h != 720) && window() && !window()->IsFullscreen())
+#endif
         app_context().CallInUIThreadDeferred([w, h] { ge::ResizeGameWindow(w, h); });
     }  // older saved action keys -> new layout
     ge::InitMouseLook();  // start raw-mouse capture/look thread
