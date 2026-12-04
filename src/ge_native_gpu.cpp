@@ -299,6 +299,9 @@ bool g_vulkan = false;
 float g_scene_scale = 1.0f;  // 1, 1.5 (1920x1080), 2 or 3
 uint32_t g_scene_w = kGuestW, g_scene_h = kGuestH;
 constexpr RenderFormat kSceneFormat = RenderFormat::B8G8R8A8_UNORM;
+// Scene depth with stencil: fading characters (issue #32) write their fade
+// alpha into the stencil, which a later pass reads back through a texture.
+constexpr RenderFormat kDepthFormat = RenderFormat::D32_FLOAT_S8_UINT;
 
 // A vertex input. For declarations: stream = D3D stream, type = D3DDECLTYPE.
 // For a shader's own vertex fetches: stream = vertex fetch constant slot, type
@@ -359,6 +362,10 @@ struct ResolvedTexture {
   // frame a draw sampled this depth texture (0: never).
   bool depth_pending = false;
   uint64_t depth_used_frame = 0;
+  // Depth resolve: its stencil as an RGBA8 texture (every channel = stencil /
+  // 255), for the game's 8888 texture over the same memory (stencil_alias).
+  std::unique_ptr<RenderTexture> stencil;
+  uint32_t stencil_slot = 0;
 };
 
 // A piece of a pooled GPU buffer (vertex or index cache entries). Each committed
@@ -505,7 +512,8 @@ struct Native {
   // Scene depth since its last clear: the clear value, and whether a draw has
   // written depth since (then a depth resolve would need the real contents).
   float depth_clear = 1.0f;
-  bool depth_written = true;
+  uint32_t stencil_clear = 0;
+  bool depth_written = true;  // or stencil
   // Bumped by every depth-writing draw and depth clear: a full depth resolve
   // whose destination already holds this generation is skipped (the game
   // resolves the same depth more than once a frame).
@@ -517,9 +525,14 @@ struct Native {
   std::unique_ptr<RenderPipelineLayout> depth_layout;
   std::unique_ptr<RenderShader> depth_shader;
   std::unique_ptr<RenderPipeline> depth_pipe;
-  std::unique_ptr<RenderTextureView> depth_view;  // R32_FLOAT view of the typeless scene depth
+  std::unique_ptr<RenderTextureView> depth_view;    // depth plane of the scene depth
+  std::unique_ptr<RenderTextureView> stencil_view;  // its stencil plane (R8_UINT)
   bool depth_pass_failed = false;
   std::unordered_map<uint32_t, std::unique_ptr<RenderDescriptorSet>> depth_sets;
+  // The game reads a depth resolve's stencil through another texture object
+  // (8888) over the same memory: its base address -> the depth resolve's
+  // destination (texture object).
+  std::unordered_map<uint32_t, uint32_t> stencil_alias;
   std::unique_ptr<RenderTexture> scene;
   std::unique_ptr<RenderTexture> scene_depth;
   std::unique_ptr<RenderFramebuffer> scene_fb;
@@ -1893,7 +1906,7 @@ bool ensure_device() {
 RenderSampleCounts pick_msaa() {
   const int32_t want = REXCVAR_GET(gpu_native_msaa);
   const RenderSampleCounts supported = g.device->getSampleCountsSupported(kSceneFormat) &
-                                       g.device->getSampleCountsSupported(RenderFormat::D32_FLOAT);
+                                       g.device->getSampleCountsSupported(kDepthFormat);
   for (RenderSampleCounts c : {RenderSampleCount::COUNT_4, RenderSampleCount::COUNT_2})
     if (want >= int32_t(c) && (supported & c)) return c;
   return RenderSampleCount::COUNT_1;
@@ -1902,10 +1915,9 @@ RenderSampleCounts pick_msaa() {
 // The scene colour and depth targets at the current size and sample count.
 void create_scene_targets() {
   g.scene = g.device->createTexture(RenderTextureDesc::ColorTarget(g_scene_w, g_scene_h, kSceneFormat, g.msaa));
-  // Typeless so the depth resolve can read it (D32_FLOAT depth view, R32_FLOAT shader view).
-  // (Vulkan samples a D32 depth image directly.)
-  g.scene_depth = g.device->createTexture(RenderTextureDesc::DepthTarget(
-      g_scene_w, g_scene_h, g_vulkan ? RenderFormat::D32_FLOAT : RenderFormat::R32_TYPELESS, g.msaa));
+  // D32 + S8, which the depth resolve reads back (Plume makes it typeless on
+  // D3D12: depth and stencil views of the two planes).
+  g.scene_depth = g.device->createTexture(RenderTextureDesc::DepthTarget(g_scene_w, g_scene_h, kDepthFormat, g.msaa));
   const RenderTexture* sc = g.scene.get();
   g.scene_fb = g.device->createFramebuffer(RenderFramebufferDesc(&sc, 1, g.scene_depth.get()));
 }
@@ -3004,6 +3016,21 @@ uint32_t texture_slot(uint32_t tex, bool may_commit = false) {
   }
   uint32_t f[6];
   for (int i = 0; i < 6; ++i) f[i] = g32(tex + 28 + i * 4);
+  // An 8888 texture over a depth resolve's memory, of the same size: the
+  // stencil as the game reads it (fade pass), from the depth resolve.
+  if ((f[1] & 0x3F) == 6 && !g.stencil_alias.empty()) {
+    const auto a = g.stencil_alias.find(f[1] & 0xFFFFF000u);
+    if (a != g.stencil_alias.end() && g32(a->second + 28 + 8) == f[2]) {
+      const auto d = g.resolved.find(a->second);
+      if (d != g.resolved.end() && d->second.stencil) {
+        if (d->second.depth_pending && may_commit) {
+          d->second.depth_used_frame = g.frames + 1;
+          copy_pending_depth(a->second, d->second);
+        }
+        return d->second.stencil_slot;
+      }
+    }
+  }
   const uint64_t key = fnv1a(reinterpret_cast<const uint8_t*>(f), sizeof(f));
   ResolvedTexture& t = g.textures_by_fetch[key];
   if (t.job) {  // on the worker
@@ -3199,9 +3226,16 @@ bool hash_sources_seh(const Source* srcs, size_t n, uint32_t first, uint32_t vco
 // Field locations come from the D3D render-state getters (d3d_functions.toml):
 // RB_DEPTHCONTROL (+10548), PA_SU_SC_MODE_CNTL (+10568), RB_BLENDCONTROL
 // (+11840), blend enables (+11844), RB_COLORCONTROL (+10556), ZEnable (+11868),
-// ColorWriteEnable (+11852), AlphaRef float (+10500).
+// ColorWriteEnable (+11852), AlphaRef float (+10500), RB_STENCILREFMASK (+10496:
+// D3DDevice_SetRenderState_StencilRef stores its byte at +10499).
 struct DrawState {
   bool z_enable, z_write, blend;
+  // Stencil: RB_DEPTHCONTROL's stencil bits (0 when the test is off: enable,
+  // back-face enable, front func/fail/zpass/zfail, the same for back faces),
+  // and RB_STENCILREFMASK's reference, read mask and write mask.
+  uint32_t stencil_ctl;
+  uint8_t stencil_ref, stencil_read, stencil_write;
+  bool writes_stencil() const { return stencil_ctl && stencil_write; }
   uint8_t z_func, cull, src, dst, op, src_a, dst_a, op_a, write_mask;
   bool alpha_test;
   uint8_t alpha_func;
@@ -3216,6 +3250,13 @@ DrawState read_state(uint32_t dev) {
   st.z_enable = g32(dev + 11868) != 0;
   st.z_write = (depth >> 2) & 1;
   st.z_func = (depth >> 4) & 7;
+  if (depth & 1) {
+    st.stencil_ctl = depth & 0xFFFFFF81u;
+    const uint32_t refmask = g32(dev + 10496);
+    st.stencil_ref = uint8_t(refmask);
+    st.stencil_read = uint8_t(refmask >> 8);
+    st.stencil_write = uint8_t(refmask >> 16);
+  }
   st.cull = mode & 7;
   st.blend = (enables >> 31) & 1;
   st.src = blend & 0x1F; st.op = (blend >> 5) & 7; st.dst = (blend >> 8) & 0x1F;
@@ -3462,6 +3503,7 @@ void begin_frame() {
     for (auto& [dest, r] : g.resolved) {  // full-size depth resolves: made again with the new pass
       if (!g.depth_sets.count(dest) || !r.texture || r.span != 0) continue;
       g.retired_textures.push_back({g.frames, std::move(r.texture), r.slot});
+      if (r.stencil) g.retired_textures.push_back({g.frames, std::move(r.stencil), r.stencil_slot});
       r.depth_pending = false;
     }
     g.depth_pending.clear();
@@ -3470,6 +3512,7 @@ void begin_frame() {
     g.depth_shader.reset();
     g.depth_layout.reset();
     g.depth_view.reset();
+    g.stencil_view.reset();
     g.depth_pass_failed = false;
     REXKRNL_INFO("GENATIVE anti-aliasing: {}x MSAA", uint32_t(want));
     prebuild_scan();  // the scene's pipelines again, for the new sample count
@@ -3669,7 +3712,9 @@ struct PipeRecipe {
   uint8_t cull = 0;         // 0 none, 1 front, 2 back
   uint8_t blend = 0, src = 0, dst = 0, op = 0, src_a = 0, dst_a = 0, op_a = 0, write_mask = 0;
   uint8_t z_enable = 0, z_write = 0, z_func = 0, inputs = 0;
-  uint32_t reserved[2] = {};
+  // Scene only: DrawState::stencil_ctl (0: no stencil test), and the stencil
+  // read mask | write mask << 8 (the reference is set per draw).
+  uint32_t stencil_ctl = 0, stencil_masks = 0;
   struct Input {
     uint8_t usage, index, format, size;  // host RenderFormat and its bytes, as host_format
   } in[kRecipeMaxInputs] = {};
@@ -3697,6 +3742,10 @@ PipeRecipe make_recipe(uint64_t vs, uint64_t ps, const std::vector<Element>& els
     r.z_enable = 1;
     r.z_write = st.z_write;
     r.z_func = st.z_func;
+  }
+  if (scene && st.stencil_ctl) {
+    r.stencil_ctl = st.stencil_ctl;
+    r.stencil_masks = st.stencil_read | (uint32_t(st.stencil_write) << 8);
   }
   r.inputs = uint8_t(std::min<size_t>(els.size(), kRecipeMaxInputs));
   for (uint32_t i = 0; i < r.inputs; ++i) {
@@ -3747,8 +3796,25 @@ RenderGraphicsPipelineDesc recipe_desc(const PipeRecipe& r, RenderShader* vs, Re
   d.depthFunction = to_cmp(r.z_func);
   d.frontFace = RenderFrontFace::CLOCKWISE;
   d.cullMode = r.cull == 0 ? RenderCullMode::NONE : r.cull == 1 ? RenderCullMode::FRONT : RenderCullMode::BACK;
+  if (r.stencil_ctl) {
+    // Xenos stencil ops 0-7 are keep, zero, replace, incr_sat, decr_sat,
+    // invert, incr_wrap, decr_wrap: RenderStencilOp's order after UNKNOWN.
+    auto face = [](uint32_t f) {  // func 0-2, fail 3-5, zpass 6-8, zfail 9-11
+      RenderStencilFaceDesc s;
+      s.compareFunction = to_cmp(uint8_t(f & 7));
+      s.failOp = RenderStencilOp(((f >> 3) & 7) + 1);
+      s.passOp = RenderStencilOp(((f >> 6) & 7) + 1);
+      s.depthFailOp = RenderStencilOp(((f >> 9) & 7) + 1);
+      return s;
+    };
+    d.stencilEnabled = true;
+    d.stencilReadMask = r.stencil_masks & 0xFF;
+    d.stencilWriteMask = (r.stencil_masks >> 8) & 0xFF;
+    d.stencilFrontFace = face(r.stencil_ctl >> 8);
+    d.stencilBackFace = (r.stencil_ctl & 0x80) ? face(r.stencil_ctl >> 20) : d.stencilFrontFace;
+  }
   d.renderTargetCount = 1;
-  d.depthTargetFormat = r.scene ? RenderFormat::D32_FLOAT : RenderFormat::UNKNOWN;
+  d.depthTargetFormat = r.scene ? kDepthFormat : RenderFormat::UNKNOWN;
   d.inputSlots = &s.slot;
   d.inputSlotsCount = 1;
   d.inputElements = s.inputs.data();
@@ -4535,7 +4601,7 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
   g_draw_state = read_state(dev);
   bind_target();
   g.draws_since_resolve = true;
-  if (g.bound_scene && g_draw_state.z_enable && g_draw_state.z_write) {
+  if (g.bound_scene && ((g_draw_state.z_enable && g_draw_state.z_write) || g_draw_state.writes_stencil())) {
     depth_will_change();
     g.depth_written = true;
     ++g.depth_gen;
@@ -4551,10 +4617,11 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
     for (uint32_t t = 0; t < 8; ++t)
       if (g_textures[t]) tex += fmt::format(" s{}={:08X}->{} sign {:02X} fmt {}", t, g_textures[t], texture_slot(g_textures[t]), (g32(dev + 1152 + t * 24) >> 2) & 0xFF, g32(dev + 1152 + t * 24 + 4) & 0x3F);
     NTRACE("draw#{} prim {} n {} verts {} vs {:016X} ps {:016X} z {}{} f{} cull {} blend {} {}/{}/{} mask {:X} at {} {}{} "
-           "| rt {:08X} depth {:08X} {}",
+           "| rt {:08X} depth {:08X} {} | stencil {:08X} ref {} masks {:02X}/{:02X}",
            g.draws, prim, count, vcount, g.shaders[vs_obj].hash, g.shaders[g32(dev + kDevPixelShader)].hash,
            st.z_enable, st.z_write ? "w" : "", st.z_func, st.cull, st.blend, st.src, st.dst, st.op, st.write_mask,
-           st.alpha_test, st.alpha_func, tex, g.guest_rt, g.guest_depth, g.bound_scene ? "scene" : "single-sample");
+           st.alpha_test, st.alpha_func, tex, g.guest_rt, g.guest_depth, g.bound_scene ? "scene" : "single-sample",
+           st.stencil_ctl, st.stencil_ref, st.stencil_read, st.stencil_write);
     float vp[6];
     for (int i = 0; i < 6; ++i) { const uint32_t u = g32(dev + kDevViewport + i * 4); std::memcpy(&vp[i], &u, 4); }
     const float* p0 = reinterpret_cast<const float*>(g.upload_ptr + voff);
@@ -4639,6 +4706,7 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
     }
   }
   g.cmd->setPipeline(pipe);
+  if (g.bound_scene && g_draw_state.stencil_ctl) g.cmd->setStencilReference(g_draw_state.stencil_ref);
   g.cmd->setVertexBuffers(0, views.data(), uint32_t(views.size()), slots.data());
   const bool narrow = vcount < 0xFFFF;
   RenderIndexBufferView ib(iref, icount * (narrow ? 2 : 4), narrow ? RenderFormat::R16_UINT : RenderFormat::R32_UINT);
@@ -5096,29 +5164,57 @@ void flush_mid_frame() {
   ++g.flushes;
 }
 
+// Textures a compute pass writes: UNORDERED_ACCESS is D3D12's flag, STORAGE Vulkan's.
+constexpr RenderTextureFlags kStorageTexture = RenderTextureFlag::UNORDERED_ACCESS | RenderTextureFlag::STORAGE;
+
 // Depth resolve (D3DRESOLVE_DEPTHSTENCIL, flag 0x4): the scene's depth into an
-// R32F texture the game samples (the ZSprite pass reads it back as depth).
+// R32F texture the game samples (the ZSprite pass reads it back as depth), and
+// its stencil into an RGBA8 texture (every channel = stencil / 255) for the
+// game's 8888 texture over the same memory (the fade pass's alpha, #32).
 // Sample 0 of each pixel, as the game asks for one fragment. While nothing has
-// written depth since its last clear, a 1x1 texture of the clear value is
-// enough (and cheaper); otherwise a compute pass copies the whole target.
+// written depth or stencil since the last clear, 1x1 textures of the clear
+// values are enough (and cheaper); otherwise a compute pass copies the target.
 constexpr char kDepthCopyShader[] = R"(
 #ifdef MSAA
 Texture2DMS<float> src : register(t0);
+Texture2DMS<uint2> src_stencil : register(t2);
 #else
 Texture2D<float> src : register(t0);
+Texture2D<uint2> src_stencil : register(t2);
 #endif
 RWTexture2D<float> dst : register(u1);
+// (SPIR-V would take float4 as rgba32f; the texture is RGBA8.)
+[[vk::image_format("rgba8")]] RWTexture2D<float4> dst_stencil : register(u3);
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
   uint w, h;
   dst.GetDimensions(w, h);
   if (id.x >= w || id.y >= h) return;
 #ifdef MSAA
   dst[id.xy] = src.Load(int2(id.xy), 0);
+  const uint2 s = src_stencil.Load(int2(id.xy), 0);
 #else
   dst[id.xy] = src.Load(int3(id.xy, 0));
+  const uint2 s = src_stencil.Load(int3(id.xy, 0));
 #endif
+#ifdef STENCIL_IN_Y
+  const float v = float(s.y & 0xFF) / 255.0;  // D3D12: the stencil plane reads as (0, stencil)
+#else
+  const float v = float(s.x & 0xFF) / 255.0;  // Vulkan: the stencil aspect reads as (stencil, ...)
+#endif
+  dst_stencil[id.xy] = float4(v, v, v, v);
 }
 )";
+
+RenderDescriptorSetBuilder depth_set_builder() {
+  RenderDescriptorSetBuilder sb;
+  sb.begin();
+  sb.addTexture(0);
+  sb.addReadWriteTexture(1);
+  sb.addTexture(2);
+  sb.addReadWriteTexture(3);
+  sb.end();
+  return sb;
+}
 
 bool ensure_depth_pass() {
   if (g.depth_pipe) return true;
@@ -5126,75 +5222,86 @@ bool ensure_depth_pass() {
   g.depth_pass_failed = true;  // until it is up
   std::string source = kDepthCopyShader;
   if (g.msaa.sampleCount > 1) source = "#define MSAA 1\n" + source;
+  if (!g_vulkan) source = "#define STENCIL_IN_Y 1\n" + source;
   std::vector<uint8_t> dxil;
   std::string errors;
   if (!ge::native_shaders::CompileDxil(source, L"cs_6_0", dxil, errors)) {
     REXKRNL_WARN("GENATIVE depth copy shader: {}", errors.substr(0, 300));
     return false;
   }
-  RenderDescriptorSetBuilder sb;
-  sb.begin();
-  sb.addTexture(0);
-  sb.addReadWriteTexture(1);
-  sb.end();
   RenderPipelineLayoutBuilder lb;
   lb.begin();
-  lb.addDescriptorSet(sb);
+  lb.addDescriptorSet(depth_set_builder());
   lb.end();
   g.depth_layout = lb.create(g.device.get());
   g.depth_shader = g.device->createShader(dxil.data(), dxil.size(), "main",
                                          g_vulkan ? RenderShaderFormat::SPIRV : RenderShaderFormat::DXIL);
-  g.depth_view = g.scene_depth->createTextureView(
-      RenderTextureViewDesc::Texture2D(g_vulkan ? RenderFormat::D32_FLOAT : RenderFormat::R32_FLOAT));
+  g.depth_view = g.scene_depth->createTextureView(RenderTextureViewDesc::Texture2D(kDepthFormat));
+  g.stencil_view = g.scene_depth->createTextureView(RenderTextureViewDesc::Texture2D(RenderFormat::R8_UINT));
   g.depth_pipe = g.device->createComputePipeline(RenderComputePipelineDesc(g.depth_layout.get(), g.depth_shader.get(), 8, 8, 1));
   if (!g.depth_pipe) return false;
   g.depth_pass_failed = false;
   return true;
 }
 
+// A 1x1 texture of `bytes` (4) in `format`, recorded now.
+void upload_1x1(std::unique_ptr<RenderTexture>& tex, uint32_t& slot, RenderFormat format,
+                const void* bytes) {
+  if (tex) g.retired_textures.push_back({g.frames, std::move(tex), slot});
+  tex = g.device->createTexture(RenderTextureDesc::Texture2D(1, 1, 1, format));
+  slot = alloc_texture_slot();
+  ensure_room(512);
+  const uint64_t off = upload_alloc(256, 512);
+  if (off == UINT64_MAX) return;
+  std::memcpy(g.upload_ptr + off, bytes, 4);
+  g.cmd->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(tex.get(), RenderTextureLayout::COPY_DEST));
+  g.cmd->copyTextureRegion(RenderTextureCopyLocation::Subresource(tex.get(), 0),
+                           RenderTextureCopyLocation::PlacedFootprint(g.upload.get(), format, 1, 1, 1, 64, off));
+  g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(tex.get(), RenderTextureLayout::SHADER_READ));
+  g.textures->setTexture(slot, tex.get(), RenderTextureLayout::SHADER_READ);
+}
+
 void native_depth_resolve(uint32_t dest) {
   ResolvedTexture& r = g.resolved[dest];
+  // The texture the game reads the stencil through has the same base address.
+  g.stencil_alias[g32(dest + 28 + 4) & 0xFFFFF000u] = dest;
   if (!g.depth_written || !g_depth_copy) {  // every texel is the clear value
     const float value = g.depth_clear;
+    const uint64_t content = std::bit_cast<uint32_t>(value) | (uint64_t(g.stencil_clear) << 32);
+    if (r.depth_pending) std::erase(g.depth_pending, dest);
     r.depth_pending = false;
-    if (r.texture && r.span == 1 && r.content == uint64_t(std::bit_cast<uint32_t>(value))) return;
-    if (r.texture) g.retired_textures.push_back({g.frames, std::move(r.texture), r.slot});
-    r.texture = g.device->createTexture(RenderTextureDesc::Texture2D(1, 1, 1, RenderFormat::R32_FLOAT));
-    r.slot = alloc_texture_slot();
+    if (r.texture && r.span == 1 && r.content == content) return;
+    upload_1x1(r.texture, r.slot, RenderFormat::R32_FLOAT, &value);
+    const uint8_t s = uint8_t(g.stencil_clear);
+    const uint8_t sb[4] = {s, s, s, s};
+    upload_1x1(r.stencil, r.stencil_slot, RenderFormat::R8G8B8A8_UNORM, sb);
     r.span = 1;
-    r.content = std::bit_cast<uint32_t>(value);
-    ensure_room(512);
-    const uint64_t off = upload_alloc(256, 512);
-    if (off == UINT64_MAX) return;
-    std::memcpy(g.upload_ptr + off, &value, 4);
-    g.cmd->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(r.texture.get(), RenderTextureLayout::COPY_DEST));
-    g.cmd->copyTextureRegion(RenderTextureCopyLocation::Subresource(r.texture.get(), 0),
-                             RenderTextureCopyLocation::PlacedFootprint(g.upload.get(), RenderFormat::R32_FLOAT, 1, 1, 1, 64, off));
-    g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(r.texture.get(), RenderTextureLayout::SHADER_READ));
-    g.textures->setTexture(r.slot, r.texture.get(), RenderTextureLayout::SHADER_READ);
+    r.content = content;
     g.bound_fb = nullptr;
     bind_target();
     return;
   }
   if (!ensure_depth_pass()) return;
   if (r.texture && r.span == 0 && r.content == g.depth_gen) return;  // already holds this depth
-  if (!r.texture || r.span != 0) {  // full size
+  if (!r.texture || !r.stencil || r.span != 0) {  // full size
     if (r.texture) g.retired_textures.push_back({g.frames, std::move(r.texture), r.slot});
+    if (r.stencil) g.retired_textures.push_back({g.frames, std::move(r.stencil), r.stencil_slot});
     r.texture = g.device->createTexture(RenderTextureDesc::Texture2D(g_scene_w, g_scene_h, 1, RenderFormat::R32_FLOAT,
-                                                                    RenderTextureFlag::UNORDERED_ACCESS));
+                                                                    kStorageTexture));
     r.slot = alloc_texture_slot();
+    r.stencil = g.device->createTexture(RenderTextureDesc::Texture2D(g_scene_w, g_scene_h, 1,
+                                                                    RenderFormat::R8G8B8A8_UNORM,
+                                                                    kStorageTexture));
+    r.stencil_slot = alloc_texture_slot();
     r.span = 0;
     r.content = 0;
-    RenderDescriptorSetBuilder sb;
-    sb.begin();
-    sb.addTexture(0);
-    sb.addReadWriteTexture(1);
-    sb.end();
     std::unique_ptr<RenderDescriptorSet>& set = g.depth_sets[dest];
     if (set) g.retired_sets.push_back({g.frames, std::move(set)});
-    set = sb.create(g.device.get());
+    set = depth_set_builder().create(g.device.get());
     set->setTexture(0, g.scene_depth.get(), RenderTextureLayout::SHADER_READ, g.depth_view.get());
     set->setTexture(1, r.texture.get(), RenderTextureLayout::GENERAL);
+    set->setTexture(2, g.scene_depth.get(), RenderTextureLayout::SHADER_READ, g.stencil_view.get());
+    set->setTexture(3, r.stencil.get(), RenderTextureLayout::GENERAL);
   }
   if (!r.depth_pending) {
     r.depth_pending = true;
@@ -5208,7 +5315,8 @@ void copy_pending_depth(uint32_t dest, ResolvedTexture& r) {
   std::erase(g.depth_pending, dest);
   if (r.content == g.depth_gen) return;
   g.cmd->barriers(RenderBarrierStage::COMPUTE, {RenderTextureBarrier(g.scene_depth.get(), RenderTextureLayout::SHADER_READ),
-                                                RenderTextureBarrier(r.texture.get(), RenderTextureLayout::GENERAL)});
+                                                RenderTextureBarrier(r.texture.get(), RenderTextureLayout::GENERAL),
+                                                RenderTextureBarrier(r.stencil.get(), RenderTextureLayout::GENERAL)});
   g.cmd->setComputePipelineLayout(g.depth_layout.get());
   g.cmd->setPipeline(g.depth_pipe.get());
   g.cmd->setComputeDescriptorSet(g.depth_sets[dest].get(), 0);
@@ -5216,8 +5324,10 @@ void copy_pending_depth(uint32_t dest, ResolvedTexture& r) {
   r.content = g.depth_gen;
   ++g.depth_copies;
   g.cmd->barriers(RenderBarrierStage::GRAPHICS, {RenderTextureBarrier(g.scene_depth.get(), RenderTextureLayout::DEPTH_WRITE),
-                                                 RenderTextureBarrier(r.texture.get(), RenderTextureLayout::SHADER_READ)});
+                                                 RenderTextureBarrier(r.texture.get(), RenderTextureLayout::SHADER_READ),
+                                                 RenderTextureBarrier(r.stencil.get(), RenderTextureLayout::SHADER_READ)});
   g.textures->setTexture(r.slot, r.texture.get(), RenderTextureLayout::SHADER_READ);
+  g.textures->setTexture(r.stencil_slot, r.stencil.get(), RenderTextureLayout::SHADER_READ);
   g.bound_fb = nullptr;
   bind_target();
 }
@@ -5442,6 +5552,7 @@ extern "C" REX_FUNC(sub_821974B8) {
       depth_will_change();
       g.cmd->clearDepthStencil(true, true, float(ctx.f1.f64), ctx.r9.u32 & 0xFF);
       g.depth_clear = float(ctx.f1.f64);
+      g.stencil_clear = ctx.r9.u32 & 0xFF;
       g.depth_written = false;
       ++g.depth_gen;
     }

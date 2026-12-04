@@ -1,5 +1,5 @@
 diff --git a/plume_d3d12.cpp b/plume_d3d12.cpp
-index dcae4e3..8e04e04 100644
+index dcae4e3..2379347 100644
 --- a/plume_d3d12.cpp
 +++ b/plume_d3d12.cpp
 @@ -250,6 +250,10 @@ namespace plume {
@@ -23,8 +23,101 @@ index dcae4e3..8e04e04 100644
          return dxgiFormat;
      }
  
+@@ -1155,6 +1162,9 @@ namespace plume {
+                             srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                             srvDesc.Texture2D.MipLevels = interfaceTextureView->mipLevels;
+                             srvDesc.Texture2D.MostDetailedMip = interfaceTextureView->mipSlice;
++                            if ((srvDesc.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) || (srvDesc.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT)) {
++                                srvDesc.Texture2D.PlaneSlice = 1;
++                            }
+                         }
+                     }
+ 
+@@ -1908,6 +1918,7 @@ namespace plume {
+         activeGraphicsPipeline = nullptr;
+         activeTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+         activeStencilRef = 0;
++        dynamicStencilRef = -1;
+         descriptorHeapsSet = false;
+     }
+     
+@@ -2247,6 +2258,10 @@ namespace plume {
+         }
+     }
+ 
++    void D3D12CommandList::setStencilReference(uint32_t reference) {
++        dynamicStencilRef = reference;
++    }
++
+     void D3D12CommandList::setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) {
+ #   ifdef PLUME_D3D12_AGILITY_SDK_ENABLED
+         assert(d3dV9 != nullptr);
+@@ -2474,9 +2489,10 @@ namespace plume {
+         assert(activeGraphicsPipeline->type == D3D12Pipeline::Type::Graphics);
+ 
+         const D3D12GraphicsPipeline *graphicsPipeline = static_cast<const D3D12GraphicsPipeline *>(activeGraphicsPipeline);
+-        if (activeStencilRef != graphicsPipeline->stencilRef) {
+-            d3d->OMSetStencilRef(graphicsPipeline->stencilRef);
+-            activeStencilRef = graphicsPipeline->stencilRef;
++        const uint32_t stencilRef = (dynamicStencilRef >= 0) ? uint32_t(dynamicStencilRef) : graphicsPipeline->stencilRef;
++        if (activeStencilRef != stencilRef) {
++            d3d->OMSetStencilRef(stencilRef);
++            activeStencilRef = stencilRef;
+         }
+     }
+     
+@@ -2841,6 +2857,15 @@ namespace plume {
+         this->texture = texture;
+         this->desc = desc;
+         this->format = toDXGITextureView(desc.format);
++        if (desc.format == RenderFormat::R8_UINT) {
++            // The stencil of a depth-stencil texture (plane 1), read as an unsigned integer.
++            if (texture->desc.format == RenderFormat::D32_FLOAT_S8_UINT) {
++                this->format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
++            }
++            else if (texture->desc.format == RenderFormat::D24_UNORM_S8_UINT) {
++                this->format = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
++            }
++        }
+         this->dimension = desc.dimension;
+         this->mipLevels = std::min(desc.mipLevels, texture->desc.mipLevels - desc.mipSlice);
+         this->mipSlice = desc.mipSlice;
+diff --git a/plume_d3d12.h b/plume_d3d12.h
+index 4827452..f376fe0 100644
+--- a/plume_d3d12.h
++++ b/plume_d3d12.h
+@@ -183,6 +183,7 @@ namespace plume {
+         bool descriptorHeapsSet = false;
+         D3D12_PRIMITIVE_TOPOLOGY activeTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+         uint32_t activeStencilRef = 0;
++        int64_t dynamicStencilRef = -1;  // setStencilReference, -1: the pipeline's
+         bool activeSamplePositions = false;
+ 
+         D3D12CommandList(D3D12CommandQueue *queue);
+@@ -211,6 +212,7 @@ namespace plume {
+         void setScissors(const RenderRect *scissorRects, uint32_t count) override;
+         void setFramebuffer(const RenderFramebuffer *framebuffer) override;
+         void setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) override;
++        void setStencilReference(uint32_t reference) override;
+         void clearColor(uint32_t attachmentIndex, RenderColor colorValue, const RenderRect *clearRects, uint32_t clearRectsCount) override;
+         void clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *clearRects, uint32_t clearRectsCount) override;
+         void copyBufferRegion(RenderBufferReference dstBuffer, RenderBufferReference srcBuffer, uint64_t size) override;
+diff --git a/plume_render_interface.h b/plume_render_interface.h
+index 2048557..52c191e 100644
+--- a/plume_render_interface.h
++++ b/plume_render_interface.h
+@@ -137,6 +137,9 @@ namespace plume {
+         virtual void setScissors(const RenderRect *scissorRects, uint32_t count) = 0;
+         virtual void setFramebuffer(const RenderFramebuffer *framebuffer) = 0;
+         virtual void setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) = 0;
++        // Stencil reference for the draws that follow, instead of the pipeline's own
++        // (D3D12 and Vulkan; Vulkan pipelines with stencil take it only from here).
++        virtual void setStencilReference(uint32_t reference) { (void)reference; }
+         virtual void clearColor(uint32_t attachmentIndex = 0, RenderColor colorValue = RenderColor(), const RenderRect *clearRects = nullptr, uint32_t clearRectsCount = 0) = 0;
+         virtual void clearDepthStencil(bool clearDepth = true, bool clearStencil = true, float depthValue = 1.0f, uint32_t stencilValue = 0, const RenderRect *clearRects = nullptr, uint32_t clearRectsCount = 0) = 0;
+         virtual void copyBufferRegion(RenderBufferReference dstBuffer, RenderBufferReference srcBuffer, uint64_t size) = 0;
 diff --git a/plume_vulkan.cpp b/plume_vulkan.cpp
-index 11abda8..e3a1b7e 100644
+index 11abda8..d9a1758 100644
 --- a/plume_vulkan.cpp
 +++ b/plume_vulkan.cpp
 @@ -93,6 +93,15 @@ namespace plume {
@@ -43,3 +136,81 @@ index 11abda8..e3a1b7e 100644
      };
  
      // Common functions.
+@@ -1095,7 +1104,7 @@ namespace plume {
+ 
+     // VulkanTextureView
+ 
+-    VulkanTextureView::VulkanTextureView(const VulkanTexture *texture, const RenderTextureViewDesc &desc) {
++    VulkanTextureView::VulkanTextureView(const VulkanTexture *texture, const RenderTextureViewDesc &desc, bool depthStencilAttachment) {
+         assert(texture != nullptr);
+         assert(desc.mipSlice < texture->desc.mipLevels);
+         assert(desc.arrayIndex < texture->desc.arraySize);
+@@ -1116,6 +1125,14 @@ namespace plume {
+         viewInfo.components.b = toVk(desc.componentMapping.b);
+         viewInfo.components.a = toVk(desc.componentMapping.a);
+         viewInfo.subresourceRange.aspectMask = toViewAspectFlags(texture->desc.flags);
++        if ((desc.format == RenderFormat::R8_UINT) && ((texture->desc.flags & RenderTextureFlag::DEPTH_TARGET) != 0) && RenderFormatIsStencil(texture->desc.format)) {
++            // The stencil of a depth-stencil texture, read as an unsigned integer.
++            viewInfo.format = toVk(texture->desc.format);
++            viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
++        }
++        else if (depthStencilAttachment) {
++            viewInfo.subresourceRange.aspectMask = toAspectFlags(desc.format, texture->desc.flags);
++        }
+         viewInfo.subresourceRange.baseMipLevel = desc.mipSlice;
+         viewInfo.subresourceRange.levelCount = mipLevels;
+         viewInfo.subresourceRange.baseArrayLayer = desc.arrayIndex;
+@@ -1639,6 +1656,11 @@ namespace plume {
+             dynamicStates.emplace_back(VK_DYNAMIC_STATE_DEPTH_BIAS);
+         }
+ 
++        if (desc.stencilEnabled) {
++            // Set per draw with setStencilReference.
++            dynamicStates.emplace_back(VK_DYNAMIC_STATE_STENCIL_REFERENCE);
++        }
++
+         VkPipelineDynamicStateCreateInfo dynamicState = {};
+         dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+         dynamicState.pDynamicStates = dynamicStates.data();
+@@ -2601,7 +2623,7 @@ namespace plume {
+             if (RenderFormatIsDepth(depthAttachmentViewDesc.format) && RenderFormatIsStencil(depthAttachmentViewDesc.format)) {
+                 // Base image view is configured for sampling depth. For framebuffer attachment,
+                 // create a separate view configured for both depth and stencil.
+-                depthAttachmentView = std::make_unique<VulkanTextureView>(depthAttachment, depthAttachmentViewDesc);
++                depthAttachmentView = std::make_unique<VulkanTextureView>(depthAttachment, depthAttachmentViewDesc, true);
+                 depthAttachmentImageView = depthAttachmentView->vk;
+             }
+             assert((depthAttachment->desc.flags & RenderTextureFlag::DEPTH_TARGET) && "Depth attachment must be a depth target.");
+@@ -3133,6 +3155,10 @@ namespace plume {
+         vkCmdSetDepthBias(vk, depthBias, depthBiasClamp, slopeScaledDepthBias);
+     }
+ 
++    void VulkanCommandList::setStencilReference(uint32_t reference) {
++        vkCmdSetStencilReference(vk, VK_STENCIL_FACE_FRONT_AND_BACK, reference);
++    }
++
+     static void clearCommonRectVector(uint32_t width, uint32_t height, const RenderRect *clearRects, uint32_t clearRectsCount, std::vector<VkClearRect> &rectVector) {
+         rectVector.clear();
+ 
+diff --git a/plume_vulkan.h b/plume_vulkan.h
+index 589d0f9..f2a466d 100644
+--- a/plume_vulkan.h
++++ b/plume_vulkan.h
+@@ -104,7 +104,8 @@ namespace plume {
+         const VulkanTexture *texture = nullptr;
+         RenderTextureViewDesc desc;
+ 
+-        VulkanTextureView(const VulkanTexture *texture, const RenderTextureViewDesc &desc);
++        // depthStencilAttachment: both aspects of a depth-stencil format (a framebuffer's view).
++        VulkanTextureView(const VulkanTexture *texture, const RenderTextureViewDesc &desc, bool depthStencilAttachment = false);
+         ~VulkanTextureView() override;
+     };
+ 
+@@ -329,6 +330,7 @@ namespace plume {
+         void setScissors(const RenderRect *scissorRects, uint32_t count) override;
+         void setFramebuffer(const RenderFramebuffer *framebuffer) override;
+         void setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) override;
++        void setStencilReference(uint32_t reference) override;
+         void clearColor(uint32_t attachmentIndex, RenderColor colorValue, const RenderRect *clearRects, uint32_t clearRectsCount) override;
+         void clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *clearRects, uint32_t clearRectsCount) override;
+         void copyBufferRegion(RenderBufferReference dstBuffer, RenderBufferReference srcBuffer, uint64_t size) override;
