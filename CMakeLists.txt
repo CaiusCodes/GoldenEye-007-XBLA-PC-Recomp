@@ -44,6 +44,7 @@ set(GE_SOURCES
     src/ge_native_menu.cpp
     src/ge_portraits.cpp
     src/ge_hit_fixes.cpp
+    src/ge_bullet_holes.cpp
     src/ge_setup.cpp
 )
 # The native renderer (Plume, XenosRecomp, Microsoft's shader compiler), the
