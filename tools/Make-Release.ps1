@@ -3,6 +3,7 @@
 #   GoldenEye 007\
 #     GoldenEye 007.exe           the launcher: the only program to open
 #     README.txt
+#     recomplauncher.json         how RecompLauncher sets up and starts the game
 #     licenses\
 #     resources\
 #       runtime\                  the game (GoldenEye 007.exe, rexruntime.dll,
@@ -186,6 +187,8 @@ Copy-Item -LiteralPath $launcher -Destination $stageRoot
 $readme = [System.IO.File]::ReadAllText((Join-Path $packagingRoot "README.txt")).Replace("@VERSION@", $Version)
 $readme = $readme -replace "`r?`n", "`r`n"  # Notepad-friendly line endings
 [System.IO.File]::WriteAllText((Join-Path $stageRoot "README.txt"), $readme, (New-Object System.Text.UTF8Encoding($false)))
+# RecompLauncher reads this from the top of the release (it never reads the repo's copy).
+Copy-Item -LiteralPath (Join-Path $projectRoot "recomplauncher.json") -Destination $stageRoot
 Get-ChildItem -LiteralPath (Join-Path $packagingRoot "licenses") -File |
     ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $licensesStage }
 Get-ChildItem -LiteralPath $nativeLicenses -File |
@@ -217,7 +220,7 @@ if (Test-Path -LiteralPath $pipelineList) { Copy-Item -LiteralPath $pipelineList
 # --- 4. Audit: nothing from the game package, no debug output, no user state -
 $staged = @(Get-ChildItem -LiteralPath $stageRoot -Recurse -Force)
 foreach ($item in @(Get-ChildItem -LiteralPath $stageRoot -Force)) {
-    if (@($exeName, "README.txt", "licenses", "resources") -notcontains $item.Name) {
+    if (@($exeName, "README.txt", "recomplauncher.json", "licenses", "resources") -notcontains $item.Name) {
         throw "Unexpected item in the release root: $($item.Name)"
     }
 }

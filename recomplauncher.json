@@ -1,0 +1,100 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "GoldenEye 007 XBLA PC Recomp",
+  "repo": "CaiusCodes/GoldenEye-007-XBLA-PC-Recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your GoldenEye 007 Xbox Live Arcade package (title ID 584108A9)",
+      "help": "The file named 30BA92710985645EF623D4A6BA9E8EFFAEC62617, copied from your own Xbox 360.",
+      "formats": [{ "type": "file" }],
+      "check": { "ids": ["584108A9"] }
+    }
+  ],
+  "prepare": {
+    "program": ["GoldenEye 007.exe", "GoldenEye 007.sh"],
+    "args": ["--prepare", "--package={input:game}"],
+    "label": "Game data from your package",
+    "done": ["{install}/resources/assets/.ge-import-ok"],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": ["resources/runtime/GoldenEye 007.exe", "GoldenEye 007.sh"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "toml",
+      "file": [{ "path": "{install}/resources/userdata/ge.toml" }]
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Display Mode",
+      "group": "Video",
+      "choices": [
+        { "label": "Windowed", "set": { "fullscreen": "false" } },
+        { "label": "Fullscreen", "set": { "fullscreen": "true" } }
+      ],
+      "defaults": { "fullscreen": "false" }
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "group": "Video",
+      "choices": [
+        { "label": "On", "set": { "vsync": "true" } },
+        { "label": "Off", "set": { "vsync": "false" } }
+      ],
+      "defaults": { "vsync": "true" }
+    },
+    {
+      "id": "mouselook",
+      "label": "Mouse Look",
+      "group": "Controls",
+      "choices": [
+        { "label": "On", "set": { "ge_mouselook_enable": "true" } },
+        { "label": "Off", "set": { "ge_mouselook_enable": "false" } }
+      ],
+      "defaults": { "ge_mouselook_enable": "true" }
+    },
+    {
+      "id": "mouse_sens",
+      "label": "Mouse Sensitivity",
+      "group": "Controls",
+      "slider": { "key": "ge_mouse_sens", "min": 0.1, "max": 5, "step": 0.05, "format": "%.2f" },
+      "defaults": { "ge_mouse_sens": "1.0" }
+    },
+    {
+      "id": "invert_y",
+      "label": "Invert Look Up/Down",
+      "group": "Controls",
+      "choices": [
+        { "label": "Off", "set": { "ge_invert_y": "false" } },
+        { "label": "On", "set": { "ge_invert_y": "true" } }
+      ],
+      "defaults": { "ge_invert_y": "false" }
+    },
+    {
+      "id": "gun_sway",
+      "label": "Weapon Sway",
+      "help": "Off keeps the gun, and where shots go, centred while you turn.",
+      "group": "Controls",
+      "choices": [
+        { "label": "On", "set": { "ge_gun_sway": "true" } },
+        { "label": "Off", "set": { "ge_gun_sway": "false" } }
+      ],
+      "defaults": { "ge_gun_sway": "true" }
+    }
+  ],
+  "saves": ["{install}/resources/userdata"],
+  "folders": {
+    "game": [{ "path": "{install}/resources/assets" }],
+    "logs": [{ "path": "{install}/resources/runtime/logs" }]
+  },
+  "actions": [
+    { "id": "logs", "label": "Open Logs Folder", "open": "logs" }
+  ]
+}

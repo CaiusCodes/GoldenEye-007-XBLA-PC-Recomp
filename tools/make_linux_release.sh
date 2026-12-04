@@ -2,7 +2,7 @@
 # Builds the Linux portable release in out/release:
 #   GoldenEye-007-XBLA-PC-Recomp-v<VERSION>-linux-x86_64.tar.gz holding one folder
 #   "GoldenEye 007/" = "GoldenEye 007.sh" (launcher: imports the player's package on
-#   first run), README.txt, licenses/, resources/runtime/ (game, its .so files,
+#   first run), README.txt, recomplauncher.json, licenses/, resources/runtime/ (game, its .so files,
 #   pictures, extract_stfs.py, version.txt).
 # Run after: cmake --build --preset linux-amd64-release
 # Usage: tools/make_linux_release.sh [version]   (default: the VERSION file)
@@ -25,6 +25,8 @@ mkdir -p "$RUNTIME" "$STAGE/licenses"
 
 install -m 755 "$PKG/linux/GoldenEye 007.sh" "$STAGE/GoldenEye 007.sh"
 sed "s/@VERSION@/$VERSION/g" "$PKG/linux/README.txt" > "$STAGE/README.txt"
+# RecompLauncher reads this from the top of the release (it never reads the repo's copy).
+install -m 644 "$ROOT/recomplauncher.json" "$STAGE/recomplauncher.json"
 cp "$PKG"/licenses/*.txt "$STAGE/licenses/"
 
 install -m 755 "$BUILD/GoldenEye 007" "$RUNTIME/"
