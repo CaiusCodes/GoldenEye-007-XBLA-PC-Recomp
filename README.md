@@ -1,12 +1,11 @@
 <div align="center">
-
 # GoldenEye 007 XBLA PC Recomp
 
 <img src="docs/screenshots/main-menu.jpg" alt="GoldenEye 007 main menu" width="100%">
 
-A native Windows and Linux PC port of **GoldenEye 007**, based on the unreleased Xbox 360 remaster by Rare and 4J Studios.
+A Windows and Linux PC port of **GoldenEye 007**, based on the unreleased Xbox 360 remaster.
 
-Widescreen and ultrawide, up to 4K, **60 FPS**, classic and enhanced graphics, keyboard and mouse controls and LAN multiplayer.
+Widescreen and ultrawide, up to 4K, **60 FPS**, classic and enhanced graphics with keyboard and mouse controls.
 
 ### [Download&nbsp;for&nbsp;Windows](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest) &nbsp;·&nbsp; [Download&nbsp;for&nbsp;Linux](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest)
 
@@ -22,35 +21,33 @@ Free and open-source.
 
 ### Graphics & Performance
 
-- **Native renderer:** Plume on DirectX 12 (Vulkan on Linux), with fallbacks to Vulkan and the classic renderer. Light enough for older laptops and integrated graphics
+- **Native renderer:** Plume on DirectX 12 (Vulkan on Linux), with fallbacks to Vulkan and the classic renderer.
 - **Classic and enhanced graphics:** switch between the original N64 look and the remaster at any time with F or RB
 - **Widescreen and ultrawide support:** 4:3, 16:9 or 21:9
 - **Render scaling:** 1x, 1.5x, 2x or 3x the original 720p, up to 4K, with AMD FSR upscaling
 - **Image quality:** 2x or 4x MSAA, FXAA and up to 16x anisotropic filtering
 - **Display options:** fullscreen or windowed, V-Sync and FPS counter
-- **Visual options:** colour adjustments, vignette and scanlines; camera bob, weapon sway and a centre crosshair dot can be turned on or off
+- **Visual options:** colour adjustments, vignette and scanlines; camera bob, weapon sway and a centre crosshair
 
 ### Controls & Quality of Life
 
-- **Keyboard and mouse:** rebindable keys, adjustable sensitivity, and mouse control of the tank turret and sniper zoom
-- **Controller support:** Xbox controllers and the Steam Deck, with the original console controls
-- **Modern Stick Look:** an optional linear right-stick camera with adjustable speed, response curve and deadzones, for every player in split-screen
-- **PC settings menus:** built into the game's own Help & Options
+- **Keyboard and mouse:** rebindable keys, adjustable sensitivity and mouse control
+- **Controller support:** Xbox controllers and the Steam Deck with the original console controls
+- **Modern Stick Look:** an optional linear right-stick camera with adjustable speed, response curve and deadzones
 - **100% completion:** optional on Windows, unlocks every mission, difficulty, 007 mode and all cheats
-- **Built-in update checker:** on Windows
 - **Portable installation:** saves and settings stay in the game folder, or in a folder of your choice on Windows
 
 ### Multiplayer
 
 - **LAN and virtual LAN:** matches are found automatically, at home or through Radmin VPN, ZeroTier or Hamachi
-- **Synchronised music:** every player hears the same track
+- **Synchronised music:** every player now hears the same track
 - **Match options:** Handicaps Allowed and No Radar restored
 
 ### Fixes
 
 - **Missions and levels:** progression fixes including Cradle and Runway, and restored geometry and effects
 - **Characters and weapons:** improved NPC behaviour, guard bodies, bullet holes and weapon effects
-- **Multiplayer:** collision fixes in Bunker and Frigate, and corrected shotgun damage and character selection
+- **Multiplayer:** collision fixes in Bunker and Frigate and corrected shotgun damage and character selection
 - **Audio and menus:** music, sound effect and menu fixes
 
 ## Screenshots
