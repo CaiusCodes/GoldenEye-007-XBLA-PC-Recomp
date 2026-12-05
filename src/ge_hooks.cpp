@@ -5697,6 +5697,42 @@ void ge_silo_missile_rooms_tick(uint8_t* base) {
     }
   }
 }
+// Dam (stage 0x21), issue #33: the first of the two sliding doors on the truck
+// road (model 178, at 17075, 8723) opens into a wall pocket whose face is only
+// about 0.1 unit in front of the door's own face, in both graphics modes (Rare's
+// placement). Some GPUs then show the door through the wall while it moves
+// (z-fighting). Its twin further down (17060, 7822) has about 2.5 units and the
+// pocket's other side tens of units, so move this door 2 units back along its
+// own axis, away from the tight face. The door's position is the object's
+// (+0x58/+0x5C/+0x60) and the prop's (+0xC/+0x10/+0x14); its slide is drawn
+// from the open fraction on top of that. A restart puts it back, so check again
+// each second; once moved it no longer matches.
+void ge_dam_door_tick(uint8_t* base) {
+  static uint32_t frames = 0;
+  if (LD32(base, GE_CURRENT_STAGE) != 0x21u || (frames++ % 60u) != 0u) return;
+  const uint32_t player = LD32(base, GE_PLAYER_PTR);
+  const uint32_t start = player ? LD32(base, player + 0x1ACu) : 0u;
+  if (!start) return;
+  uint32_t prop = start;
+  for (int n = 0; n < 4096 && LD32(base, prop + 0x28u); ++n) prop = LD32(base, prop + 0x28u);
+  for (int n = 0; prop && n < 4096; ++n, prop = LD32(base, prop + 0x2Cu)) {
+    if (base[prop] != 2u) continue;  // doors only
+    const uint32_t obj = LD32(base, prop + 8u);
+    if (!obj || LD16(base, obj + 4u) != 178u) continue;
+    const float x = LDF32(base, obj + 0x58u), z = LDF32(base, obj + 0x60u);
+    if (std::fabs(x - 17075.414f) > 0.05f || std::fabs(z - 8722.821f) > 0.05f) continue;
+    // Local z axis (third matrix row at +0x18): the tight face is on its negative side.
+    const float ax = LDF32(base, obj + 0x38u), az = LDF32(base, obj + 0x40u);
+    const float len = std::sqrt(ax * ax + az * az);
+    if (len < 0.1f) continue;
+    const float dx = -2.f * ax / len, dz = -2.f * az / len;
+    STF32(base, obj + 0x58u, x + dx);
+    STF32(base, obj + 0x60u, z + dz);
+    STF32(base, prop + 0xCu, LDF32(base, prop + 0xCu) + dx);
+    STF32(base, prop + 0x14u, LDF32(base, prop + 0x14u) + dz);
+    REXKRNL_INFO("GE Dam road door moved {:.1f},{:.1f} into its wall pocket (z-fighting, #33)", dx, dz);
+  }
+}
 // Frigate multiplayer: five doors, at (+-206, -569), (-206, -2075) and the
 // balconies (+-597, -158), were locked (key 0x80), most of them missing the
 // open-away-from-player flag every other door has, and used door model 0x99,
@@ -5804,6 +5840,7 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   }
   ge_stan_edge_tick(base);
   ge_silo_missile_rooms_tick(base);
+  ge_dam_door_tick(base);
   ge_corpse_slots_tick(base);
   ge_see_through_doors_tick(base);
   ge_egypt_glass_tick(base);
