@@ -113,6 +113,20 @@ address = 0x8210D408
 name = "ge_fov_set"
 registers = ["f2"]
 after_instruction = false
+# Pause watch zoom target (sub_820B14A0, f1 = FOV): ge_watch_fit keeps the
+# health and armour arcs on screen on every tab (#34).
+[[midasm_hook]]
+address = 0x820B14A0
+name = "ge_watch_zoom_target"
+registers = ["f1"]
+after_instruction = false
+# ... and the 2D draw transform, after sub_8239C368 copies it and before it is
+# applied (ge_watch_fit_draw_matrix).
+[[midasm_hook]]
+address = 0x8239C390
+name = "ge_watch_fit_draw_matrix"
+registers = ["r3"]
+after_instruction = false
 # View Bob off: level, steady head vectors before the head update hands them
 # on (ge_hooks.cpp ge_view_bob_hold).
 [[midasm_hook]]

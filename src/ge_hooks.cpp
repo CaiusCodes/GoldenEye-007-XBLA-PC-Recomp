@@ -3984,6 +3984,176 @@ void ge_watch_hide_ratio_nav(PPCRegister& r11) {
   ST32(base, 0x82F1F978u, r11.u32);
 }
 
+// Watch fit (#34). The pause watch zooms its camera to a different vertical
+// FOV per tab (rodata 0x82003D60 main 5.9, 0x82003D64 Controls/Options 3.95,
+// 0x82003D68 Equipment/Briefing 4.6; set through sub_820B14A0, which eases
+// bondview+4716 to the target in +4724), and the tab's page is drawn flat on
+// top through three 2D transforms (the 640x480 ortho at 0x8308ED50 for tab bars
+// and boxes, the clip matrix at 0x82F0E7A0 for text, and the per-draw copy at
+// 0x830B7B30 for pictures, see below). Zoomed that far,
+// the health and armour arcs on the bezel run off the top and bottom of the
+// picture (on every renderer, graphics mode and screen ratio: the vertical
+// view is the same in all of them; the 360 build did the same). With
+// ge_watch_fit the watch never zooms closer than kWatchFitFov, where both arcs
+// fit, and the 2D page is shrunk about the centre by the same amount, so it
+// still sits on the face as the game laid it out.
+REXCVAR_DEFINE_BOOL(ge_watch_fit, true, "Video",
+                    "Pause watch: keep the health and armour arcs on screen on every tab "
+                    "(off = the game's own closer zoom on Equipment, Controls, Options and Briefing)");
+constexpr double kWatchFitFov = 6.3;   // degrees; arcs fit with a small margin at any width
+float g_watch_fit_scale = 1.0f;        // 2D page scale in use (1 = the game's own)
+
+// sub_820B14A0 sets the zoom target in f1 on a tab change. Only while the watch
+// is up (bondview+0x2E8), so a zoom of any other kind is never touched. Raising
+// the watch sets its own target (sub_820B1548); ge_watch_fit_tick eases that
+// one out to the fit once the watch is open.
+void ge_watch_zoom_target(PPCRegister& f1) {
+  if (!REXCVAR_GET(ge_watch_fit) || f1.f64 >= kWatchFitFov) return;
+  uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
+  const uint32_t player = LD32(base, 0x82F1FAACu);
+  if (player && LD32(base, player + 0x2E8u) != 0u) f1.f64 = kWatchFitFov;
+}
+
+// 2D matrices the watch page draws through that the game sets now and then
+// (not every frame): the 640x480 ortho at 0x8308ED50 (boxes, tab bars).
+// Row-major, clip = v * M, so scaling
+// columns 0 and 1 shrinks the picture about its centre.
+struct WatchFitMatrix {
+  uint32_t addr;
+  uint32_t original[8];  // columns 0 and 1 of the four rows, as the game set them
+  uint32_t written[8];   // what we stored, to notice the game setting it again
+  bool applied;
+};
+WatchFitMatrix g_watch_fit_mats[] = {{0x8308ED50u, {}, {}, false}};
+
+void ge_watch_fit_matrix(uint8_t* base, WatchFitMatrix& mat, float k) {
+  auto cell = [&](int i) { return mat.addr + static_cast<uint32_t>((i / 2) * 16 + (i % 2) * 4); };
+  if (k >= 1.0f) {
+    if (mat.applied) {
+      for (int i = 0; i < 8; ++i)
+        if (LD32(base, cell(i)) == mat.written[i]) ST32(base, cell(i), mat.original[i]);
+      mat.applied = false;
+    }
+    return;
+  }
+  bool ours = mat.applied;
+  for (int i = 0; ours && i < 8; ++i) ours = LD32(base, cell(i)) == mat.written[i];
+  if (!ours)  // first time, or the game set it again: that is the original now
+    for (int i = 0; i < 8; ++i) mat.original[i] = LD32(base, cell(i));
+  for (int i = 0; i < 8; ++i) {
+    float v;
+    std::memcpy(&v, &mat.original[i], 4);
+    v *= k;
+    std::memcpy(&mat.written[i], &v, 4);
+    ST32(base, cell(i), mat.written[i]);
+  }
+  mat.applied = true;
+}
+
+// Runs every input poll: works out the page scale while the single-player watch
+// is open (1 otherwise) and applies it to the matrices above.
+void ge_watch_fit_tick(uint8_t* base) {
+  const bool single_player = LD32(base, 0x82F1FA98u + 4u) == 0u;
+  const uint32_t tab = LD32(base, 0x82F1F970u);
+  const bool in_level = LD32(base, 0x82423E00u) != 90u;
+  const uint32_t player = LD32(base, 0x82F1FAACu);
+  const bool open = REXCVAR_GET(ge_watch_fit) && in_level && single_player && player &&
+                    LD32(base, 0x82F1E70Cu) == 1u && tab <= 4u;
+  float k = 1.0f;
+  if (open) {
+    // The FOV the game laid this tab out for, read from its own table.
+    const uint32_t slot = tab == 0u ? 0u : (tab == 2u || tab == 3u) ? 1u : 2u;
+    const uint32_t bits = LD32(base, 0x82003D60u + slot * 4u);
+    float design;
+    std::memcpy(&design, &bits, 4);
+    constexpr double kHalf = 3.14159265358979323846 / 360.0;
+    if (design > 0.5f && design < kWatchFitFov)
+      k = static_cast<float>(std::tan(design * kHalf) / std::tan(kWatchFitFov * kHalf));
+  }
+  if (k < 1.0f) {
+    // Settled closer than the fit (a zoom set some other way): ease to the fit.
+    auto f = [&](uint32_t a) { float v; const uint32_t b = LD32(base, a); std::memcpy(&v, &b, 4); return v; };
+    const float t = f(player + 4708u), dur = f(player + 4712u), cur = f(player + 4716u);
+    if (t >= dur && cur < static_cast<float>(kWatchFitFov) - 0.01f) {
+      PPCContext* ctx; uint8_t* b2; getcb(ctx, b2); (void)b2;
+      const PPCContext saved = *ctx;
+      ctx->f1.f64 = kWatchFitFov;
+      ctx->f2.f64 = 10.0;  // frames, like a short tab change
+      sub_820B14A0(*ctx, base);
+      *ctx = saved;
+    }
+  }
+  g_watch_fit_scale = k;
+  for (WatchFitMatrix& mat : g_watch_fit_mats) ge_watch_fit_matrix(base, mat, k);
+}
+
+// Text and pictures are drawn through another transform: the 2D clip matrix at
+// 0x82F0E7A0 (row-major, 320x240 units in the 4:3 box), copied in every frame
+// by sub_8209B7B8; each text draw hands it to the font (sub_8209B7D8) and the
+// picture draws read it (sub_8209B7C8). Scaling its x and y columns after the
+// copy shrinks text and pictures about the picture's centre like the boxes.
+extern "C" REX_FUNC(sub_8209B7B8) {
+  __imp__sub_8209B7B8(ctx, base);
+  const float k = g_watch_fit_scale;
+  if (k >= 1.0f) return;
+  constexpr uint32_t m = 0x82F0E7A0u;
+  for (uint32_t row = 0; row < 4u; ++row) {
+    for (uint32_t col = 0; col < 2u; ++col) {
+      const uint32_t a = m + (row * 4u + col) * 4u;
+      float v;
+      const uint32_t bits = LD32(base, a);
+      std::memcpy(&v, &bits, 4);
+      v *= k;
+      uint32_t out;
+      std::memcpy(&out, &v, 4);
+      ST32(base, a, out);
+    }
+  }
+}
+
+// sub_820C4E38 draws the watch's own frame over every tab through the same 2D
+// fallback, lined up with the watch model (it masks the bezel): leave it be.
+bool g_watch_frame_drawing = false;
+extern "C" REX_FUNC(sub_820C4E38) {
+  g_watch_frame_drawing = true;
+  __imp__sub_820C4E38(ctx, base);
+  g_watch_frame_drawing = false;
+}
+
+// sub_820C4380 draws the watch model itself, health and armour arcs included
+// (bondview+5000 / +6288), partly through the same 2D fallback: leave it be.
+bool g_watch_model_drawing = false;
+extern "C" REX_FUNC(sub_820C4380) {
+  g_watch_model_drawing = true;
+  __imp__sub_820C4380(ctx, base);
+  g_watch_model_drawing = false;
+}
+
+// Boxes and pictures drawn through the game's own 2D draw (sub_820972F8 ->
+// sub_82096BA8 and friends) set their transform with sub_8239C368, which copies
+// the 64-byte matrix to 0x830B7B30 and applies it (0x8239C390, b sub_8239C180).
+// While the watch fits, the page's own 2D transform is shrunk there before it is
+// applied.
+void ge_watch_fit_draw_matrix(PPCRegister& r3) {
+  const float k = g_watch_fit_scale;
+  if (k >= 1.0f || g_watch_model_drawing || g_watch_frame_drawing) return;
+  uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
+  constexpr uint32_t m = 0x830B7B30u;
+  auto f = [&](uint32_t i) { float v; const uint32_t b = LD32(base, m + i * 4u); std::memcpy(&v, &b, 4); return v; };
+  // Only the page's own 2D: the 320x240 ortho at 0x82F0CCC0 that the box and
+  // picture draws fall back to. 0x82F0CD00 (0..1 full-picture quads, which put
+  // the rendered watch on screen) and the 3D transforms are left alone.
+  if (r3.u32 != 0x82F0CCC0u) return;
+  for (uint32_t row = 0; row < 4u; ++row) {
+    for (uint32_t col = 0; col < 2u; ++col) {
+      const float v = f(row * 4u + col) * k;
+      uint32_t out;
+      std::memcpy(&out, &v, 4);
+      ST32(base, m + (row * 4u + col) * 4u, out);
+    }
+  }
+}
+
 // Other Settings rows: see ge_other_rows_draw / ge_other_row_select in
 // ge_native_menu.cpp (Screen Ratio hidden, Show Crosshair added).
 
@@ -4786,8 +4956,12 @@ void ge_watch_mouse(uint8_t* base) {
     // ratio in use, narrower by (4:3) / (picture shape), so undo that about
     // the centre.
     const float squeeze = (4.f / 3.f) / (pic.w / pic.h);
-    const float x = 640.f + ((static_cast<float>(pt.x) - pic.x) * 1280.f / pic.w - 640.f) / squeeze;
-    const float y = (static_cast<float>(pt.y) - pic.y) * 720.f / pic.h;
+    float x = 640.f + ((static_cast<float>(pt.x) - pic.x) * 1280.f / pic.w - 640.f) / squeeze;
+    float y = (static_cast<float>(pt.y) - pic.y) * 720.f / pic.h;
+    // Watch fit (#34): the page is drawn shrunk about the centre; map back.
+    const float fit = mp_player ? 1.0f : g_watch_fit_scale;
+    x = 640.f + (x - 640.f) / fit;
+    y = 360.f + (y - 360.f) / fit;
     const bool moved = pt.x != g_watch_last.x || pt.y != g_watch_last.y;
     g_watch_last = pt;
     const bool lmb = test || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
@@ -4835,7 +5009,7 @@ void ge_watch_mouse(uint8_t* base) {
         }
       } else if (tab == 2u && ge::WatchKeyboardPage()) {
         // Keyboard Controls rows: 31.5 px apart from y 159 (720p), x about 330..830.
-        const float px = (static_cast<float>(pt.x) - pic.x) * 1280.f / pic.w;
+        const float px = 640.f + ((static_cast<float>(pt.x) - pic.x) * 1280.f / pic.w - 640.f) / fit;
         const int row = static_cast<int>(std::floor((y - 159.f) / 31.5f));
         if (row >= 1 && row < ge::WatchKbdRows() && px > 320.f && px < 900.f && !busy) {
           if (moved) ge::WatchKbdSelect(row);
@@ -5937,6 +6111,7 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   }
 
   ge_script_apply(base);
+  ge_watch_fit_tick(base);
   ge_watch_mouse(base);
   ge_unlock_all_tick(base);
   // The desk goes behind the folder menus only (menu 7 and up); the logos,
