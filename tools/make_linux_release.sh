@@ -3,7 +3,7 @@
 #   GoldenEye-007-XBLA-PC-Recomp-v<VERSION>-linux-x86_64.tar.gz holding one folder
 #   "GoldenEye 007/" = "GoldenEye 007.sh" (launcher: opens setup on the first run,
 #   which imports the player's package), README.txt, recomplauncher.json, licenses/,
-#   resources/runtime/ (game, setup, its .so files, pictures, version.txt).
+#   resources/runtime/ (game, setup, its .so files, pictures, ge_update.py, version.txt).
 # Run after: cmake --build --preset linux-amd64-release
 # Usage: tools/make_linux_release.sh [version]   (default: the VERSION file)
 set -euo pipefail
@@ -49,6 +49,8 @@ else
 fi
 # The crosshair: setup's window icon and the application menu entry it can make.
 install -m 644 "$PKG/art/game-crosshair.png" "$RUNTIME/icon.png"
+# Check for Updates and "GoldenEye 007.sh --update" (download, checksum, install).
+install -m 644 "$ROOT/tools/ge_update.py" "$RUNTIME/"
 for shape in 169 219; do
   [ -f "$PKG/menu-backdrop-$shape.png" ] && cp "$PKG/menu-backdrop-$shape.png" "$RUNTIME/"
 done

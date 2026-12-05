@@ -116,7 +116,7 @@ Play LAN matches on your home network, or online through a virtual LAN such as R
 
 ## Updates
 
-On Windows, **Help & Options → Check for Updates** installs a new version in a click. On Linux, extract the new download over your GoldenEye 007 folder. Either way your imported game, saves and settings are kept.
+**Help & Options → Check for Updates** installs a new version in a click, on Windows and on Linux (Linux needs Python 3 for this; from a terminal, `./"GoldenEye 007.sh" --update` does the same). You can also extract the new download over your GoldenEye 007 folder. Either way your imported game, saves and settings are kept.
 
 ## Known Limitations
 

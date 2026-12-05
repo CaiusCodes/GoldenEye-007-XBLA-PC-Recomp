@@ -61,7 +61,9 @@
 
 #include "ge_lan_adapters.h"  // Online Settings' LAN Address
 #if defined(_WIN32)
-#include "ge_update.h"      // Check for Updates (WinHTTP; no launcher elsewhere)
+#include "ge_update.h"      // Check for Updates (WinHTTP; the launcher exe installs)
+#else
+#include "ge_update_posix.h"  // Check for Updates (ge_update.py; GoldenEye 007.sh installs)
 #endif
 #include "ge_version_rc.h"  // GE_VERSION_STR, from VERSION
 
@@ -489,7 +491,11 @@ void StartUpdateCheck() {
     if (recomplauncher && std::strcmp(recomplauncher, "1") == 0)
       g_update.state = UpdateState::RecompLauncher;
     else
+#if defined(_WIN32)
       g_update.state = ge::LauncherPath().empty() ? UpdateState::NoLauncher : UpdateState::Checking;
+#else
+      g_update.state = ge::update_posix::UpdaterScript().empty() ? UpdateState::NoLauncher : UpdateState::Checking;
+#endif
     if (g_update.state != UpdateState::Checking) return;
     check = ++g_update_check;
   }
@@ -509,10 +515,20 @@ void StartUpdateCheck() {
                 GE_VERSION_STR, newer > 0 ? "newer" : newer == 0 ? "not newer" : error);
   }).detach();
 #else
-  // A launcher that installs no updates (Linux): the page says how to update.
-  (void)check;
-  std::lock_guard<std::mutex> lock(g_update_mutex);
-  g_update.state = UpdateState::NoLauncher;
+  REXLOG_INFO("[update] asking GitHub for the latest release (ge_update.py)");
+  std::thread([check] {
+    std::string latest, error;
+    uint64_t size = 0;
+    const int newer = ge::update_posix::CheckForNewer(GE_VERSION_STR, latest, size, error);
+    std::lock_guard<std::mutex> lock(g_update_mutex);
+    if (check != g_update_check || g_update.state != UpdateState::Checking) return;  // left meanwhile
+    g_update.latest = latest;
+    g_update.size = size;
+    g_update.error = error;
+    g_update.state = newer > 0 ? UpdateState::Available : newer == 0 ? UpdateState::UpToDate : UpdateState::Failed;
+    REXLOG_INFO("[update] latest release {} (this copy {}): {}", latest.empty() ? "?" : latest, GE_VERSION_STR,
+                newer > 0 ? "newer" : newer == 0 ? "not newer" : error);
+  }).detach();
 #endif
 }
 
@@ -540,9 +556,9 @@ void StartUpdater() {
     g_update.state = UpdateState::Blocked;
     return;
   }
+#if defined(_WIN32)
   const std::wstring launcher = ge::LauncherPath();
   if (launcher.empty()) return;
-#if defined(_WIN32)
   ge::PersistSettings();
   const std::wstring folder = std::filesystem::path(launcher).parent_path().wstring();
   std::wstring command = L"\"" + launcher + L"\" --update";
@@ -562,6 +578,20 @@ void StartUpdater() {
   REXLOG_INFO("Game closing for the launcher to install an update");
   rex::FlushLogging();
   TerminateProcess(GetCurrentProcess(), 0);
+#else
+  const std::string script = ge::update_posix::UpdaterScript();
+  if (script.empty()) return;
+  ge::PersistSettings();
+  if (!ge::update_posix::StartUpdate(script)) {
+    REXLOG_ERROR("[update] could not start {} --update (errno {})", script, errno);
+    std::lock_guard<std::mutex> lock(g_update_mutex);
+    g_update.state = UpdateState::Failed;
+    g_update.error = "GoldenEye 007.sh could not be started";
+    return;
+  }
+  REXLOG_INFO("Game closing for GoldenEye 007.sh to install an update");
+  rex::FlushLogging();
+  _exit(0);
 #endif
 }
 
@@ -606,11 +636,10 @@ void BuildUpdatePage(std::vector<Row>& rows) {
       AddAction(rows, "Done", [] { LeaveUpdatePage(); });
       break;
     case UpdateState::NoLauncher:
-#if defined(__linux__)
-      AddTextLines(rows, "This version does not update itself. To update, extract the new download over your "
-                         "GoldenEye 007 folder.");
-#else
+#if defined(_WIN32)
       AddTextLines(rows, "Updates work in the release folder, with GoldenEye 007.exe beside the resources folder.");
+#else
+      AddTextLines(rows, "Updates work in the release folder, with GoldenEye 007.sh beside the resources folder.");
 #endif
       AddAction(rows, "Done", [] { LeaveUpdatePage(); });
       break;
@@ -618,8 +647,13 @@ void BuildUpdatePage(std::vector<Row>& rows) {
       AddTextLines(rows, "v" + s.latest + " is available. You have v" + current + ".");
       char size[32] = "";
       if (s.size) std::snprintf(size, sizeof(size), " (%.0f MB)", s.size / 1048576.0);
+#if defined(_WIN32)
       AddTextLines(rows, std::string("The game closes, the update downloads") + size +
                              " and installs, then you can play. Saves and settings are kept.");
+#else
+      AddTextLines(rows, std::string("The game closes, the update downloads") + size +
+                             " and installs, then the game starts again. Saves and settings are kept.");
+#endif
       AddAction(rows, "Update Now", [] { StartUpdater(); });
       AddAction(rows, "Not Now", [] { LeaveUpdatePage(); });
       break;

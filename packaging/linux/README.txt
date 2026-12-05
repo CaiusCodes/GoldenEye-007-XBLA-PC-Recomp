@@ -21,7 +21,8 @@ data from it into this folder. After that the package is not needed any more.
 
 Requirements:
   64-bit Linux with glibc 2.38 or newer (SteamOS 3.6+, current Arch / CachyOS,
-  Fedora 39+, Ubuntu 24.04+) and a Vulkan graphics driver (Mesa or NVIDIA).
+  Fedora 39+, Ubuntu 24.04+), a Vulkan graphics driver (Mesa or NVIDIA), and
+  Python 3 for updates (most desktops and SteamOS have it).
 
 FIRST-TIME SETUP
 ----------------
@@ -77,6 +78,17 @@ does. The first time each level loads, its shaders are translated on your
 PC (a few seconds; they are kept in resources/userdata/native_shaders).
 If something looks wrong, the previous (classic) renderer is one line away:
 add  gpu_native = false  to resources/userdata/ge.toml.
+
+UPDATES
+-------
+
+In the game, Help & Options > Check for Updates asks GitHub for a newer
+release. Update Now closes the game, downloads the Linux release, checks it
+against GitHub's checksum, installs it and starts the game again. Only the
+program files are replaced; your imported game data, saves and settings stay.
+The same from a terminal:
+  ./"GoldenEye 007.sh" --update
+Or download the new release and extract it over this folder.
 
 YOUR DATA
 ---------

@@ -11,6 +11,9 @@
 #   ./GoldenEye\ 007.sh --prepare [--package=<package>]
 #                                           RecompLauncher's setup step: import only,
 #                                           no window, "progress" lines on stdout
+#   ./GoldenEye\ 007.sh --update            install the latest release from GitHub
+#                                           (the game's Check for Updates > Update Now),
+#                                           then start the game
 #
 # Under RecompLauncher (recomplauncher.json) --prepare imports once; after that
 # (and after every update) it prints "progress 1 Already built" and needs no package.
@@ -23,7 +26,8 @@
 
 set -u
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-RUNTIME="$HERE/resources/runtime"
+RES="$HERE/resources"
+RUNTIME="$RES/runtime"
 GAME="$RUNTIME/GoldenEye 007"
 SETUP="$RUNTIME/GoldenEye 007 Setup"
 TITLE="GoldenEye 007"
@@ -41,7 +45,55 @@ say() {  # message box when a desktop is there, else the terminal
   echo "$TITLE: $*" >&2
 }
 
-setup=0 package=""
+# --update: download, check and install the latest release (resources/runtime/ge_update.py,
+# which replaces only the program files: never resources/assets or resources/userdata), with a
+# progress window when zenity is there, then start the game, updated or not.
+run_update() {
+  if [ "${RECOMPLAUNCHER:-}" = 1 ]; then
+    say error "RecompLauncher keeps GoldenEye 007 up to date. Check for updates there."
+    return 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    say error "Updating needs Python 3 (python3), which was not found."
+    return 1
+  fi
+  exec 9>"$RES/.update.lock"
+  if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+    say error "An update is already running."
+    return 1
+  fi
+  local result log
+  result="$(mktemp)" || return 1
+  mkdir -p "$RUNTIME/logs"; log="$RUNTIME/logs/update.log"
+  echo "== $(date) update from v$(cat "$RUNTIME/version.txt" 2>/dev/null)" >> "$log"
+  python3 "$RUNTIME/ge_update.py" install "$HERE" > "$result" 2>> "$log" &
+  local pid=$!
+  if command -v zenity >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    # Only this feeder ends if the window is closed; the install itself carries on.
+    while kill -0 "$pid" 2>/dev/null; do
+      grep '^progress ' "$result" | tail -n 1 | sed -E 's/^progress ([0-9]+) (.*)$/\1\n# \2/'
+      sleep 0.3
+    done | zenity --progress --title="$TITLE" --text="Updating GoldenEye 007..." --percentage=0 \
+             --auto-close --no-cancel --width=420 2>/dev/null
+  else
+    echo "$TITLE: updating..." >&2
+  fi
+  wait "$pid"
+  grep -v '^progress ' "$result" >> "$log"
+  local outcome
+  outcome="$(grep -E '^(done|current|error) ' "$result" | tail -n 1)"
+  rm -f "$result"
+  exec 9>&-
+  case "$outcome" in
+    done*) echo "$TITLE: updated to v${outcome#done }." >&2 ;;
+    current*) say msgbox "GoldenEye 007 is up to date (v${outcome#current })." ;;
+    error*) say error "The update did not work: ${outcome#error }.\nThe game starts as it was." ;;
+    *) say error "The update did not work (details: resources/runtime/logs/update.log).\nThe game starts as it was." ;;
+  esac
+  return 0
+}
+
+setup=0 package="" update=0
 args=() setup_args=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -51,10 +103,18 @@ while [ $# -gt 0 ]; do
     --prepare) PREPARE=1; setup=1; setup_args+=("$1") ;;
     --unattended) setup=1; setup_args+=("$1") ;;
     --extras|--shortcut-folder) setup_args+=("$1" "${2:-}"); shift ;;
+    --update) update=1 ;;
     *) args+=("$1") ;;
   esac
   shift
 done
+
+# An update cut off half-way (power loss, killed): put the old program files back.
+if [ -d "$RES/.update" ] && command -v python3 >/dev/null 2>&1 && [ -f "$RUNTIME/ge_update.py" ]; then
+  if ! command -v flock >/dev/null 2>&1 || flock -n "$RES/.update.lock" true 2>/dev/null; then
+    python3 "$RUNTIME/ge_update.py" recover "$HERE" >&2
+  fi
+fi
 
 for program in "$GAME" "$SETUP"; do
   if [ ! -x "$program" ]; then
@@ -62,6 +122,12 @@ for program in "$GAME" "$SETUP"; do
     exit 1
   fi
 done
+
+if [ "$update" = 1 ]; then
+  run_update
+  # Start the game through the (possibly new) launcher script, without --update.
+  exec "$HERE/GoldenEye 007.sh" ${args[@]+"${args[@]}"}
+fi
 
 # On a Wayland desktop (KDE Plasma, GNOME...) draw through Wayland directly. SDL
 # otherwise picks its X11 driver there, and through that layer (Xwayland) the
