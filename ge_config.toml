@@ -845,13 +845,15 @@ registers = ["r3", "r30", "r31"]
 after_instruction = false
 jump_address_on_true = 0x82145468
 
-# Shot props (sub_820A3C20, the bullet-hits-object sound): r24 = surface hit
-# type, r25 = the prop. Bean gives alarms type 0 (no sound), so the N64's
-# surface sound never plays; alarms get theirs back (ge_prop_hit_sound, #35).
+# Bullets hitting objects (objHit, sub_820E7F68): r5 = the hit's surface type
+# for the shot-object sound sub_820A3C20, r4 = the prop. Bean's props arrive
+# with no type (0 or -1), so the N64's surface sounds (wood, metal, the alarm
+# "pop") never play; each prop model gets its N64 type back
+# (ge_prop_hit_sound, #35). After `extsh r5,r11`, before the call.
 [[midasm_hook]]
-address = 0x820A3C38
+address = 0x820E80C4
 name = "ge_prop_hit_sound"
-registers = ["r24", "r25"]
+registers = ["r5", "r4"]
 after_instruction = true
 
 # Intro cast roll: each pose's table entry (+12) says whether the character

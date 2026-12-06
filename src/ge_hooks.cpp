@@ -6008,19 +6008,53 @@ void ge_ce_door_vol(PPCRegister& r3) { r3.u32 = 1; }
 // weapons (an automatic shotgun could turn up in a character's hands).
 void ge_intro_no_weapon(PPCRegister& r25) { r25.u64 = 0; }
 
-// Shot props (#35). sub_820A3C20(item, prop, hittype) plays a ricochet, then
-// the surface sound g_HitTypeSounds[hittype] (table 0x82DEEC30, same as the
-// N64's). On the N64 the type came from the hit texture; Bean's alarm model
-// gives 0 (HIT_DEFAULT, no sound), so only the ricochet plays. The N64 ALARM
-// texture is HIT_METALOBJ (10: HIT_METAL_OBJECT1/2, the "pop" on each hit),
-// so alarm buttons (object type 5) get that back. Hook after `mr r24,r5`.
-void ge_prop_hit_sound(PPCRegister& r24, PPCRegister& r25) {
-  if (r24.s32 > 0 || r25.u32 == 0) return;
+// Bullets hitting objects (#35). objHit (sub_820E7F68) calls the shot-object
+// sound sub_820A3C20(item, prop, hittype): a ricochet, then the surface sound
+// g_HitTypeSounds[hittype] (table 0x82DEEC30, same as the N64's: 0 default =
+// none, 1 stone, 2 wood, 3 metal, 4 glass, 7 dirt, 9 tile, 10 metal object).
+// On the N64 the type came from the texture of the hit triangle; Bean's props
+// arrive with 0 or -1, so only the ricochet plays (the alarm "pop" is
+// HIT_METALOBJ). Bean has no per-triangle texture here, so each prop model
+// gets one type from the N64 ROM (US 1.0): the non-default type with the most
+// triangles, if non-default textures cover at least a third of the model's
+// triangles (else silent, as on the N64 for mostly untyped models such as
+// vehicles and guns). Made by issue35/rom/weights.py (dev folder) from the 007
+// decomp's images.def + model parser. Index = model (PROP_ enum, obj +4).
+namespace {
+constexpr uint8_t kN64PropHitType[340] = {
+    10, 10, 0, 2, 2, 2, 2, 2, 3, 0, 2, 10, 10, 10, 10, 10, 10, 10, 2, 2,  // 0
+    2, 2, 2, 2, 3, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,  // 20
+    0, 10, 10, 0, 3, 10, 10, 2, 10, 10, 10, 3, 3, 3, 3, 3, 3, 3, 3, 3,  // 40
+    3, 3, 3, 0, 10, 10, 10, 10, 10, 3, 0, 0, 2, 10, 0, 10, 3, 0, 0, 2,  // 60
+    2, 2, 2, 2, 2, 2, 0, 3, 3, 3, 3, 10, 3, 3, 10, 3, 10, 10, 7, 3,  // 80
+    3, 10, 3, 3, 4, 4, 4, 4, 0, 2, 0, 0, 2, 3, 3, 0, 0, 3, 4, 3,  // 100
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 2, 2, 0, 0, 3, 3, 0, 3, 1,  // 120
+    3, 3, 3, 3, 10, 3, 0, 0, 0, 0, 0, 0, 10, 10, 3, 3, 3, 1, 3, 3,  // 140
+    3, 2, 2, 2, 10, 3, 2, 3, 3, 3, 1, 1, 1, 1, 1, 1, 10, 0, 0, 3,  // 160
+    0, 10, 2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0,  // 180
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // 200
+    0, 0, 0, 0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 3, 3, 0, 3,  // 220
+    3, 3, 3, 0, 0, 0, 3, 0, 3, 0, 3, 3, 3, 0, 10, 3, 0, 3, 0, 0,  // 240
+    0, 3, 0, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,  // 260
+    0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 10, 10, 3, 10, 1, 1, 0,  // 280
+    3, 0, 0, 0, 0, 0, 1, 1, 10, 3, 10, 4, 4, 0, 0, 0, 0, 0, 2, 0,  // 300
+    10, 10, 10, 10, 10, 0, 4, 1, 3, 9, 10, 1, 10, 3, 0, 0, 0, 10, 3, 1,  // 320
+};
+}  // namespace
+
+// Hook after `extsh r5,r11` (r5 = hit type, r4 = prop): only hits Bean leaves
+// silent (r5 <= 0) change; other callers of the sound (thrown knives, chrs)
+// stay as they are, as on the N64.
+void ge_prop_hit_sound(PPCRegister& r5, PPCRegister& r4) {
+  if (r5.s32 > 0 || r4.u32 == 0) return;
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
-  if (base[r25.u32] != 1) return;               // prop type 1 = object
-  const uint32_t obj = LD32(base, r25.u32 + 8);
-  if (obj == 0 || base[obj + 3] != 5) return;  // object type 5 = alarm
-  r24.u64 = 10;                                 // HIT_METALOBJ
+  if (base[r4.u32] != 1) return;  // prop type 1 = object
+  const uint32_t obj = LD32(base, r4.u32 + 8);
+  if (obj == 0) return;
+  if (base[obj + 3] == 5) { r5.s64 = 10; return; }  // alarm buttons: metal object
+  const int model = (int16_t)((base[obj + 4] << 8) | base[obj + 5]);
+  if (model < 0 || model >= (int)sizeof(kN64PropHitType)) return;
+  if (const uint8_t t = kN64PropHitType[model]) r5.s64 = t;
 }
 
 // remove_beta_string_at_logo @0x820ED678: `ori r3,r3,0x9D97` -> `...0x9CE3`
