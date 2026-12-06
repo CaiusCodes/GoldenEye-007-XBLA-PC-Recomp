@@ -6008,6 +6008,21 @@ void ge_ce_door_vol(PPCRegister& r3) { r3.u32 = 1; }
 // weapons (an automatic shotgun could turn up in a character's hands).
 void ge_intro_no_weapon(PPCRegister& r25) { r25.u64 = 0; }
 
+// Shot props (#35). sub_820A3C20(item, prop, hittype) plays a ricochet, then
+// the surface sound g_HitTypeSounds[hittype] (table 0x82DEEC30, same as the
+// N64's). On the N64 the type came from the hit texture; Bean's alarm model
+// gives 0 (HIT_DEFAULT, no sound), so only the ricochet plays. The N64 ALARM
+// texture is HIT_METALOBJ (10: HIT_METAL_OBJECT1/2, the "pop" on each hit),
+// so alarm buttons (object type 5) get that back. Hook after `mr r24,r5`.
+void ge_prop_hit_sound(PPCRegister& r24, PPCRegister& r25) {
+  if (r24.s32 > 0 || r25.u32 == 0) return;
+  uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
+  if (base[r25.u32] != 1) return;               // prop type 1 = object
+  const uint32_t obj = LD32(base, r25.u32 + 8);
+  if (obj == 0 || base[obj + 3] != 5) return;  // object type 5 = alarm
+  r24.u64 = 10;                                 // HIT_METALOBJ
+}
+
 // remove_beta_string_at_logo @0x820ED678: `ori r3,r3,0x9D97` -> `...0x9CE3`
 // (point the GoldenEye-logo string id at the empty string). Replace low half.
 void ge_ce_beta_str(PPCRegister& r3) {
