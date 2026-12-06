@@ -69,18 +69,18 @@ Free and open-source.
 1. Download the [Windows or Linux release](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest) and extract the **GoldenEye 007** folder anywhere you can write to (not Program Files).
 2. Run `GoldenEye 007.exe` on Windows or `GoldenEye 007.sh` on Linux.
 3. Select your Xbox 360 GoldenEye 007 package (the file named `30BA9271...`). A package placed in the GoldenEye 007 folder is found automatically.
-4. Choose your options and click **Play** (on Linux the game starts as soon as the import is done; all options are in **Help & Options**).
+4. Choose your options and click **Play**.
 
 The first launch imports the game from your package and only happens once. Setup can also import an older install with a separate Setup and `Game` folder.
 
-**To reopen setup:** on Windows, hold **Shift** while launching `GoldenEye 007.exe`, or choose **Help & Options → Other Settings → Run Setup Again**. On Linux, setup only imports the game; to import again, run `./"GoldenEye 007.sh" --setup` from a terminal.
+**To reopen setup:** choose **Help & Options → Other Settings → Run Setup Again**. You can also hold **Shift** while launching `GoldenEye 007.exe` on Windows, or run `./"GoldenEye 007.sh" --setup` from a terminal on Linux.
 
 Playing on a Steam Deck? See [Steam Deck setup](docs/steam-deck.md).
 
 ### System Requirements
 
 - **Windows:** Windows 10 or 11 (64-bit), a CPU with SSE4.2 and a DirectX 12 or Vulkan graphics card. Integrated graphics such as Intel HD 620 work
-- **Linux:** 64-bit (x86-64) with a Vulkan driver, glibc 2.38 or newer and Python 3 for the first import
+- **Linux:** 64-bit (x86-64) with a Vulkan driver and glibc 2.38 or newer
 - Your own Xbox 360 **GoldenEye 007** XBLA package (Title ID `584108A9`). Only the supported build is accepted; setup checks it
 
 ## Controls

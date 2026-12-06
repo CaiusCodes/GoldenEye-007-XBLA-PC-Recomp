@@ -4,7 +4,7 @@ The Steam Deck uses the [Linux release](https://github.com/CaiusCodes/GoldenEye-
 
 1. In desktop mode, download the Linux release and extract the **GoldenEye 007** folder somewhere you can write to, such as your home folder.
 2. Copy your GoldenEye 007 package (the file named `30BA92710985645EF623D4A6BA9E8EFFAEC62617`) into that folder, or into Downloads, so it's found automatically.
-3. Run `GoldenEye 007.sh` once. It imports the game data from your package and starts the game. Close it when the menu appears.
+3. Run `GoldenEye 007.sh` once. Setup imports the game data from your package; choose your options and click **Play**. Close the game when the menu appears.
 4. In Steam, choose **Games → Add a Non-Steam Game to My Library**, click **Browse**, set the file type to **All files** and pick `GoldenEye 007.sh`.
 5. Don't set a Proton version for it. Back in Game Mode, GoldenEye 007 is in your library and plays with the Deck's controls.
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Builds the Linux portable release in out/release:
 #   GoldenEye-007-XBLA-PC-Recomp-v<VERSION>-linux-x86_64.tar.gz holding one folder
-#   "GoldenEye 007/" = "GoldenEye 007.sh" (launcher: imports the player's package on
-#   first run), README.txt, recomplauncher.json, licenses/, resources/runtime/ (game, its .so files,
-#   pictures, extract_stfs.py, version.txt).
+#   "GoldenEye 007/" = "GoldenEye 007.sh" (launcher: opens setup on the first run,
+#   which imports the player's package), README.txt, recomplauncher.json, licenses/,
+#   resources/runtime/ (game, setup, its .so files, pictures, version.txt).
 # Run after: cmake --build --preset linux-amd64-release
 # Usage: tools/make_linux_release.sh [version]   (default: the VERSION file)
 set -euo pipefail
@@ -16,7 +16,7 @@ NAME="GoldenEye-007-XBLA-PC-Recomp-v$VERSION-linux-x86_64"
 STAGE="$OUT/staging-linux/GoldenEye 007"
 RUNTIME="$STAGE/resources/runtime"
 
-for f in "GoldenEye 007" librexruntime.so librexgpu-xenos.so; do
+for f in "GoldenEye 007" "GoldenEye 007 Setup" librexruntime.so librexgpu-xenos.so; do
   [ -f "$BUILD/$f" ] || { echo "missing $BUILD/$f - build first" >&2; exit 1; }
 done
 
@@ -29,7 +29,7 @@ sed "s/@VERSION@/$VERSION/g" "$PKG/linux/README.txt" > "$STAGE/README.txt"
 install -m 644 "$ROOT/recomplauncher.json" "$STAGE/recomplauncher.json"
 cp "$PKG"/licenses/*.txt "$STAGE/licenses/"
 
-install -m 755 "$BUILD/GoldenEye 007" "$RUNTIME/"
+install -m 755 "$BUILD/GoldenEye 007" "$BUILD/GoldenEye 007 Setup" "$RUNTIME/"
 install -m 644 "$BUILD/librexruntime.so" "$BUILD/librexgpu-xenos.so" "$RUNTIME/"
 # The native renderer's shader compiler (DXC, HLSL -> SPIR-V on the player's PC):
 # without it the game falls back to the classic renderer.
@@ -47,7 +47,8 @@ if command -v patchelf >/dev/null 2>&1; then
 else
   echo "patchelf not found: install it (it clears build paths from the libraries' search path)" >&2; exit 1
 fi
-install -m 644 "$ROOT/tools/extract_stfs.py" "$RUNTIME/"
+# The crosshair: setup's window icon and the application menu entry it can make.
+install -m 644 "$PKG/art/game-crosshair.png" "$RUNTIME/icon.png"
 for shape in 169 219; do
   [ -f "$PKG/menu-backdrop-$shape.png" ] && cp "$PKG/menu-backdrop-$shape.png" "$RUNTIME/"
 done
@@ -66,7 +67,7 @@ done
 if grep -rlaF -- "$HOME" "$STAGE" >/dev/null 2>&1; then
   echo "AUDIT: the builder's home folder ($HOME) appears in:" >&2; grep -rlaF -- "$HOME" "$STAGE" >&2; bad=1
 fi
-for f in "$RUNTIME/GoldenEye 007" "$RUNTIME"/*.so; do
+for f in "$RUNTIME/GoldenEye 007" "$RUNTIME/GoldenEye 007 Setup" "$RUNTIME"/*.so; do
   rp="$(readelf -d "$f" | sed -n 's/.*\(RPATH\|RUNPATH\).*\[\(.*\)\]/\2/p')"
   [ -z "$rp" ] || [ "$rp" = '$ORIGIN' ] || { echo "AUDIT: $f search path $rp" >&2; bad=1; }
 done
