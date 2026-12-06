@@ -103,6 +103,7 @@ using Report = std::function<void(int percent, const std::string& phase, const s
 struct ImportResult {
   bool ok = false;
   bool cancelled = false;
+  bool bad_source = false;  // it failed because of the chosen copy (wrong build, damaged)
   std::string message;   // why it failed
   std::string migrated;  // what was carried over from a previous install
 };

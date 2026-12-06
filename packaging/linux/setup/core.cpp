@@ -672,6 +672,11 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
     Log("FAILED: " + message);
     return result;
   };
+  // A failure caused by the chosen copy itself (not this folder or the disk).
+  auto bad_source = [&](const std::string& message) {
+    result.bad_source = true;
+    return fail(message);
+  };
   Log(std::string("Import ") + kVersion + " from " + Describe(source));
 
   for (const char* name : kRuntimeFiles) {
@@ -717,35 +722,36 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
     std::string why;
     std::wstring read_why;
     uint64_t bytes = 0;
-    if (!CheckPackageHeader(source.path, &why, &bytes)) return fail(why);
+    if (!CheckPackageHeader(source.path, &why, &bytes)) return bad_source(why);
     package = std::make_unique<stfs::Package>();
-    if (!OpenPackage(*package, source.path, &why)) return fail(why);
+    if (!OpenPackage(*package, source.path, &why)) return bad_source(why);
     for (const char* name : kRequiredGameFiles) {
       if (!package->Find(InPackage(name)))
-        return fail(std::string("This package does not contain ") + name + ". It may be damaged or incomplete.");
+        return bad_source(std::string("This package does not contain ") + name +
+                          ". It may be damaged or incomplete.");
     }
     Sha256 sha;
     if (!package->Read(*package->Find(L"default.xex"),
                        [&](const uint8_t* d, size_t n) { return sha.Add(d, n), true; }, &read_why))
-      return fail(Narrow(read_why));
+      return bad_source(Narrow(read_why));
     const std::string hash = sha.Hex();
     Log("default.xex SHA-256 " + hash);
     if (hash != kXexSha256)
-      return fail("This GoldenEye 007 package carries a different build of the game program than the one this port "
-                  "was made from, so it cannot be used. Nothing was changed.");
+      return bad_source("This GoldenEye 007 package carries a different build of the game program than the one "
+                        "this port was made from, so it cannot be used. Nothing was changed.");
     total = package->total_file_bytes();
     for (const stfs::Entry& e : package->entries()) total_files += e.directory ? 0 : 1;
   } else {
     for (const char* name : kRequiredGameFiles) {
       if (!FileExists(previous_assets / name))
-        return fail(std::string("The previous install is missing ") + name +
-                    ". Choose your Xbox 360 package instead.");
+        return bad_source(std::string("The previous install is missing ") + name +
+                          ". Choose your Xbox 360 package instead.");
     }
     const std::string hash = HashFile(previous_assets / "default.xex");
     Log("previous default.xex SHA-256 " + hash);
     if (hash != kXexSha256)
-      return fail("The previous install holds a different build of the game program. Choose your Xbox 360 package "
-                  "instead.");
+      return bad_source("The previous install holds a different build of the game program. Choose your Xbox 360 "
+                        "package instead.");
     for (fs::recursive_directory_iterator it(previous_assets, kSkipDenied, ec), end; !ec && it != end;
          it.increment(ec)) {
       std::error_code type_ec;
