@@ -6822,9 +6822,201 @@ bool ge_guard_miss_spark(PPCRegister& r1, PPCRegister& r30) {
   return true;
 }
 
+// Remastered models, issue #36: some draw a coloured layer as extra faces lying
+// exactly in the plane of the face they colour. Bunker's grey double doors
+// (new\prop\sevdoor4wind) have a yellow panel behind each arrow and a 50%
+// yellow tint over the hazard stripes made that way. With the game's LESS depth
+// test the layer and the face win and lose pixel by pixel on one-ULP rounding,
+// so the layer shows as a dotted fringe that flashes as the camera moves (both
+// renderers; the classic models paint these into their textures instead).
+// The first time such a model is drawn, each face that lies inside a bigger
+// face of the same plane and facing is lifted kLift model units out along its
+// normal, so it is always in front, as the layering means it to be. Mesh list:
+// the rendergraph stream (as in ge_select_cuff), op 0x2E = vertex buffer
+// (descriptor: stride, +8 address, +12 size), op 0x01 = draw (+4 primitive
+// type, +8 index count, +12 index buffer descriptor: +0x18 address, +0x1C
+// size). Vertices are 24 bytes: float3 position, DEC3N normal, uv, colour.
+// Only the models listed are touched. A sweep over every solo mission (each
+// loaded remastered model's faces checked this way) found an opaque layer drawn
+// before the face it lies on, the case that flickers, on two doors: these
+// Bunker double doors and a small patch near the edge of the Train's carriage
+// doors. The Runway/Depot roller door's arrow is also a layer, but it is drawn
+// after its face and shows clean, so it is left alone.
+namespace {
+constexpr const char* kLayeredModels[] = {
+    "\\new\\prop\\sevdoor4wind\\",
+    "\\new\\prop\\traindoor\\",
+};
+constexpr float kLift = 1.0f;
+
+struct LayerFace {
+  uint32_t mesh;
+  uint16_t v[4];
+  uint8_t n;
+  float nx, ny, nz, d, area;
+  int axis;  // dropped for the 2D overlap test
+};
+
+float poly_area2d(const std::vector<std::array<float, 2>>& p) {
+  float a = 0.f;
+  for (size_t i = 0; i < p.size(); ++i) {
+    const auto& q = p[i];
+    const auto& r = p[(i + 1) % p.size()];
+    a += q[0] * r[1] - r[0] * q[1];
+  }
+  return 0.5f * a;
+}
+
+// Area shared by two convex polygons (Sutherland-Hodgman, both made CCW).
+float overlap_area2d(std::vector<std::array<float, 2>> a, std::vector<std::array<float, 2>> b) {
+  if (poly_area2d(a) < 0.f) std::reverse(a.begin(), a.end());
+  if (poly_area2d(b) < 0.f) std::reverse(b.begin(), b.end());
+  for (size_t e = 0; e < b.size() && a.size() >= 3; ++e) {
+    const auto& s = b[e];
+    const auto& t = b[(e + 1) % b.size()];
+    auto side = [&](const std::array<float, 2>& p) {
+      return (t[0] - s[0]) * (p[1] - s[1]) - (t[1] - s[1]) * (p[0] - s[0]);
+    };
+    std::vector<std::array<float, 2>> out;
+    for (size_t i = 0; i < a.size(); ++i) {
+      const auto& p = a[i];
+      const auto& q = a[(i + 1) % a.size()];
+      const float sp = side(p), sq = side(q);
+      if (sp >= 0.f) out.push_back(p);
+      if ((sp >= 0.f) != (sq >= 0.f)) {
+        const float k = sp / (sp - sq);
+        out.push_back({p[0] + k * (q[0] - p[0]), p[1] + k * (q[1] - p[1])});
+      }
+    }
+    a.swap(out);
+  }
+  return a.size() >= 3 ? std::fabs(poly_area2d(a)) : 0.f;
+}
+
+void ge_lift_coplanar_layers(uint8_t* base, uint32_t res, const char* path) {
+  const char* name = nullptr;
+  for (const char* m : kLayeredModels)
+    if (std::strstr(path, m)) name = m;
+  if (!name) return;
+  const uint32_t rg = LD32(base, res + 8);
+  const uint32_t hdr = rg ? LD32(base, rg + 0xEC) : 0;
+  const uint32_t start = hdr ? LD32(base, hdr) : 0;
+  const uint32_t end = hdr ? LD32(base, hdr + 4) : 0;
+  if (!start || end <= start || end - start > 0x10000) return;
+  static std::unordered_map<uint32_t, uint32_t> checked;  // res -> stream it was checked with
+  uint32_t& seen = checked[res];
+  if (seen == start) return;
+  seen = start;
+  auto view = [](uint32_t a) { return a >= 0xE0000000u ? a + ge::E0HostOffset() : a; };
+  struct Mesh { uint32_t vb, vcount; };
+  std::vector<Mesh> meshes;
+  std::vector<LayerFace> faces;
+  auto pos = [&](const Mesh& m, uint32_t i, int c) { return LDF32(base, m.vb + 24u * i + 4u * c); };
+  uint32_t vbd = 0;
+  for (uint32_t p = start; p + 4 <= end;) {
+    const uint32_t size = LD32(base, p) >> 16;
+    const uint8_t op = base[p + 2];
+    if (size < 4 || base[p + 3] != 0) return;
+    if (op == 0x1D) break;
+    if (op == 0x2E && size >= 12) vbd = LD32(base, p + 8);
+    if (op == 0x01 && size >= 16 && vbd) {
+      const uint32_t kind = LD32(base, p + 4), count = LD32(base, p + 8), ibd = LD32(base, p + 12);
+      const uint32_t stride = LD32(base, vbd), va = LD32(base, vbd + 8) & ~3u, vsize = LD32(base, vbd + 12);
+      const uint32_t ia = ibd ? LD32(base, ibd + 0x18) & ~3u : 0, isize = ibd ? LD32(base, ibd + 0x1C) : 0;
+      const uint32_t per = kind == 0xDu ? 4u : kind == 4u ? 3u : 0u;  // quad list, triangle list
+      if (per && stride == 24 && va >= 0xA0000000u && ia >= 0xA0000000u && vsize && vsize <= 0x100000 &&
+          vsize % 24 == 0 && count && count % per == 0 && count * 2 <= isize) {
+        const Mesh mesh{view(va), vsize / 24};
+        const uint32_t mi = uint32_t(meshes.size());
+        meshes.push_back(mesh);
+        for (uint32_t f = 0; f < count; f += per) {
+          LayerFace lf{};
+          lf.mesh = mi;
+          lf.n = uint8_t(per);
+          bool ok = true;
+          for (uint32_t k = 0; k < per; ++k) {
+            lf.v[k] = LD16(base, view(ia) + 2 * (f + k));
+            ok = ok && lf.v[k] < mesh.vcount;
+          }
+          if (!ok) continue;
+          float P[4][3];
+          for (uint32_t k = 0; k < per; ++k)
+            for (int c = 0; c < 3; ++c) P[k][c] = pos(mesh, lf.v[k], c);
+          const float ux = P[1][0] - P[0][0], uy = P[1][1] - P[0][1], uz = P[1][2] - P[0][2];
+          const float wx = P[2][0] - P[0][0], wy = P[2][1] - P[0][1], wz = P[2][2] - P[0][2];
+          float nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+          const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+          if (!(len > 1e-4f)) continue;
+          lf.nx = nx / len; lf.ny = ny / len; lf.nz = nz / len;
+          lf.d = lf.nx * P[0][0] + lf.ny * P[0][1] + lf.nz * P[0][2];
+          const float an[3] = {std::fabs(lf.nx), std::fabs(lf.ny), std::fabs(lf.nz)};
+          lf.axis = an[0] >= an[1] && an[0] >= an[2] ? 0 : an[1] >= an[2] ? 1 : 2;
+          faces.push_back(lf);
+        }
+      }
+    }
+    p += size;
+  }
+  auto flat = [&](const LayerFace& f) {
+    std::vector<std::array<float, 2>> out;
+    const int u = f.axis == 0 ? 1 : 0, w = f.axis == 2 ? 1 : 2;
+    for (uint32_t k = 0; k < f.n; ++k)
+      out.push_back({pos(meshes[f.mesh], f.v[k], u), pos(meshes[f.mesh], f.v[k], w)});
+    return out;
+  };
+  for (LayerFace& f : faces) f.area = std::fabs(poly_area2d(flat(f)));
+  // A layer: a face covered by a bigger face of the same plane and facing.
+  std::vector<bool> lift(faces.size(), false);
+  for (size_t i = 0; i < faces.size(); ++i) {
+    for (size_t j = 0; j < faces.size() && !lift[i]; ++j) {
+      const LayerFace &a = faces[i], &b = faces[j];
+      if (i == j || a.area < 1.f || a.area > 0.9f * b.area) continue;
+      if (a.nx * b.nx + a.ny * b.ny + a.nz * b.nz < 0.9995f || std::fabs(a.d - b.d) > 0.05f) continue;
+      if (overlap_area2d(flat(a), flat(b)) >= 0.9f * a.area) lift[i] = true;
+    }
+  }
+  // Lift along the face's own (stored, DEC3N) vertex normal side; skip a layer
+  // whose vertices other faces also use, or whose normal disagrees.
+  std::set<std::pair<uint32_t, uint16_t>> used_by_others;
+  for (size_t i = 0; i < faces.size(); ++i)
+    if (!lift[i])
+      for (uint32_t k = 0; k < faces[i].n; ++k) used_by_others.insert({faces[i].mesh, faces[i].v[k]});
+  auto dec3n = [](uint32_t w, int c) {
+    int32_t v = int32_t((w >> (10 * c)) & 0x3FFu);
+    if (v & 0x200) v -= 0x400;
+    return float(v) / 511.f;
+  };
+  std::set<std::pair<uint32_t, uint16_t>> moved;
+  int lifted = 0, skipped = 0;
+  for (size_t i = 0; i < faces.size(); ++i) {
+    if (!lift[i]) continue;
+    const LayerFace& f = faces[i];
+    const Mesh& m = meshes[f.mesh];
+    const uint32_t packed = LD32(base, m.vb + 24u * f.v[0] + 12u);
+    const float dot = dec3n(packed, 0) * f.nx + dec3n(packed, 1) * f.ny + dec3n(packed, 2) * f.nz;
+    bool shared = false;
+    for (uint32_t k = 0; k < f.n; ++k) shared = shared || used_by_others.count({f.mesh, f.v[k]});
+    if (std::fabs(dot) < 0.5f || shared) { ++skipped; continue; }
+    const float s = dot > 0.f ? kLift : -kLift;
+    for (uint32_t k = 0; k < f.n; ++k) {
+      if (!moved.insert({f.mesh, f.v[k]}).second) continue;
+      const uint32_t a = m.vb + 24u * f.v[k];
+      STF32(base, a + 0, LDF32(base, a + 0) + s * f.nx);
+      STF32(base, a + 4, LDF32(base, a + 4) + s * f.ny);
+      STF32(base, a + 8, LDF32(base, a + 8) + s * f.nz);
+    }
+    ++lifted;
+  }
+  if (lifted || skipped)
+    REXKRNL_INFO("GELAYERS {}: {} layer faces lifted {:.1f} out of the faces they lie on ({} skipped), #36", name,
+                 lifted, kLift, skipped);
+}
+}  // namespace
+
 bool ge_model_draw_fixes(PPCRegister& r31) {
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
   const char* path = reinterpret_cast<const char*>(base + r31.u32 + 16);
+  if (std::strstr(path, "\\new\\prop\\")) ge_lift_coplanar_layers(base, r31.u32, path);
   if (g_egypt_glass_down && std::strstr(path, "\\prop\\doorwin\\")) return true;  // see ge_egypt_glass_tick
   if (std::strstr(path, "\\char\\suitlfhand\\")) {  // the watch arm: one sleeve, not a body
     g_body_has_head = false;
