@@ -927,6 +927,13 @@ void EnsureSettings(const Paths& p) {
     const std::string picked = kGePlayerNames[any(seed)];
     if (WriteConfig(p, "ge_username", "\"" + picked + "\"")) Log("Player name: " + picked);
   }
+  // This setup comes before the game now, so the game's own window before the
+  // game starts (src/ge_setup.cpp, on by default outside Windows) stays off, as
+  // on Windows: Play here starts the game itself. The key is only written when
+  // ge.toml has none (the game writes it only when it differs from the default).
+  std::string show;
+  if (!ReadConfig(p, "ge_show_setup", &show) && WriteConfig(p, "ge_show_setup", "false"))
+    Log("The game's own start window: off");
 }
 
 // =============================================================== extras ==
