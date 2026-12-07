@@ -1,10 +1,10 @@
 // ge - native PC settings pages inside the game's own Help & Options menu.
 //
 // Help & Options (menu 33) normally lists five rows from a table of text ids at
-// 0x8272C344. We give it eleven:
+// 0x8272C344. We give it ten:
 //   How to Play | Keyboard & Mouse | Gamepad Settings | Gamepad Look |
-//   Video Settings | Online Settings | Experimental | Other Settings |
-//   Check for Updates | Credits | Done
+//   Video Settings | Online Settings | Other Settings | Check for Updates |
+//   Credits | Done
 // The PC rows open the game's Other Settings page (menu 35) with a page
 // flag set; while the flag is set, the Other Settings draw and update
 // functions are skipped and our own rows are drawn with the game's own text,
@@ -135,7 +135,7 @@ bool EnsureGuestBlocks(uint8_t* base) {
   if (g_string_block) return true;
   auto* mem = rex::system::kernel_state()->memory();
   g_string_block = mem->SystemHeapAlloc(kCustomCount * kCustomChars * 2);
-  g_help_table = mem->SystemHeapAlloc(16 * 4);  // Help & Options rows (eleven used)
+  g_help_table = mem->SystemHeapAlloc(16 * 4);  // Help & Options rows (ten used)
   if (!g_string_block || !g_help_table) return false;
   std::memset(base + g_string_block, 0, kCustomCount * kCustomChars * 2);
   return true;
@@ -165,7 +165,6 @@ enum : uint32_t {
   kTxtVersion,
   kTxtUpdates,
   kTxtGamepadLook,
-  kTxtExperimental,
   kTxtFirstDynamic = kCustomBase + 16,  // page labels and values, rewritten per frame
 };
 
@@ -176,7 +175,7 @@ std::function<void()> g_restart;
 std::function<void(int, int)> g_window_size;
 
 // ---------------------------------------------------------------- pages ---
-enum class Page { None, Keyboard, Video, PostFx, Online, Bindings1, Bindings2, Update, Gamepad, Experimental };
+enum class Page { None, Keyboard, Video, PostFx, Online, Bindings1, Bindings2, Update, Gamepad };
 Page g_page = Page::None;
 bool g_leave_page = false;  // a Done row asked to go back to Help & Options
 
@@ -808,7 +807,6 @@ std::vector<Row> BuildPage(Page page) {
           },
           [] { return EffectiveScreenRatio(); });
       rows.push_back(Row{RowKind::Toggle, "V-Sync:", "vsync"});
-      // (Frame Rate is on the Experimental page.)
       // No Graphics API row: Auto picks it (NVIDIA -> Direct3D 12, other GPUs
       // -> Vulkan); gpu = "d3d12" / "vulkan" in ge.toml still overrides it.
       AddAction(
@@ -857,6 +855,28 @@ std::vector<Row> BuildPage(Page page) {
       // No Frame Limit row: the game always runs at its own 60 FPS (its clock
       // is the 60 Hz vblank; a lower cap slowed the game itself down).
       rows.push_back(Row{RowKind::Toggle, "Show FPS:", "ge_show_fps"});
+      // Frame Rate (ge_frame_rate, ge_native_gpu.cpp; the native renderer's, so not shown with the
+      // classic one): pictures a second, still being tested. The game itself still runs at its own 60
+      // frames a second (its clock, movement, AI and network play don't change); above 60 the extra
+      // pictures are drawn between its frames with Frame Smoothing, everything where it was at that
+      // moment. V-Sync on holds it to the screen's refresh rate (then the rate reached follows the
+      // setting, as it always does for Unlimited and Display). Applies at once.
+      if (g_renderer_active == 1) {
+        AddChoice(rows, "Frame Rate (Experimental):", "ge_frame_rate",
+                  {{"60", "60"}, {"90", "90"}, {"120", "120"}, {"144", "144"}, {"240", "240"}, {"Unlimited", "0"},
+                   {"Display", "1"}});
+        rows.back().value = [] {
+          const int v = std::atoi(GetS("ge_frame_rate").c_str());
+          std::string text = v == 0 ? "Unlimited" : v == 1 ? "Display" : v <= 60 ? "60 (Default)" : std::to_string(v);
+          const double shown = ge::NativeFrameRateShown();
+          if ((v == 0 || v == 1 || v > 60) && shown > 0 && (v <= 1 || shown < v * 0.97)) {
+            char buf[24];
+            std::snprintf(buf, sizeof(buf), " (%.0f)", shown);
+            text += buf;
+          }
+          return text;
+        };
+      }
       AddAction(rows, "Post-Processing", [] { g_page = Page::PostFx; });
       // Run Setup Again is the last row of Other Settings.
       AddAction(rows, "Done", [] {
@@ -876,42 +896,6 @@ std::vector<Row> BuildPage(Page page) {
       AddSlider(rows, "Vignette:", "postfx_vignette", 0.0f, 1.0f, 0.02f);
       AddSlider(rows, "Scanlines:", "postfx_scanlines", 0.0f, 1.0f, 0.02f);
       AddAction(rows, "Done", [] { g_page = Page::Video; });
-      break;
-    case Page::Experimental:
-      // Features still being tested; more can join them here. The values start on the third row:
-      // higher up they run into the crest picture at the page's top right (as on Online Settings).
-      rows.push_back(Row{RowKind::Label, "STILL BEING TESTED"});
-      rows.push_back(Row{RowKind::Label, ""});
-      // Frame Rate (ge_frame_rate, ge_native_gpu.cpp; the native renderer's): pictures a second. The game
-      // itself still runs at its own 60 frames a second (its clock, movement, AI and network play don't
-      // change); above 60 the extra pictures are drawn between its frames, with everything where it was
-      // at that moment (HIGHFPS-NOTES.md). V-Sync on (Video Settings) holds it to the screen's refresh
-      // rate (then shown after the setting, as Unlimited and Display Refresh Rate always are). Applies
-      // at once.
-      if (g_renderer_active == 1) {
-        AddChoice(rows, "Frame Rate:", "ge_frame_rate",
-                  {{"60", "60"}, {"90", "90"}, {"120", "120"}, {"144", "144"}, {"165", "165"}, {"180", "180"},
-                   {"240", "240"}, {"Unlimited", "0"}, {"Display Refresh Rate", "1"}});
-        rows.back().value = [] {
-          const int v = std::atoi(GetS("ge_frame_rate").c_str());
-          std::string text = v == 0 ? "Unlimited" : v == 1 ? "Display Refresh Rate" : v <= 60 ? "60 (Default)"
-                                                                                               : std::to_string(v);
-          const double shown = ge::NativeFrameRateShown();
-          if ((v == 0 || v == 1 || v > 60) && shown > 0 && (v <= 1 || shown < v * 0.97)) {
-            char buf[24];
-            std::snprintf(buf, sizeof(buf), " (%.0f)", shown);
-            text += buf;
-          }
-          return text;
-        };
-        // Frame Smoothing is how it gets there (the old 2x / 3x / 4x = 120 / 180 / 240), so it has no
-        // row of its own: a separate switch could only contradict this one.
-        rows.push_back(Row{RowKind::Label, "Above 60: Frame Smoothing"});
-        rows.push_back(Row{RowKind::Label, "(the game itself stays at 60)"});
-      } else {
-        rows.push_back(Row{RowKind::Label, "Frame Rate needs the new renderer."});
-      }
-      AddAction(rows, "Done", [] { g_leave_page = true; });
       break;
     case Page::Online: {
       // No Online Server Play / Server Address / Server Port rows (#22): they
@@ -1287,7 +1271,7 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
   }
 
   if (ButtonPressed(ctx, base, kBackMask)) {
-    const Page parent = (g_page == Page::PostFx)   ? Page::Video
+    const Page parent = (g_page == Page::PostFx)                                   ? Page::Video
                         : (g_page >= Page::Bindings1 && g_page <= Page::Bindings2) ? Page::Keyboard
                                                                                    : Page::None;
     PlaySelectSound(ctx, base);
@@ -1388,9 +1372,9 @@ bool ge_str_lookup(PPCRegister& r3) {
 
 // --- Help & Options (menu 33) ---------------------------------------------
 // Rows: 0 How to Play, 1 Keyboard & Mouse, 2 Gamepad, 3 Gamepad Look, 4 Video,
-//       5 Online, 6 Experimental, 7 Other Settings, 8 Check for Updates, 9 Credits, 10 Done.
+//       5 Online, 6 Other Settings, 7 Check for Updates, 8 Credits, 9 Done.
 namespace {
-constexpr int kHelpRows = 11;
+constexpr int kHelpRows = 10;
 void PrepareHelpTable(uint8_t* base) {
   if (!EnsureGuestBlocks(base)) return;
   static bool done = false;
@@ -1402,14 +1386,13 @@ void PrepareHelpTable(uint8_t* base) {
   SetCustomText(base, kTxtOnline, "Online Settings");
   SetCustomText(base, kTxtUpdates, "Check for Updates");
   SetCustomText(base, kTxtGamepadLook, "Gamepad Look");
-  SetCustomText(base, kTxtExperimental, "Experimental");
   const uint32_t ids[kHelpRows] = {0x9D55, kTxtKeyboard, kTxtGamepad, kTxtGamepadLook, kTxtVideo,
-                                   kTxtOnline, kTxtExperimental, 0x9D54, kTxtUpdates, 0x9D67, 0x9D66};
+                                   kTxtOnline, 0x9D54, kTxtUpdates, 0x9D67, 0x9D66};
   for (int i = 0; i < kHelpRows; ++i) ST32(base, g_help_table + i * 4, ids[i]);
-  // Eleven rows need a tighter column than the original five; Done ends up about
-  // where it was with eight rows (118 + 7 * 24 = 286; here 112 + 10 * 17.6 = 288).
+  // Ten rows need a tighter column than the original five; Done ends up about
+  // where it was with eight rows (118 + 7 * 24 = 286).
   STF32(base, kHelpY0, 112.0f);
-  STF32(base, kHelpSpacing, 17.6f);
+  STF32(base, kHelpSpacing, 19.5f);
 }
 }  // namespace
 
@@ -1441,14 +1424,13 @@ void ge_help_route(PPCRegister& r9) {
     case 3: g_page = Page::Gamepad; r9.u64 = 2; break;          // Gamepad Look
     case 4: g_page = Page::Video; r9.u64 = 2; break;
     case 5: g_page = Page::Online; r9.u64 = 2; break;
-    case 6: g_page = Page::Experimental; r9.u64 = 2; break;
-    case 7: g_page = Page::None; r9.u64 = 2; break;             // Other Settings
-    case 8:                                                     // Check for Updates
+    case 6: g_page = Page::None; r9.u64 = 2; break;             // Other Settings
+    case 7:                                                     // Check for Updates
       g_page = Page::Update;
       StartUpdateCheck();
       r9.u64 = 2;
       break;
-    case 9: r9.u64 = 3; break;                                  // Credits
+    case 8: r9.u64 = 3; break;                                  // Credits
     default: r9.u64 = 4; break;                                 // Done
   }
   g_hover = -1;

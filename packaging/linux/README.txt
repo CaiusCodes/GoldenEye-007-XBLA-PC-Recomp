@@ -68,10 +68,10 @@ Proton version for it: it is a Linux program.
 
 The game runs at 60 frames per second. On a Steam Deck OLED (90 Hz screen),
 set the refresh rate to 60 Hz in the Quick Access menu (Performance) while
-playing for the smoothest motion. Help & Options > Experimental > Frame Rate
-(above 60) is meant for desktop PCs: in busy levels the Steam Deck's
-processor has room for only some of the extra pictures, so keep it at 60
-there.
+playing for the smoothest motion. Frame Rate (Experimental) in Help &
+Options > Video Settings is meant for desktop PCs above 60: in busy levels
+the Steam Deck's processor has room for only some of the extra pictures, so
+keep it at 60 there.
 
 THE OLD AND NEW RENDERERS
 -------------------------

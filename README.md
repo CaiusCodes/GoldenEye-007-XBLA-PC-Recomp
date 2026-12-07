@@ -30,7 +30,7 @@ Free and open-source.
 - **Render scaling:** 1x, 1.5x, 2x or 3x the original 720p, up to 4K, with AMD FSR upscaling
 - **Image quality:** 2x or 4x MSAA, FXAA and up to 16x anisotropic filtering
 - **Display options:** fullscreen or windowed, V-Sync and FPS counter
-- **Experimental high frame rates:** 90 to 240 FPS or Unlimited with frame smoothing (Help & Options → Experimental); the game itself still runs at 60
+- **Experimental high frame rates:** 90 to 240 FPS or Unlimited with frame smoothing (Help & Options → Video Settings → Frame Rate); the game itself still runs at 60
 - **Visual options:** colour adjustments, vignette and scanlines; camera bob, weapon sway and a centre crosshair
 
 ### Controls & Quality of Life
