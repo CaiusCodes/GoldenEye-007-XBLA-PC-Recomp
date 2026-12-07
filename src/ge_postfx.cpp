@@ -256,12 +256,11 @@ void DrawFps(float W, float H) {
     const double mean = ms.empty() ? 0.0 : sum / double(ms.size());
     const double game = mean > 0.0 ? 1000.0 / mean : 0.0;
     // Frame Rate above 60: the pictures shown a second (each a different moment: blended in-between
-    // pictures and the game's own), then the game's own frames.
+    // pictures and the game's own). One number only: the game's own 60 is not shown beside it.
     static uint64_t last_pics = 0, last_pics_ms = 0;
     const uint64_t pics = ge::NativePicturesShown();
     if (ge::NativeFrameRateOn() && last_pics_ms && pics >= last_pics && now > last_pics_ms)
-      std::snprintf(line, sizeof(line), "%.0f FPS (game %.0f)", double(pics - last_pics) * 1000.0 / double(now - last_pics_ms),
-                    game);
+      std::snprintf(line, sizeof(line), "%.0f FPS", double(pics - last_pics) * 1000.0 / double(now - last_pics_ms));
     else
       std::snprintf(line, sizeof(line), "%.0f FPS", game);
     last_pics = pics;
