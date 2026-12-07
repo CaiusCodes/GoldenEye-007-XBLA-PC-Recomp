@@ -110,8 +110,10 @@ Help & Options on the main menu holds the PC settings:
                      240, Unlimited or your screen's refresh rate. The
                      game itself still runs at 60; above 60, Frame
                      Smoothing draws the extra pictures between its
-                     frames. V-Sync holds it to the screen's refresh
-                     rate; off in split-screen.
+                     frames. Unlimited or a rate above your screen's
+                     refresh rate turns V-Sync off so that rate runs
+                     (the extra pictures can tear); turning V-Sync on
+                     sets it to Display. Off in split-screen.
   Online Settings    LAN Address (which network LAN play uses), this PC's
                      address and the player name (see MULTIPLAYER)
   Other Settings     the game's own options, Camera Bob (turn off the head

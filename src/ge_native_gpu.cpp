@@ -7117,10 +7117,10 @@ bool NativeDeviceLost() { return g_watch_dev && g_watch_dev->GetDeviceRemovedRea
 void NativeEnableDred() {}
 bool NativeDeviceLost() { return false; }
 #endif
-// Frame Rate's pictures a second now (60 while at 60), and pictures shown so far (Show FPS).
-double NativeFrameRateShown() { return g_interp.on ? g_interp.target_hz : 60.0; }
+// Pictures shown so far (Show FPS), whether Frame Rate is drawing in-between pictures, the screen's rate.
 uint64_t NativePicturesShown() { return g_pictures.load(std::memory_order_relaxed); }
 bool NativeFrameRateOn() { return g_interp.on; }
+double NativeDisplayRefreshHz() { return display_refresh_hz(); }
 }  // namespace ge
 #define NATIVE_ON() ge::NativeRendererActive()
 

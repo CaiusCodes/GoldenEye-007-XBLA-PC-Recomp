@@ -70,7 +70,7 @@
 namespace ge {
 bool RunningUnderWine();   // ge_native_gpu.cpp
 bool NativeUsesVulkan();   // ge_native_gpu.cpp: the native renderer's API this run
-double NativeFrameRateShown();  // ge_native_gpu.cpp: Frame Rate's pictures a second now (60 at 60)
+double NativeDisplayRefreshHz();  // ge_native_gpu.cpp: the game window's screen's refresh rate
 void SetRebindCapturing(bool v);  // ge_hooks.cpp: swallow pad input while capturing
 std::string TakeWheelNotch();      // ge_hooks.cpp: "WheelUp"/"WheelDown" since last call
 void ApplyPlayerName(const std::string& name);  // ge_hooks.cpp
@@ -192,13 +192,19 @@ struct Row {
   const char* cvar = nullptr;
   std::vector<Choice> choices;          // Choice
   float min = 0, max = 1, step = 0.1f;  // Slider
-  std::function<void()> action;         // Action
+  std::function<void()> action;         // Action; Toggle / Choice: after the change
   std::function<std::string()> value;   // Label / custom value text
   int max_len = 15;                     // Text
 };
 
 std::string GetS(const char* cvar) { return rex::cvar::GetFlagByName(cvar); }
 bool GetB(const char* cvar) { return GetS(cvar) == "true"; }
+// Frame Rate asks for more pictures than the screen refreshes: Unlimited, or a rate over the refresh
+// rate (a 144 on a 143.9 Hz screen is not: within 3%).
+bool FrameRateAboveScreen() {
+  const int v = std::atoi(GetS("ge_frame_rate").c_str());
+  return v == 0 || (v > 60 && v > ge::NativeDisplayRefreshHz() * 1.03);
+}
 // Online settings apply without a restart: the name goes straight to the
 // profile, and the online client reconnects with the new server on next use.
 std::function<void()> g_upscaling_changed;  // reloads the presenter's effect (UI thread)
@@ -807,6 +813,13 @@ std::vector<Row> BuildPage(Page page) {
           },
           [] { return EffectiveScreenRatio(); });
       rows.push_back(Row{RowKind::Toggle, "V-Sync:", "vsync"});
+      // V-Sync on holds the pictures to the screen's refresh rate, so turning it on while Frame Rate asks
+      // for more (Unlimited, or a rate above the refresh rate) sets Frame Rate to Display: the two rows
+      // never disagree about what runs.
+      if (g_renderer_active == 1)
+        rows.back().action = [] {
+          if (GetB("vsync") && FrameRateAboveScreen()) SetS("ge_frame_rate", "1");
+        };
       // No Graphics API row: Auto picks it (NVIDIA -> Direct3D 12, other GPUs
       // -> Vulkan); gpu = "d3d12" / "vulkan" in ge.toml still overrides it.
       AddAction(
@@ -859,22 +872,21 @@ std::vector<Row> BuildPage(Page page) {
       // classic one): pictures a second, still being tested. The game itself still runs at its own 60
       // frames a second (its clock, movement, AI and network play don't change); above 60 the extra
       // pictures are drawn between its frames with Frame Smoothing, everything where it was at that
-      // moment. V-Sync on holds it to the screen's refresh rate (then the rate reached follows the
-      // setting, as it always does for Unlimited and Display). Applies at once.
+      // moment. The rate picked is the rate that runs: Unlimited or a rate above the screen's refresh
+      // rate turns V-Sync off (with it on the screen would show only its refresh rate; off, the extra
+      // pictures can tear). Applies at once (V-Sync with Vulkan: on the next start or window resize).
       if (g_renderer_active == 1) {
         AddChoice(rows, "Frame Rate (Experimental):", "ge_frame_rate",
                   {{"60", "60"}, {"90", "90"}, {"120", "120"}, {"144", "144"}, {"240", "240"}, {"Unlimited", "0"},
                    {"Display", "1"}});
         rows.back().value = [] {
           const int v = std::atoi(GetS("ge_frame_rate").c_str());
-          std::string text = v == 0 ? "Unlimited" : v == 1 ? "Display" : v <= 60 ? "60 (Default)" : std::to_string(v);
-          const double shown = ge::NativeFrameRateShown();
-          if ((v == 0 || v == 1 || v > 60) && shown > 0 && (v <= 1 || shown < v * 0.97)) {
-            char buf[24];
-            std::snprintf(buf, sizeof(buf), " (%.0f)", shown);
-            text += buf;
-          }
-          return text;
+          return v == 0 ? std::string("Unlimited") : v == 1 ? std::string("Display")
+                 : v <= 60                                  ? std::string("60 (Default)")
+                                                            : std::to_string(v);
+        };
+        rows.back().action = [] {
+          if (FrameRateAboveScreen() && GetB("vsync")) SetS("vsync", "false");
         };
       }
       AddAction(rows, "Post-Processing", [] { g_page = Page::PostFx; });
@@ -1222,6 +1234,7 @@ void Activate(Row& r) {
   switch (r.kind) {
     case RowKind::Toggle:
       SetS(r.cvar, GetB(r.cvar) ? "false" : "true");
+      if (r.action) r.action();
       break;
     case RowKind::Choice: {
       const std::string cur = GetS(r.cvar);
@@ -1230,6 +1243,7 @@ void Activate(Row& r) {
         if (cur == r.choices[i].value) idx = i;
       idx = (idx + 1) % r.choices.size();
       SetS(r.cvar, r.choices[idx].value);
+      if (r.action) r.action();
       break;
     }
     case RowKind::Action:
