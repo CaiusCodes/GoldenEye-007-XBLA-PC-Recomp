@@ -1,8 +1,8 @@
 // GoldenEye 007 XBLA PC Recomp - Check for Updates outside Windows.
 //
 // The Windows build asks GitHub itself (src/ge_update.h, WinHTTP) and hands Update Now to the
-// launcher exe. The Linux release does both through resources/runtime/ge_update.py (Python 3, which
-// the release already needs to import the game package):
+// launcher exe. The Linux release does both through resources/runtime/ge_update.py (Python 3; only
+// updating needs it, setup is a program of its own):
 //   CheckForNewer: runs "python3 ge_update.py check <version>" and reads its answer;
 //   StartUpdate:   starts "<release>/GoldenEye 007.sh --update", which shows the download's
 //                  progress, installs the release and starts the game again.
@@ -124,10 +124,10 @@ inline int CheckForNewer(const std::string& current, std::string& latest, uint64
   return result;
 }
 
-// Starts "<script> --update" on its own; the caller then ends the game. The script stays in the
+// Starts "<script> <arg>" on its own; the caller then ends the game. The script stays in the
 // game's process tree (no new session), so Steam keeps counting the game as running.
-inline bool StartUpdate(const std::string& script) {
-  const std::string arg0 = script, arg1 = "--update";
+inline bool StartScript(const std::string& script, const char* arg) {
+  const std::string arg0 = script, arg1 = arg;
   char* argv[] = {const_cast<char*>(arg0.c_str()), const_cast<char*>(arg1.c_str()), nullptr};
   if (access(argv[0], X_OK) != 0) return false;
   const pid_t pid = fork();
@@ -139,5 +139,8 @@ inline bool StartUpdate(const std::string& script) {
   }
   return true;
 }
+
+// Starts "<script> --update" (Update Now).
+inline bool StartUpdate(const std::string& script) { return StartScript(script, "--update"); }
 
 }  // namespace ge::update_posix

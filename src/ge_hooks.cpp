@@ -52,6 +52,7 @@
 #include <spawn.h>
 #include <rex/filesystem.h>  // GetExecutablePath (relaunch)
 extern char** environ;
+#include "ge_update_posix.h"  // StartScript (Run Setup Again)
 #endif
 #include <string>
 #include <set>
@@ -207,7 +208,7 @@ void InstallCrashLog() {}
 #if defined(__linux__)
 // The release's launcher script, <release>/GoldenEye 007.sh, when this game
 // runs from <release>/resources/runtime; empty in a dev build. It opens setup
-// (packaging/linux/setup) but installs no updates: Check for Updates says so.
+// (packaging/linux/setup); updates go through it too (ge_update_posix.h).
 std::wstring LauncherPath() {
   const std::filesystem::path runtime = rex::filesystem::GetExecutableFolder();
   const std::filesystem::path resources = runtime.parent_path();
@@ -218,13 +219,16 @@ std::wstring LauncherPath() {
 }
 
 // Help & Options > Other Settings > Run Setup Again: open setup through the
-// script and end the game (settings are saved by the caller).
+// script and end the game (settings are saved by the caller). Started like
+// Update Now: none of the game's open files and sockets (its LAN ports) live on
+// in setup, which becomes the game again when Play is pressed.
 void RunSetupAgain() {
   const std::string script = std::filesystem::path(LauncherPath()).string();
   if (script.empty()) return;
-  char* argv[] = {const_cast<char*>(script.c_str()), const_cast<char*>("--setup"), nullptr};
-  pid_t pid = 0;
-  posix_spawn(&pid, script.c_str(), nullptr, nullptr, argv, environ);
+  if (!ge::update_posix::StartScript(script, "--setup")) {
+    REXLOG_ERROR("Run Setup Again: could not start {} --setup (errno {})", script, errno);
+    return;
+  }
   ExitGame("closing to run setup again");
 }
 #else
