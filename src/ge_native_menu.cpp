@@ -509,7 +509,10 @@ void StartUpdateCheck() {
                 GE_VERSION_STR, newer > 0 ? "newer" : newer == 0 ? "not newer" : error);
   }).detach();
 #else
+  // A launcher that installs no updates (Linux): the page says how to update.
   (void)check;
+  std::lock_guard<std::mutex> lock(g_update_mutex);
+  g_update.state = UpdateState::NoLauncher;
 #endif
 }
 
@@ -603,7 +606,12 @@ void BuildUpdatePage(std::vector<Row>& rows) {
       AddAction(rows, "Done", [] { LeaveUpdatePage(); });
       break;
     case UpdateState::NoLauncher:
+#if defined(__linux__)
+      AddTextLines(rows, "This version does not update itself. To update, extract the new download over your "
+                         "GoldenEye 007 folder.");
+#else
       AddTextLines(rows, "Updates work in the release folder, with GoldenEye 007.exe beside the resources folder.");
+#endif
       AddAction(rows, "Done", [] { LeaveUpdatePage(); });
       break;
     case UpdateState::Available: {

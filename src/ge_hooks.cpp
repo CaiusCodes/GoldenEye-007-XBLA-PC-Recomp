@@ -201,11 +201,38 @@ void ExitGame(const char* why) {
   _exit(0);
 }
 
-// No crash records to collect and no release launcher outside Windows: the
-// Run Setup Again row and Check for Updates stay hidden (empty launcher path).
+// No crash records to collect outside Windows.
 void InstallCrashLog() {}
+
+#if defined(__linux__)
+// The release's launcher script, <release>/GoldenEye 007.sh, when this game
+// runs from <release>/resources/runtime; empty in a dev build. It opens setup
+// (packaging/linux/setup) but installs no updates: Check for Updates says so.
+std::wstring LauncherPath() {
+  const std::filesystem::path runtime = rex::filesystem::GetExecutableFolder();
+  const std::filesystem::path resources = runtime.parent_path();
+  if (runtime.filename() != "runtime" || resources.filename() != "resources") return {};
+  const std::filesystem::path script = resources.parent_path() / "GoldenEye 007.sh";
+  std::error_code ec;
+  return std::filesystem::is_regular_file(script, ec) ? script.wstring() : std::wstring();
+}
+
+// Help & Options > Other Settings > Run Setup Again: open setup through the
+// script and end the game (settings are saved by the caller).
+void RunSetupAgain() {
+  const std::string script = std::filesystem::path(LauncherPath()).string();
+  if (script.empty()) return;
+  char* argv[] = {const_cast<char*>(script.c_str()), const_cast<char*>("--setup"), nullptr};
+  pid_t pid = 0;
+  posix_spawn(&pid, script.c_str(), nullptr, nullptr, argv, environ);
+  ExitGame("closing to run setup again");
+}
+#else
+// No release launcher on macOS: the Run Setup Again row stays hidden and
+// Check for Updates says where updates work (empty launcher path).
 std::wstring LauncherPath() { return {}; }
 void RunSetupAgain() {}
+#endif
 #else
 void LaunchSelfDetached() {
   wchar_t exe_path[MAX_PATH];

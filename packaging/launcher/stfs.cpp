@@ -20,16 +20,33 @@
 //
 // Because this file is compiled into the launcher ("GoldenEye 007.exe" in the
 // release root), the launcher as a whole is distributed under the GPL-3.0.
-// The game itself (resources\runtime) is a separate program and is not.
+// The same goes for the Linux setup program (packaging/linux/setup), which is
+// compiled with this file too. The game itself is a separate program and is not.
 #include "stfs.h"
 
+#if defined(_WIN32)
 #include <windows.h>
+#else
+// Linux (packaging/linux/setup): the same reader on a POSIX file mapping.
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <wchar.h>
+
+#include <cstring>
+#include <filesystem>
+#endif
 
 #include <algorithm>
 #include <cwctype>
 
 namespace stfs {
 namespace {
+
+#if !defined(_WIN32)
+int _wcsicmp(const wchar_t* a, const wchar_t* b) { return wcscasecmp(a, b); }
+#endif
 
 uint32_t BE32(const uint8_t* p) {
   return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
@@ -71,9 +88,13 @@ bool SafeName(const std::string& name) {
 Package::~Package() { Close(); }
 
 void Package::Close() {
+#if defined(_WIN32)
   if (data_) UnmapViewOfFile(data_);
   if (mapping_) CloseHandle(mapping_);
   if (file_ && file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+#else
+  if (data_) munmap(const_cast<uint8_t*>(data_), static_cast<size_t>(size_));
+#endif
   data_ = nullptr;
   mapping_ = nullptr;
   file_ = nullptr;
@@ -97,6 +118,7 @@ bool Package::NextBlock(uint32_t block, uint32_t* next) const {
 
 bool Package::Open(const std::wstring& path, std::wstring* error) {
   Close();
+#if defined(_WIN32)
   // Read access with read sharing only: the package is never modified.
   file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -114,6 +136,25 @@ bool Package::Open(const std::wstring& path, std::wstring* error) {
   size_ = static_cast<uint64_t>(size.QuadPart);
   mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
   if (mapping_) data_ = static_cast<const uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
+#else
+  // Mapped read-only: the package is never modified. The descriptor is not
+  // needed once the file is mapped.
+  const int fd = open(std::filesystem::path(path).c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    *error = L"The package could not be opened. Check that it is not in use and that you can read it.";
+    return false;
+  }
+  struct stat info = {};
+  if (fstat(fd, &info) != 0 || info.st_size < 0xC000) {
+    close(fd);
+    *error = L"This file is too small to be an Xbox 360 package.";
+    return false;
+  }
+  size_ = static_cast<uint64_t>(info.st_size);
+  void* view = mmap(nullptr, static_cast<size_t>(size_), PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (view != MAP_FAILED) data_ = static_cast<const uint8_t*>(view);
+#endif
   if (!data_) {
     *error = L"The package could not be read (not enough memory to map it).";
     Close();

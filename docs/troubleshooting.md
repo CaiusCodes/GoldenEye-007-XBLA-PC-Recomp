@@ -4,10 +4,9 @@ Settings are kept in `resources\userdata\ge.toml` in the GoldenEye 007 folder (`
 
 ## Setup won't accept my package
 
-- Use the package file itself, named `30BA92710985645EF623D4A6BA9E8EFFAEC62617`, copied from your own Xbox 360. On Windows you can also drop it, or the folder holding it, onto the setup window.
+- Use the package file itself, named `30BA92710985645EF623D4A6BA9E8EFFAEC62617`, copied from your own Xbox 360. You can also drop it, or the folder holding it, onto the setup window.
 - Only the GoldenEye 007 XBLA package with Title ID `584108A9` and the supported build is accepted. Other builds of the game are refused.
 - Extract the game somewhere you can write to, not Program Files.
-- On Linux, the import needs Python 3 (`python3`).
 
 ## Windows SmartScreen warning
 

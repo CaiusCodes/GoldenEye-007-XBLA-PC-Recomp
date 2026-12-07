@@ -21,8 +21,7 @@ data from it into this folder. After that the package is not needed any more.
 
 Requirements:
   64-bit Linux with glibc 2.38 or newer (SteamOS 3.6+, current Arch / CachyOS,
-  Fedora 39+, Ubuntu 24.04+), a Vulkan graphics driver (Mesa or NVIDIA), and
-  Python 3 for the first-time import.
+  Fedora 39+, Ubuntu 24.04+) and a Vulkan graphics driver (Mesa or NVIDIA).
 
 FIRST-TIME SETUP
 ----------------
@@ -33,23 +32,38 @@ FIRST-TIME SETUP
    "GoldenEye 007.sh", or in your Downloads folder, and it is found
    automatically.
 2. Run "GoldenEye 007.sh" (double-click it, or from a terminal:
-   ./"GoldenEye 007.sh"). If the package was not found, a window asks you to
-   pick it. You can also name it yourself:
+   ./"GoldenEye 007.sh"). The setup window opens. If your package was not
+   found, drop it onto the window or choose Browse Package. You can also name
+   it yourself:
      ./"GoldenEye 007.sh" --package /path/to/30BA92710985645EF623D4A6BA9E8EFFAEC62617
-3. The import takes a minute, then the game starts. From then on the script
-   starts the game straight away.
+3. The import takes a minute. Tick the extras you want (start in fullscreen,
+   GoldenEye 007 in your desktop's application menu, 100% game completion)
+   and press Play. From then on the script starts the game straight away.
+   As on Windows, the game starts in a window unless you tick "Start in
+   fullscreen"; you can switch at any time in Help & Options > Video Settings.
 
-To import again (a new copy of the package, or a broken import):
+To open setup again (your extras, a new copy of the package, or a broken
+import):
   ./"GoldenEye 007.sh" --setup [package]
+or in the game: Help & Options > Other Settings > Run Setup Again.
+
+Without a window (over SSH, in a script), which imports and does not start
+the game:
+  ./"GoldenEye 007.sh" --unattended [--package <package>]
+
+Coming from another copy of the game? Extract this download beside the old
+folder (a Linux release, or the Windows release you played through Proton):
+setup finds it and carries the game data and your saves over, so the package
+is not needed again.
 
 STEAM DECK
 ----------
 
-In desktop mode: extract the download, run "GoldenEye 007.sh" once to import
-the game data, then in Steam choose Games > Add a Non-Steam Game to My Library,
-click Browse, set the file type to "All files" and pick "GoldenEye 007.sh".
-Back in Game Mode it is in your library. Do not set a Proton version for it:
-it is a Linux program.
+In desktop mode: extract the download, run "GoldenEye 007.sh" once and let
+setup import the game data, then in Steam choose Games > Add a Non-Steam Game
+to My Library, click Browse, set the file type to "All files" and pick
+"GoldenEye 007.sh". Back in Game Mode it is in your library. Do not set a
+Proton version for it: it is a Linux program.
 
 The game runs at 60 frames per second. On a Steam Deck OLED (90 Hz screen),
 set the refresh rate to 60 Hz in the Quick Access menu (Performance) while
@@ -69,7 +83,9 @@ YOUR DATA
 
 Saves and settings are in resources/userdata (settings: resources/userdata/
 ge.toml), the imported game data in resources/assets, logs in
-resources/runtime/logs. Nothing is written outside this folder.
+resources/runtime/logs. Nothing is written outside this folder, except the
+application menu entry if you tick that extra
+(~/.local/share/applications/goldeneye-007-xbla-pc-recomp.desktop).
 
 REPORTING ISSUES
 ----------------
