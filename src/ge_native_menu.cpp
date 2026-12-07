@@ -881,9 +881,9 @@ std::vector<Row> BuildPage(Page page) {
                    {"Display", "1"}});
         rows.back().value = [] {
           const int v = std::atoi(GetS("ge_frame_rate").c_str());
-          return v == 0 ? std::string("Unlimited") : v == 1 ? std::string("Display")
-                 : v <= 60                                  ? std::string("60 (Default)")
-                                                            : std::to_string(v);
+          // Display names the screen's refresh rate, e.g. "Display (100)" (59.94 Hz shows as 60).
+          if (v == 1) return "Display (" + std::to_string(std::lround(ge::NativeDisplayRefreshHz())) + ")";
+          return v == 0 ? std::string("Unlimited") : v <= 60 ? std::string("60 (Default)") : std::to_string(v);
         };
         rows.back().action = [] {
           if (FrameRateAboveScreen() && GetB("vsync")) SetS("vsync", "false");
