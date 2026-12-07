@@ -108,6 +108,12 @@ Help & Options on the main menu holds the PC settings:
                      (colour filter), FPS counter
   Online Settings    LAN Address (which network LAN play uses), this PC's
                      address and the player name (see MULTIPLAYER)
+  Experimental       features still being tested. Frame Rate (new
+                     renderer, 60 by default): 90 to 240, Unlimited or
+                     your screen's refresh rate. The game itself still
+                     runs at 60; above 60, Frame Smoothing draws the
+                     extra pictures between its frames. V-Sync holds it
+                     to the screen's refresh rate; off in split-screen.
   Other Settings     the game's own options, Camera Bob (turn off the head
                      bob while walking) and Run Setup Again
   Check for Updates  asks GitHub for a newer version (see UPDATING)

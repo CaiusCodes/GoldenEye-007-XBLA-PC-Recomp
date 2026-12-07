@@ -30,6 +30,7 @@ Free and open-source.
 - **Render scaling:** 1x, 1.5x, 2x or 3x the original 720p, up to 4K, with AMD FSR upscaling
 - **Image quality:** 2x or 4x MSAA, FXAA and up to 16x anisotropic filtering
 - **Display options:** fullscreen or windowed, V-Sync and FPS counter
+- **Experimental high frame rates:** 90 to 240 FPS or Unlimited with frame smoothing (Help & Options → Experimental); the game itself still runs at 60
 - **Visual options:** colour adjustments, vignette and scanlines; camera bob, weapon sway and a centre crosshair
 
 ### Controls & Quality of Life
@@ -123,7 +124,7 @@ Play LAN matches on your home network, or online through a virtual LAN such as R
 ## Known Limitations
 
 - Linux is experimental and mostly tested on the Steam Deck.
-- The game runs at 60 FPS, its original speed; higher frame rates aren't supported yet.
+- The game runs at 60 FPS, its original speed. Frame Rate above 60 (Experimental, new renderer only) draws smoothed pictures in between; it is off in split-screen.
 - Some issues from the original unfinished build may remain.
 - Windows SmartScreen may warn about the unsigned executable.
 
