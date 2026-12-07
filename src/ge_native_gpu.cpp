@@ -767,6 +767,12 @@ struct RecList final : RenderCommandList {
     real->setDepthBias(a, b, c);
     keep([=](RenderCommandList* l) { l->setDepthBias(a, b, c); });
   }
+  // (Not pure in the interface: without this the stencil reference never reached the list while
+  // Frame Rate recorded, so draws with a stencil test, like Dam's road doors, went missing.)
+  void setStencilReference(uint32_t ref) override {
+    real->setStencilReference(ref);
+    keep([=](RenderCommandList* l) { l->setStencilReference(ref); });
+  }
   void clearColor(uint32_t i, RenderColor c, const RenderRect* r, uint32_t n) override {
     real->clearColor(i, c, r, n);
     if (!rec) return;
