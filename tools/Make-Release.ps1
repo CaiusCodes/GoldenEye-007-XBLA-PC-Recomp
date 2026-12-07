@@ -47,6 +47,11 @@ $releaseRoot = Join-Path $projectRoot "out\release"
 $releaseName = "GoldenEye 007"
 $stageRoot = Join-Path $releaseRoot "staging\$releaseName"
 $zipPath = Join-Path $releaseRoot "GoldenEye-007-XBLA-PC-Recomp-v$Version.zip"
+# The same ZIP under a name that never changes, uploaded beside the versioned one: the README's
+# download link (releases/latest/download/<this name>) always gets the latest release, and
+# RecompLauncher picks a release's file for each system by the words Windows-x64 / Linux-x64.
+# The in-game updater (ge_update.h) keeps downloading the versioned name.
+$fixedZipPath = Join-Path $releaseRoot "GoldenEye-007-Windows-x64.zip"
 $exeName = "GoldenEye 007.exe"
 
 # The native renderer (the default) translates the game's shaders on the player's PC
@@ -165,7 +170,7 @@ foreach ($played in @("resources\assets", "resources\userdata")) {
         throw "The staging folder has been played from ($played; saves?). Move it away first: $stageRoot"
     }
 }
-foreach ($old in @($stageRoot, $zipPath)) {
+foreach ($old in @($stageRoot, $zipPath, $fixedZipPath)) {
     if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
 }
 # Staging left by releases before 0.9.1's single launcher.
@@ -308,11 +313,14 @@ try {
     $zipStream.Dispose()
 }
 
+Copy-Item -LiteralPath $zipPath -Destination $fixedZipPath
+
 $releaseSize = ($stagedFiles | Measure-Object -Property Length -Sum).Sum
 $zip = Get-Item -LiteralPath $zipPath
 Write-Host "Portable release created."
 Write-Host "Folder:   $stageRoot"
 Write-Host "ZIP:      $zipPath"
+Write-Host "Same ZIP: $fixedZipPath (upload both)"
 Write-Host "Root:     $(@(Get-ChildItem -LiteralPath $stageRoot | ForEach-Object Name) -join ', ')"
 Write-Host "Runtime:  $(@(Get-ChildItem -LiteralPath $runtimeStage -File -Recurse).Count) files in resources\runtime"
 Write-Host "GPU ABI:  $gpuPluginAbi"

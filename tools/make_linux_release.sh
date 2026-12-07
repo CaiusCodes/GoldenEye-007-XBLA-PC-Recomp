@@ -13,6 +13,11 @@ BUILD="$ROOT/out/build/linux-amd64-release"
 PKG="$ROOT/packaging"
 OUT="$ROOT/out/release"
 NAME="GoldenEye-007-XBLA-PC-Recomp-v$VERSION-linux-x86_64"
+# The same tarball under a name that never changes, uploaded beside the versioned one: the
+# README's download link (releases/latest/download/<this name>) always gets the latest release,
+# and RecompLauncher picks a release's file for each system by the words Windows-x64 / Linux-x64.
+# The updater (ge_update.py) keeps downloading the versioned name.
+FIXED="GoldenEye-007-Linux-x64.tar.gz"
 STAGE="$OUT/staging-linux/GoldenEye 007"
 RUNTIME="$STAGE/resources/runtime"
 
@@ -20,7 +25,7 @@ for f in "GoldenEye 007" "GoldenEye 007 Setup" librexruntime.so librexgpu-xenos.
   [ -f "$BUILD/$f" ] || { echo "missing $BUILD/$f - build first" >&2; exit 1; }
 done
 
-rm -rf "$OUT/staging-linux" "$OUT/$NAME.tar.gz"
+rm -rf "$OUT/staging-linux" "$OUT/$NAME.tar.gz" "$OUT/$FIXED"
 mkdir -p "$RUNTIME" "$STAGE/licenses"
 
 install -m 755 "$PKG/linux/GoldenEye 007.sh" "$STAGE/GoldenEye 007.sh"
@@ -76,6 +81,8 @@ done
 [ "$bad" = 0 ] || { echo "Release audit failed." >&2; exit 1; }
 
 (cd "$OUT/staging-linux" && tar --owner=0 --group=0 -czf "$OUT/$NAME.tar.gz" "GoldenEye 007")
+cp "$OUT/$NAME.tar.gz" "$OUT/$FIXED"
 echo "TAR:    $OUT/$NAME.tar.gz"
+echo "Same:   $OUT/$FIXED (upload both)"
 echo "Size:   $(du -sh "$OUT/$NAME.tar.gz" | cut -f1)"
 echo "SHA256: $(sha256sum "$OUT/$NAME.tar.gz" | cut -d' ' -f1)"

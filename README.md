@@ -8,7 +8,9 @@ A Windows and Linux PC port of **GoldenEye 007**, based on the unreleased Xbox 3
 
 Widescreen and ultrawide, up to 4K, **60 FPS**, classic and enhanced graphics with keyboard and mouse controls.
 
-### [Download&nbsp;for&nbsp;Windows](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest) &nbsp;·&nbsp; [Download&nbsp;for&nbsp;Linux](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest)
+### [Download&nbsp;for&nbsp;Windows](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Windows-x64.zip) &nbsp;·&nbsp; [Download&nbsp;for&nbsp;Linux](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Linux-x64.tar.gz)
+
+<sub>Always the latest version · [Release notes](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest)</sub>
 
 <em>Requires your own copy of GoldenEye 007 XBLA.<br>No original game files or assets are included.</em>
 
@@ -66,7 +68,7 @@ Free and open-source.
 
 ## Download & Installation
 
-1. Download the [Windows or Linux release](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest) and extract the **GoldenEye 007** folder anywhere you can write to (not Program Files).
+1. Download the latest release for [Windows](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Windows-x64.zip) or [Linux](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Linux-x64.tar.gz) ([release notes](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest)) and extract the **GoldenEye 007** folder anywhere you can write to (not Program Files).
 2. Run `GoldenEye 007.exe` on Windows or `GoldenEye 007.sh` on Linux.
 3. Select your Xbox 360 GoldenEye 007 package (the file named `30BA9271...`). A package placed in the GoldenEye 007 folder is found automatically.
 4. Choose your options and click **Play**.

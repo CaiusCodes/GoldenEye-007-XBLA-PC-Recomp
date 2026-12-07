@@ -1,6 +1,6 @@
 # Steam Deck setup
 
-The Steam Deck uses the [Linux release](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest). It's a native Linux program, so it doesn't need Proton.
+The Steam Deck uses the [Linux release](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Linux-x64.tar.gz). It's a native Linux program, so it doesn't need Proton.
 
 1. In desktop mode, download the Linux release and extract the **GoldenEye 007** folder somewhere you can write to, such as your home folder.
 2. Copy your GoldenEye 007 package (the file named `30BA92710985645EF623D4A6BA9E8EFFAEC62617`) into that folder, or into Downloads, so it's found automatically.
