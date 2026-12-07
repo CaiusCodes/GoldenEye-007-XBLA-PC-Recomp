@@ -124,7 +124,9 @@ void EnsureSettings(const Paths& p);
 
 // --------------------------------------------------------------- extras --
 struct Extras {
-  bool fullscreen = false;
+  // Ticked on a first setup: on Linux the game starts in fullscreen unless
+  // unticked (the Steam Deck in Game Mode, couch play). Windows starts windowed.
+  bool fullscreen = true;
   bool shortcut = false;  // GoldenEye 007 in the desktop's application menu
   bool complete = false;  // 100% game completion
 };

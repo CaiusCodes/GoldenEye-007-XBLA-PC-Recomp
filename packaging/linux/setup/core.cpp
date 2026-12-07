@@ -911,10 +911,12 @@ void EnsureSettings(const Paths& p) {
   fs::create_directories(p.userdata, ec);
   if (!FileExists(p.config)) {
     // packaging/ge.toml as the Windows launcher writes it; its comments name
-    // folders the Windows way.
+    // folders the Windows way. One difference: fullscreen is on, as the
+    // "Start in fullscreen" extra is ticked by default here (see Extras).
     std::string defaults;
     for (std::string line : SplitLines(kDefaultConfig)) {
       if (!line.empty() && line[0] == '#') std::replace(line.begin(), line.end(), '\\', '/');
+      if (line == "fullscreen = false") line = "fullscreen = true";
       defaults += line + "\n";
     }
     if (WriteAll(p.config, defaults)) Log("Wrote the default ge.toml.");
@@ -1031,8 +1033,9 @@ bool OurShortcut(const Paths& p, const fs::path& link) {
 Extras CurrentExtras(const Paths& p, const fs::path& shortcut_folder) {
   Extras e;
   std::string value;
-  // fullscreen defaults to true in the runtime; ge.toml says false until changed.
-  e.fullscreen = FileExists(p.config) ? (!ReadConfig(p, "fullscreen", &value) || value == "true") : false;
+  // fullscreen defaults to true in the runtime and in the ge.toml setup writes here,
+  // so a missing file or key means fullscreen (an old install keeps its fullscreen).
+  e.fullscreen = !FileExists(p.config) || !ReadConfig(p, "fullscreen", &value) || value == "true";
   e.complete = ReadConfig(p, "ge_unlock_all", &value) && value == "true";
   e.shortcut = OurShortcut(p, ShortcutPath(shortcut_folder));
   return e;

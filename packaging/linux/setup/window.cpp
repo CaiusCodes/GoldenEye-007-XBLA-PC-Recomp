@@ -629,9 +629,10 @@ void SetupWindow::ShowInstalled() {
 void SetupWindow::Start() {
   std::string missing;
   installed_ = IsInstalled(p_, &missing);
-  // The extras start unticked on a first setup, where an unticked box changes
-  // nothing. Reopened with --setup they show what is set, and unticking one
-  // switches it off.
+  // On a first setup the extras start as Extras{} has them: Start in fullscreen
+  // ticked (unticking it writes fullscreen = false), the others unticked, where an
+  // unticked box changes nothing. Reopened with --setup they show what is set, and
+  // unticking one switches it off.
   was_ = installed_ ? CurrentExtras(p_, options_.shortcut_folder) : Extras{};
   want_ = was_;
   if (!options_.package.empty()) {

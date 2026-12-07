@@ -40,8 +40,8 @@ FIRST-TIME SETUP
 3. The import takes a minute. Tick the extras you want (start in fullscreen,
    GoldenEye 007 in your desktop's application menu, 100% game completion)
    and press Play. From then on the script starts the game straight away.
-   As on Windows, the game starts in a window unless you tick "Start in
-   fullscreen"; you can switch at any time in Help & Options > Video Settings.
+   "Start in fullscreen" is ticked to begin with; untick it to play in a
+   window. You can switch at any time in Help & Options > Video Settings.
 
 To open setup again (your extras, a new copy of the package, or a broken
 import):

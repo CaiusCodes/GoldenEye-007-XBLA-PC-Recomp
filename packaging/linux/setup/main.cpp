@@ -9,6 +9,8 @@
 // For a terminal and for automated tests (no window, the game is not started):
 //   --unattended [--package <file or folder>] [--extras fullscreen,shortcut,complete]
 //                [--shortcut-folder <dir>]
+//   Without --extras the game starts in fullscreen (the window's default ticks);
+//   --extras names every extra wanted, "--extras none" for none.
 //   Exit code 0 imported, 1 failed, 2 several packages found (pass --package), 3 none found.
 //
 // RecompLauncher's setup step (recomplauncher.json "prepare"; no window), as in
@@ -69,10 +71,14 @@ int RunUnattended(const Paths& p, const SetupOptions& options, const std::string
     return 1;
   }
   if (!result.migrated.empty()) printf("%s\n", result.migrated.c_str());
+  // Without --extras: the window's ticks on a first setup (fullscreen only); with it,
+  // exactly the extras named ("--extras none" for a window and nothing else).
   Extras want;
-  want.fullscreen = extras.find("fullscreen") != std::string::npos;
-  want.shortcut = extras.find("shortcut") != std::string::npos;
-  want.complete = extras.find("complete") != std::string::npos;
+  if (!extras.empty()) {
+    want.fullscreen = extras.find("fullscreen") != std::string::npos;
+    want.shortcut = extras.find("shortcut") != std::string::npos;
+    want.complete = extras.find("complete") != std::string::npos;
+  }
   // As on a first setup: unticked extras change nothing; never replace a menu entry that is not ours.
   const std::string note = ApplyExtras(p, want, Extras{}, options.shortcut_folder, nullptr);
   if (!note.empty()) {
