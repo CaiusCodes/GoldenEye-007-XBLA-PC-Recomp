@@ -33,7 +33,7 @@ using rex::ui::vulkan::VulkanDevice;
 using rex::ui::vulkan::VulkanPresenter;
 namespace util = rex::ui::vulkan::util;
 
-constexpr uint32_t kFrames = 3;
+constexpr uint32_t kFrames = 12;  // at most: 3 as before Frame Rate, 12 while it is above 60 (SetFrames)
 constexpr VkFormat kFrameFormat = VK_FORMAT_B8G8R8A8_UNORM;  // the renderer's scene format
 // Frames are shared between the two devices as exported memory: a Win32 handle
 // on Windows, a file descriptor elsewhere.
@@ -76,8 +76,9 @@ struct State {
   VkImage rframe[kFrames] = {};
   VkDeviceMemory rmemory[kFrames] = {};
   bool rwritten[kFrames] = {};
-  int read_by[kFrames] = {-1, -1, -1};  // the command slot whose fence ends the presenter's read
+  int read_by[kFrames] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};  // the command slot whose fence ends the presenter's read
   uint32_t next = 0;
+  uint32_t frames = 3, made = 0;  // the ring in use (shared frames and present slots), and the frames made
   // Output pass.
   VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -310,7 +311,8 @@ bool make_pipeline(const std::vector<uint8_t>& spirv) {
   dp.poolSizeCount = 3;
   dp.pPoolSizes = sizes;
   if (dfn.vkCreateDescriptorPool(s.dev, &dp, nullptr, &s.pool) != VK_SUCCESS) return false;
-  VkDescriptorSetLayout layouts[kFrames] = {s.set_layout, s.set_layout, s.set_layout};
+  VkDescriptorSetLayout layouts[kFrames];
+  for (auto& layout : layouts) layout = s.set_layout;
   VkDescriptorSetAllocateInfo da{};
   da.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
   da.descriptorPool = s.pool;
@@ -467,11 +469,12 @@ bool Setup(const Renderer& renderer, rex::ui::Presenter* presenter, uint32_t wid
   GE_LOAD(vkCmdCopyImage);
 #undef GE_LOAD
   if (!s.r.vkCreateImage || !s.r.vkCmdCopyImage) return false;
-  for (uint32_t k = 0; k < kFrames; ++k) {
+  for (uint32_t k = 0; k < s.frames; ++k) {
     if (!make_shared_frame(k)) {
       REXKRNL_WARN("GENATIVE Vulkan: sharing frame images with the presenter failed; using a swap chain of our own");
       return false;
     }
+    s.made = k + 1;
   }
   if (!make_pipeline(output_spirv) || !make_commands() || !make_texture(s.dummy, VK_FORMAT_R8G8B8A8_UNORM, 1, 1) ||
       !make_texture(s.ramp, VK_FORMAT_R16G16B16A16_UNORM, 256, 1)) {
@@ -487,10 +490,27 @@ bool Setup(const Renderer& renderer, rex::ui::Presenter* presenter, uint32_t wid
   return true;
 }
 
+bool SetFrames(uint32_t n) {
+  n = std::clamp<uint32_t>(n, 3, kFrames);
+  std::lock_guard lock(g_lock);
+  if (!s.ready || n == s.frames) return s.ready;
+  for (uint32_t k = s.made; k < n; ++k) {  // (made once, kept: Frame Smoothing switched on again uses them)
+    if (!make_shared_frame(k)) {
+      REXKRNL_WARN("GENATIVE Vulkan: sharing frame images with the presenter failed (frame smoothing)");
+      return false;
+    }
+    s.made = k + 1;
+  }
+  s.frames = n;
+  s.next %= n;
+  s.slot %= n;
+  return true;
+}
+
 uint32_t NextFrame() {
   std::lock_guard lock(g_lock);
   const uint32_t k = s.next;
-  s.next = (k + 1) % kFrames;
+  s.next = (k + 1) % s.frames;
   if (s.read_by[k] >= 0) {
     wait_slot(uint32_t(s.read_by[k]));
     s.read_by[k] = -1;
@@ -564,7 +584,7 @@ void Present(uint32_t k, const void* constants, int backdrop_kind, const uint16_
     context.SetIs8bpc(true);
     const auto& dfn = s.vd->functions();
     const uint32_t i = s.slot;
-    s.slot = (i + 1) % kFrames;
+    s.slot = (i + 1) % s.frames;
     wait_slot(i);
     dfn.vkResetCommandPool(s.dev, s.cmd_pool[i], 0);
     VkCommandBufferBeginInfo bi{};

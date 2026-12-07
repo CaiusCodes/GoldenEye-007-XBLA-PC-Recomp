@@ -215,6 +215,8 @@ bool BackdropBars::WantsContinuousRedraw() const { return MatchStarting(); }
 bool MatchStarting();  // ge_hooks.cpp: the lobby's match is loading
 uint32_t GuestPresentCount();  // ge_hooks.cpp: frames the game has presented
 void GuestFrameTimes(double window_ms, std::vector<double>& out);  // ge_hooks.cpp
+uint64_t NativePicturesShown();  // ge_native_gpu.cpp: pictures sent to the screen so far
+bool NativeFrameRateOn();        // ge_native_gpu.cpp: Frame Rate above 60 now
 bool CenterDotVisible();  // ge_hooks.cpp: Show Crosshair is on and Bond is in control
 
 namespace {
@@ -252,7 +254,18 @@ void DrawFps(float W, float H) {
     double sum = 0.0;
     for (double v : ms) sum += v;
     const double mean = ms.empty() ? 0.0 : sum / double(ms.size());
-    std::snprintf(line, sizeof(line), "%.0f FPS", mean > 0.0 ? 1000.0 / mean : 0.0);
+    const double game = mean > 0.0 ? 1000.0 / mean : 0.0;
+    // Frame Rate above 60: the pictures shown a second (each a different moment: blended in-between
+    // pictures and the game's own), then the game's own frames.
+    static uint64_t last_pics = 0, last_pics_ms = 0;
+    const uint64_t pics = ge::NativePicturesShown();
+    if (ge::NativeFrameRateOn() && last_pics_ms && pics >= last_pics && now > last_pics_ms)
+      std::snprintf(line, sizeof(line), "%.0f FPS (game %.0f)", double(pics - last_pics) * 1000.0 / double(now - last_pics_ms),
+                    game);
+    else
+      std::snprintf(line, sizeof(line), "%.0f FPS", game);
+    last_pics = pics;
+    last_pics_ms = now;
   }
   ImDrawList* dl = ImGui::GetForegroundDrawList();
   ImFont* font = g_overlay_font ? g_overlay_font : ImGui::GetFont();

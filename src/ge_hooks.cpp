@@ -4338,6 +4338,8 @@ void ge_capture_presenter_output(const std::string& raw_name) {
   REXLOG_INFO("GE capture {} {}x{}: {}", f ? "saved" : "FAILED", image.width, image.height, path.string());
 }
 
+void ge_frame_script_word(const std::string& word);  // below (frame script)
+
 void ge_script_read_new_lines() {
   const std::string path = REXCVAR_GET(ge_debug_input_file);
   if (path.empty()) return;
@@ -4369,6 +4371,19 @@ void ge_script_read_new_lines() {
         if (word.size() > 3 && word[0] == 'P' && word[1] >= '2' && word[1] <= '4' && word[2] == ':') {
           pad = word[1] - '1';
           word = word.substr(3);
+        }
+        if (word.rfind("POKE8=", 0) == 0) {  // test: POKE8=address,value (hex) writes one guest byte
+          unsigned addr = 0, value = 0;
+          if (std::sscanf(word.c_str() + 6, "%x,%x", &addr, &value) == 2 && addr >= 0x82000000u && addr < 0x84000000u) {
+            rex::system::kernel_state()->memory()->virtual_membase()[addr] = uint8_t(value);
+            REXKRNL_INFO("GESCRIPT poke {:08X} = {:02X}", addr, value);
+          }
+          continue;
+        }
+        if (word == "FARM" || word == "FEND" || word.rfind("FIN=", 0) == 0 || word.rfind("FPEEK=", 0) == 0 ||
+            word.rfind("FSEED=", 0) == 0) {
+          ge_frame_script_word(word);  // test: frame script (input and snapshots at exact level frames)
+          continue;
         }
         if (word == "TRACE") {  // test: the native renderer logs the next frame's draws
           rex::cvar::SetFlagByName("gpu_native_trace_frame", "-1");
@@ -4489,6 +4504,138 @@ void ge_script_read_new_lines() {
   std::fclose(f);
 }
 
+// Frame script (test pipe FARM / FIN / FPEEK / FEND; HIGHFPS-NOTES.md, the Frame Smoothing
+// same-state checks): pad input and state snapshots at exact frames of the level, counted by the
+// level's own frame number (0x82F1E71C: 0 at the level's start, +1 every frame it isn't paused).
+// Two runs then see the same input on the same game frames, whatever the wall clock did, so their
+// snapshots can be compared exactly (Frame Smoothing Off / 2x / 4x).
+struct GeFrameInput { int64_t at, frames; uint16_t buttons; int16_t lx, ly, rx, ry; uint8_t lt, rt; };
+struct GeFramePeek { int64_t at; std::string tag; bool done; };
+struct GeFrameScript {
+  bool on = false;
+  std::vector<GeFrameInput> in;
+  std::vector<GeFramePeek> peeks;
+  int64_t seed_at = -1;  // FSEED: the game's random numbers start again from `seed` at this level frame
+  uint32_t seed = 0;
+  bool seeded = false;
+} g_frame_script;
+
+// The game's random numbers (rand = sub_8238CE40, 553 callers) come from an R250 generator, state
+// at 0x83092FC8 (+4 seed, +8 and +12 the two indices, +16 250 words; seeded once at boot from the
+// kernel's tick count by sub_8238D000 -> sub_8238CE80). For the same-state checks it is set as
+// sub_8238CE80 sets it, from a fixed seed: an LCG fills the table, then 31 words get the diagonal
+// bits that keep the generator full-period.
+void ge_frame_script_reseed(uint8_t* base, uint32_t seed) {
+  constexpr uint32_t kState = 0x83092FC8u;
+  uint32_t s = seed;
+  ST32(base, kState + 4, seed);
+  ST32(base, kState + 8, 0);
+  ST32(base, kState + 12, 103);
+  for (int i = 249; i >= 0; --i) {
+    const uint32_t lo = s & 0xFFFF, hi = uint32_t(int32_t(s) >> 16);
+    s = s * 1103515245u + 12345u;
+    const uint32_t v = ((lo * 20077u + 12345u) >> 16) + lo * 16838u + hi * 1103515245u;
+    ST32(base, kState + 16 + uint32_t(i) * 4, v);
+  }
+  uint32_t mask = 0xFFFFFFFFu, msb = 0x80000000u;
+  for (uint32_t j = 0; j < 31; ++j) {
+    const uint32_t a = kState + 16 + (7 * j + 3) * 4;
+    ST32(base, a, (LD32(base, a) & mask) | msb);
+    mask >>= 1;
+    msb >>= 1;
+  }
+}
+
+void ge_frame_script_word(const std::string& word) {
+  GeFrameScript& fs = g_frame_script;
+  if (word == "FARM") {
+    fs = {};
+    fs.on = true;
+    REXKRNL_INFO("[fstate] frame script armed");
+  } else if (word == "FEND") {
+    fs.on = false;
+  } else if (word.rfind("FIN=", 0) == 0) {  // FIN=at,frames,buttons(hex),lx,ly,rx,ry[,lt,rt]
+    long long at = 0, frames = 1;
+    unsigned buttons = 0;
+    int lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0;
+    if (std::sscanf(word.c_str() + 4, "%lld,%lld,%x,%d,%d,%d,%d,%d,%d", &at, &frames, &buttons, &lx, &ly, &rx, &ry,
+                    &lt, &rt) >= 3)
+      fs.in.push_back({at, frames, uint16_t(buttons), int16_t(lx), int16_t(ly), int16_t(rx), int16_t(ry), uint8_t(lt),
+                       uint8_t(rt)});
+  } else if (word.rfind("FSEED=", 0) == 0) {  // FSEED=at,seed
+    long long at = 0;
+    unsigned seed = 0;
+    if (std::sscanf(word.c_str() + 6, "%lld,%u", &at, &seed) == 2) {
+      fs.seed_at = at;
+      fs.seed = seed;
+      fs.seeded = false;
+    }
+  } else if (word.rfind("FPEEK=", 0) == 0) {  // FPEEK=at,tag
+    long long at = 0;
+    char tag[64] = {};
+    if (std::sscanf(word.c_str() + 6, "%lld,%63s", &at, tag) == 2) fs.peeks.push_back({at, tag, false});
+  }
+}
+
+// One [fstate] line: the level's clock and frame, the player's place and the place of every prop
+// (guards, doors, objects), hashed (props: player +0x1AC, a list linked by +0x28 / +0x2C; type at
+// +0, position at +0x0C).
+void ge_frame_script_snapshot(uint8_t* base, const std::string& tag, int64_t frame) {
+  std::string s = fmt::format("[fstate] {} frame {} clock {} stage {}", tag, frame, LD32(base, 0x82F1E718u),
+                              LD32(base, 0x82423E00u));
+  const uint32_t pl = LD32(base, 0x82F1FA98u);
+  uint32_t prop = pl ? LD32(base, pl + 0x1ACu) : 0;
+  auto prop_ok = [](uint32_t p) { return p >= 0x82000000u && p < 0x83200000u; };
+  uint64_t hash = 1469598103934665603ull;
+  uint32_t props = 0, chrs = 0;
+  if (prop_ok(prop)) {
+    s += fmt::format(" pos {:.4f} {:.4f} {:.4f}", LDF32(base, prop + 0x0Cu), LDF32(base, prop + 0x10u),
+                     LDF32(base, prop + 0x14u));
+    for (int i = 0; i < 4000 && prop_ok(LD32(base, prop + 0x2Cu)); ++i) prop = LD32(base, prop + 0x2Cu);
+    for (int i = 0; i < 4000 && prop_ok(prop); ++i, prop = LD32(base, prop + 0x28u)) {
+      if (tag[0] == 'x')  // (a tag starting with x lists every prop)
+        REXKRNL_INFO("[fstate] {} prop {} {:08X} type {} pos {:.4f} {:.4f} {:.4f} obj {:08X}", tag, i, prop, base[prop],
+                     LDF32(base, prop + 0x0Cu), LDF32(base, prop + 0x10u), LDF32(base, prop + 0x14u),
+                     LD32(base, prop + 0x08u));
+      for (uint32_t b = 0; b < 1; ++b) hash = (hash ^ base[prop + b]) * 1099511628211ull;
+      for (uint32_t b = 0x0C; b < 0x18; ++b) hash = (hash ^ base[prop + b]) * 1099511628211ull;
+      ++props;
+      chrs += base[prop] == 3 ? 1 : 0;
+    }
+  }
+  uint64_t rng = 1469598103934665603ull;  // the random generator's state (ge_frame_script_reseed)
+  for (uint32_t b = 0; b < 16 + 250 * 4; ++b) rng = (rng ^ base[0x83092FC8u + b]) * 1099511628211ull;
+  s += fmt::format(" props {} chrs {} hash {:016X} rng {:016X}", props, chrs, hash, rng);
+  REXKRNL_INFO("{}", s);
+}
+
+void ge_frame_script_apply(uint8_t* base) {
+  GeFrameScript& fs = g_frame_script;
+  if (!fs.on || LD32(base, 0x82423E00u) == 90u) return;  // (levels only: stage 90 is the front end)
+  const int64_t frame = int64_t(LD32(base, 0x82F1E71Cu));
+  if (fs.seed_at >= 0 && !fs.seeded && frame >= fs.seed_at) {
+    fs.seeded = true;
+    ge_frame_script_reseed(base, fs.seed);
+    REXKRNL_INFO("[fstate] random numbers from seed {} at level frame {}", fs.seed, frame);
+  }
+  for (GeFramePeek& p : fs.peeks)
+    if (!p.done && p.at == frame) {
+      p.done = true;
+      ge_frame_script_snapshot(base, p.tag, frame);
+    }
+  const GeFrameInput* cur = nullptr;
+  for (const GeFrameInput& in : fs.in)
+    if (frame >= in.at && frame < in.at + in.frames) cur = &in;
+  if (!cur) return;
+  ST16(base, GE_PAD0 + 0, LD16(base, GE_PAD0 + 0) | cur->buttons);
+  if (cur->lt) base[GE_PAD0 + 2] = cur->lt;
+  if (cur->rt) base[GE_PAD0 + 3] = cur->rt;
+  if (cur->lx) ST16(base, GE_PAD0 + 4, uint16_t(cur->lx));
+  if (cur->ly) ST16(base, GE_PAD0 + 6, uint16_t(cur->ly));
+  if (cur->rx) ST16(base, GE_PAD0 + 8, uint16_t(cur->rx));
+  if (cur->ry) ST16(base, GE_PAD0 + 10, uint16_t(cur->ry));
+}
+
 void ge_script_apply(uint8_t* base) {
   ge_script_read_new_lines();
   if (g_test_menu_xy) {  // test pipe MENUXY=x,y
@@ -4533,6 +4680,7 @@ void ge_script_apply(uint8_t* base) {
     if (g_script_current.rx) ST16(base, GE_PAD0 + 8, static_cast<uint16_t>(g_script_current.rx));
     if (g_script_current.ry) ST16(base, GE_PAD0 + 10, static_cast<uint16_t>(g_script_current.ry));
   }
+  ge_frame_script_apply(base);
 }
 
 // The game's XamInputGetState call (user index, XINPUT_STATE*). Test pads 2-4
