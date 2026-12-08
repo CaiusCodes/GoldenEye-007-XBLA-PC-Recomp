@@ -236,7 +236,7 @@ REXCVAR_DEFINE_INT32(gpu_native_interp_debug, 0, "GPU",
                      "Frame Rate test: 1 = show only the in-between pictures, 2 = log every pairing decision "
                      "of the next frame, 3 = a line per frame (pairs, cuts)");
 REXCVAR_DEFINE_BOOL(gpu_native_interp_keep_cadence, true, "GPU",
-                    "Frame Rate (Direct3D 12): a frame without in-between pictures (a cut, loading, paused) is "
+                    "Frame Rate: a frame without in-between pictures (a cut, loading, paused) is "
                     "presented on each of its picture times, so the screen's refreshes stay even");
 REXCVAR_DEFINE_DOUBLE(gpu_native_interp_show_gap, 0.0, "GPU",
                       "Frame Rate test: if above 0, the present thread skips a picture that comes less than "
@@ -6071,7 +6071,7 @@ double grid_nearest(double t) {
 // many (at least 1); keeps the window for the next frame.
 uint32_t interp_schedule(double moment, bool blend, uint32_t replays, Interp::Picture* pics) {
   Interp& I = g_interp;
-  const bool keep_cadence = !g.out.vk && REXCVAR_GET(gpu_native_interp_keep_cadence);
+  const bool keep_cadence = REXCVAR_GET(gpu_native_interp_keep_cadence);
   const double P = 1000.0 / game_rate_hz();
   const double now = now_ms();
   // (A frame after a gap, or the first: its window is one frame long.)
@@ -6158,8 +6158,9 @@ uint32_t interp_schedule(double moment, bool blend, uint32_t replays, Interp::Pi
     // the real frame on each of its window's times still ahead, so the screen keeps getting a picture at the asked rate
     // rather than one after a gap of a whole game frame (a G-Sync / FreeSync screen would otherwise
     // drop to 60 Hz for that frame: an uneven refresh). Shown from the window's first time, it is the
-    // game's newer frame a little early, not a hold of the older one. Direct3D 12 only (a shared
-    // frame presented again; Vulkan's hand-off frames are presented once).
+    // game's newer frame a little early, not a hold of the older one. (The same shared frame is
+    // presented again: Direct3D 12 counts its queued uses; Vulkan's hand-off frame is read again
+    // and its last read is what NextFrame waits for before rewriting it.)
     for (uint32_t i = 0; i < count && n < Interp::kSubMax; ++i)
       if (slots[i].at >= now + 0.3) pics[n++] = {slots[i].at, 1.0f, 0, true};
   }
