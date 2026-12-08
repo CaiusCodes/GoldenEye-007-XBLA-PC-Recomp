@@ -235,6 +235,9 @@ REXCVAR_DEFINE_DOUBLE(gpu_native_interp_alpha, 0.0, "GPU",
 REXCVAR_DEFINE_INT32(gpu_native_interp_debug, 0, "GPU",
                      "Frame Rate test: 1 = show only the in-between pictures, 2 = log every pairing decision "
                      "of the next frame, 3 = a line per frame (pairs, cuts)");
+REXCVAR_DEFINE_BOOL(gpu_native_interp_keep_cadence, true, "GPU",
+                    "Frame Rate (Direct3D 12): a frame without in-between pictures (a cut, loading, paused) is "
+                    "presented on each of its picture times, so the screen's refreshes stay even");
 REXCVAR_DEFINE_DOUBLE(gpu_native_interp_show_gap, 0.0, "GPU",
                       "Frame Rate test: if above 0, the present thread skips a picture that comes less than "
                       "this many ms after the last one shown while a newer one is queued");
@@ -5586,10 +5589,10 @@ void interp_match(std::vector<uint32_t>& partner) {
 // Pairs this frame's draws with the last frame's (interp_match) into g_interp.pairs: the pairs
 // whose vertex constants differ and didn't jump. A draw jumps (drawn as recorded) when a
 // register's rows turned more than about 30 degrees, or its translation (w) stepped more than 300
-// units and, when its partner's own step the frame before is known, more than 2x that plus 300
-// (a teleport or camera cut: steady turns and moves, even fast ones past distant things, step
-// about the same every frame), else more than half the draw's largest translation (what a turn
-// of 30 degrees would do: a turn moves a translation by about its size times the angle).
+// units and more than half the draw's largest translation (what a turn of 30 degrees would do: a
+// turn moves a translation by about its size times the angle) and, when its partner's own step the
+// frame before is known, more than 2x that plus 300 (a teleport or camera cut: steady moves, even
+// fast ones past near things, step about the same every frame).
 // False when many pairs jumped (a cut: the frame is shown as it is) or nothing paired.
 bool interp_pair_frame() {
   Interp& I = g_interp;
@@ -5644,8 +5647,11 @@ bool interp_pair_frame() {
     b.step = step;
     if (jump) {
       ++jumped_turn;
-    } else if (step > 300.0f) {
-      if (a.step >= 0 ? step > 2.0f * a.step + 300.0f : step > 0.5f * reach) {
+    } else if (step > 300.0f && step > 0.5f * reach) {
+      // (Both tests need a step of over half the draw's reach: a turn that starts or speeds up - the
+      // first frame of every mouse or stick turn - steps far things by far more than their own last
+      // step, yet only by their reach times the angle, and is blended. Camera cuts turn the rows.)
+      if (a.step < 0 || step > 2.0f * a.step + 300.0f) {
         jump = true;
         ++(a.step >= 0 ? jumped_sudden : jumped_far);
       }
@@ -6065,6 +6071,7 @@ double grid_nearest(double t) {
 // many (at least 1); keeps the window for the next frame.
 uint32_t interp_schedule(double moment, bool blend, uint32_t replays, Interp::Picture* pics) {
   Interp& I = g_interp;
+  const bool keep_cadence = !g.out.vk && REXCVAR_GET(gpu_native_interp_keep_cadence);
   const double P = 1000.0 / game_rate_hz();
   const double now = now_ms();
   // (A frame after a gap, or the first: its window is one frame long.)
@@ -6108,6 +6115,10 @@ uint32_t interp_schedule(double moment, bool blend, uint32_t replays, Interp::Pi
       latency = D;
       if (!blend) {
         end = grid_at_or_after(std::max(to, I.window_end + I.step_ms * 0.5));
+        // (The grid times before it, for keep_cadence below.)
+        for (double t = grid_at_or_after(std::max(prev_moment + D + 0.01, I.window_end + I.step_ms * 0.5));
+             t < end - I.step_ms * 0.5 && count < 63; t += I.step_ms)
+          slots[count++] = {t, 1.0f};
         break;
       }
       // (Half a step past the last picture: the screen's grid moves a little as it is followed.)
@@ -6141,6 +6152,16 @@ uint32_t interp_schedule(double moment, bool blend, uint32_t replays, Interp::Pi
       const Slot& s = slots[idx[keep == ok ? j : ((2 * j + 1) * ok) / (2 * keep)]];
       pics[n++] = {s.at, s.alpha, 0, false};
     }
+  }
+  if (n == 0 && keep_cadence && end >= 0) {
+    // A frame without in-between pictures (a cut, loading, a late frame, paused, none in the budget):
+    // the real frame on each of its window's times still ahead, so the screen keeps getting a picture at the asked rate
+    // rather than one after a gap of a whole game frame (a G-Sync / FreeSync screen would otherwise
+    // drop to 60 Hz for that frame: an uneven refresh). Shown from the window's first time, it is the
+    // game's newer frame a little early, not a hold of the older one. Direct3D 12 only (a shared
+    // frame presented again; Vulkan's hand-off frames are presented once).
+    for (uint32_t i = 0; i < count && n < Interp::kSubMax; ++i)
+      if (slots[i].at >= now + 0.3) pics[n++] = {slots[i].at, 1.0f, 0, true};
   }
   if (end < 0 && n == 0)  // (nothing else this frame: the real one at the next free time)
     end = I.mode == Interp::kEven ? std::max(now + 0.3, I.window_end + 0.5)
