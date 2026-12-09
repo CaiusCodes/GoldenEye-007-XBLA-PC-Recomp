@@ -421,7 +421,8 @@ void SetupWindow::Paint(HDC dc) {
         Pen ring(Hex(ink::Text), 1.6f);
         g.DrawEllipse(&ring, r.x + 6, r.y + 7, 14.0f, 14.0f);
         const Source& s = candidates_[i];
-        std::wstring text = (s.kind == SourceKind::PreviousInstall ? L"Previous install  " : L"") + s.path.wstring();
+        std::wstring text = (s.kind == SourceKind::PreviousInstall ? L"Previous install  "
+                            : s.kind == SourceKind::Extracted ? L"Extracted folder  " : L"") + s.path.wstring();
         PaintText(g, text, small_.get(), ink::Text, RectF(r.x + 28, r.y + 5, r.w - 120, 22));
         PaintText(g, FormatMB(s.bytes), small_.get(), ink::Muted, RectF(r.x + r.w - 92, r.y + 5, 88, 22),
                   StringAlignmentFar);
@@ -665,7 +666,8 @@ void SetupWindow::StartImport(Source source) {
   heading_ = L"Importing your game data";
   hint_ = L"Your package is only read, never changed. Nothing is installed outside this folder.";
   status_ = L"✓  GoldenEye 007  " + std::wstring(kDot) + L"  " +
-            (source.kind == SourceKind::PreviousInstall ? L"previous install" : L"Xbox LIVE Arcade package") +
+            (source.kind == SourceKind::PreviousInstall ? L"previous install"
+             : source.kind == SourceKind::Extracted ? L"extracted folder" : L"Xbox LIVE Arcade package") +
             L"  " + kDot + L"  " + FormatMB(source.bytes);
   status_color_ = ink::Ok;
   phase_ = L"PREPARING";

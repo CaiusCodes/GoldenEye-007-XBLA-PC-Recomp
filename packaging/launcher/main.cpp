@@ -119,7 +119,7 @@ int RunPrepare(Paths& p, const fs::path& package) {
   }
   if (package.empty()) {
     Print(L"Choose your GoldenEye 007 Xbox Live Arcade package (the file named "
-          L"30BA92710985645EF623D4A6BA9E8EFFAEC62617) and set up again.");
+          L"30BA92710985645EF623D4A6BA9E8EFFAEC62617, or the folder you extracted it to) and set up again.");
     return 3;
   }
   std::wstring why;

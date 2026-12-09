@@ -71,12 +71,16 @@ void RecoverInterruptedSwap(const Paths& p);
 bool GameRunning(const Paths& p);
 
 // -------------------------------------------------------------- sources --
-enum class SourceKind { Package, PreviousInstall };
+// Extracted: the package's files unpacked by another tool (default.xex and the
+// rest at the top of the folder), as RecompLauncher's Easy Setup may pass it.
+enum class SourceKind { Package, PreviousInstall, Extracted };
 struct Source {
   SourceKind kind = SourceKind::Package;
-  fs::path path;       // the package file, or a previous install's resources (or Game) folder
-  uint64_t bytes = 0;  // package size, or the size of the previous install's assets
+  fs::path path;       // the package file, a previous install's resources (or Game) folder, or the extracted folder
+  uint64_t bytes = 0;  // package size, or the size of the game data to copy
 };
+// The folder the game data is copied from (previous install or extracted folder).
+fs::path SourceData(const Source& s);
 std::string Describe(const Source& s);  // one line for the window
 
 // Header check of one file: an Xbox 360 package of the GoldenEye 007 XBLA game.
@@ -85,6 +89,8 @@ bool CheckPackageHeader(const fs::path& file, std::string* why, uint64_t* bytes)
 // Another release's resources folder (or a release folder holding one, of
 // either system) with the game data in it.
 bool CheckPreviousInstall(const fs::path& folder, fs::path* game_dir, uint64_t* bytes);
+// An extracted copy of the package: every required game file at the top of the folder.
+bool CheckExtracted(const fs::path& folder);
 
 // What a file or folder the player chose (or dropped) contains. Folders are
 // searched a few levels deep. Returns the usable sources; *why explains an

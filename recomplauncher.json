@@ -7,8 +7,8 @@
     {
       "id": "game",
       "label": "Your GoldenEye 007 Xbox Live Arcade package (title ID 584108A9)",
-      "help": "The file named 30BA92710985645EF623D4A6BA9E8EFFAEC62617, copied from your own Xbox 360.",
-      "formats": [{ "type": "file" }],
+      "help": "The file named 30BA92710985645EF623D4A6BA9E8EFFAEC62617 (it has no file type, it isn't an .iso), copied from your own Xbox 360. A folder you extracted it to works too.",
+      "formats": [{ "type": "file" }, { "type": "folder" }],
       "check": { "ids": ["584108A9"] }
     }
   ],

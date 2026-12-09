@@ -564,8 +564,11 @@ bool GameRunning(const Paths& p) {
 // ============================================================== sources ==
 std::wstring Describe(const Source& s) {
   if (s.kind == SourceKind::PreviousInstall) return L"Previous install: " + s.path.wstring();
+  if (s.kind == SourceKind::Extracted) return L"Extracted folder: " + s.path.wstring();
   return s.path.wstring();
 }
+
+fs::path SourceData(const Source& s) { return s.kind == SourceKind::Extracted ? s.path : s.path / L"assets"; }
 
 bool CheckPackageHeader(const fs::path& file, std::wstring* why, uint64_t* bytes) {
   HANDLE handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
@@ -617,6 +620,13 @@ bool CheckPreviousInstall(const fs::path& folder, fs::path* game_dir, uint64_t* 
   return false;
 }
 
+bool CheckExtracted(const fs::path& folder) {
+  for (const wchar_t* name : kRequiredGameFiles) {
+    if (!FileExists(folder / name)) return false;
+  }
+  return true;
+}
+
 std::vector<Source> SourcesIn(const fs::path& chosen, std::wstring* why) {
   std::vector<Source> found;
   std::error_code ec;
@@ -640,11 +650,33 @@ std::vector<Source> SourcesIn(const fs::path& chosen, std::wstring* why) {
     found.push_back({SourceKind::PreviousInstall, game_dir, FolderBytes(game_dir / L"assets")});
     return found;
   }
+  // The package's files extracted by another tool: the folder itself, or one
+  // folder inside it (an archive unpacked into a folder of its own).
+  std::vector<fs::path> extracted;
+  if (CheckExtracted(path)) {
+    extracted.push_back(path);
+  } else {
+    int checked = 0;
+    for (fs::directory_iterator it(path, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end && checked < 200; it.increment(ec), ++checked) {
+      std::error_code type_ec;
+      if (it->is_directory(type_ec) && !it->is_symlink(type_ec) && CheckExtracted(it->path()))
+        extracted.push_back(it->path());
+    }
+  }
+  for (const fs::path& dir : extracted) {
+    if (SameFile(dir, MakePaths().assets)) {
+      *why = L"That is this copy's own game data. Choose your Xbox 360 package instead.";
+      continue;
+    }
+    found.push_back({SourceKind::Extracted, dir, FolderBytes(dir)});
+  }
+  if (!found.empty() || !extracted.empty()) return found;
   Search search;
   std::vector<Source> packages;
   FindPackages(path, 0, search, packages);
   for (const Source& s : packages) AddUnique(found, s);
-  if (found.empty()) *why = L"No GoldenEye 007 package was found in that folder.";
+  if (found.empty()) *why = L"No GoldenEye 007 package or extracted game folder was found in that folder.";
   return found;
 }
 
@@ -678,6 +710,10 @@ std::vector<Source> DetectSources(const Paths& p) {
     if (CheckPreviousInstall(folder, &game_dir, &bytes)) {
       AddUnique(found, {SourceKind::PreviousInstall, game_dir, 0});
       continue;  // an install's own files are not searched for packages
+    }
+    if (CheckExtracted(folder)) {
+      AddUnique(found, {SourceKind::Extracted, folder, FolderBytes(folder)});
+      continue;
     }
     std::vector<Source> packages;
     FindPackages(folder, 1, search, packages);
@@ -775,7 +811,8 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
   uint64_t total = 0;
   int total_files = 0;
   std::vector<fs::path> previous_files;
-  const fs::path previous_assets = source.path / L"assets";
+  const fs::path previous_assets = SourceData(source);
+  const wchar_t* const copy_name = source.kind == SourceKind::Extracted ? L"extracted folder" : L"previous install";
   if (source.kind == SourceKind::Package) {
     std::wstring why;
     uint64_t bytes = 0;
@@ -799,12 +836,15 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
   } else {
     for (const wchar_t* name : kRequiredGameFiles) {
       if (!FileExists(previous_assets / name))
-        return bad_source(L"The previous install is missing " + std::wstring(name) + L". Choose your Xbox 360 package instead.");
+        return bad_source(L"The " + std::wstring(copy_name) + L" is missing " + std::wstring(name) +
+                          L". Choose your Xbox 360 package instead.");
     }
     const std::string hash = HashFile(previous_assets / L"default.xex");
-    Log(L"previous default.xex SHA-256 " + Widen(hash));
+    Log(std::wstring(copy_name) + L" default.xex SHA-256 " + Widen(hash));
     if (hash != kXexSha256)
-      return bad_source(L"The previous install holds a different build of the game program. Choose your Xbox 360 package instead.");
+      return bad_source(L"The " + std::wstring(copy_name) +
+                        L" holds a different build of the game program than the one this port was made from. "
+                        L"Choose your Xbox 360 package instead.");
     for (fs::recursive_directory_iterator it(previous_assets, fs::directory_options::skip_permission_denied, ec), end;
          !ec && it != end; it.increment(ec)) {
       std::error_code type_ec;

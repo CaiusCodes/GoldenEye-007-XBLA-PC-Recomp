@@ -557,7 +557,8 @@ void SetupWindow::DrawControls() {
       if (hit.hover) Fill(r.x, r.y, r.w, r.h, IM_COL32(172, 28, 34, hit.down ? 90 : 60));
       dl_->AddCircle(P(r.x + 13, r.y + 14), 7 * k_, Hex(ink::Text), 0, 1.6f * k_);
       const Source& s = candidates_[i];
-      const std::string text = (s.kind == SourceKind::PreviousInstall ? "Previous install  " : "") + s.path.string();
+      const std::string text = (s.kind == SourceKind::PreviousInstall ? "Previous install  "
+                                : s.kind == SourceKind::Extracted ? "Extracted folder  " : "") + s.path.string();
       Text(body_, kFSmall, ink::Text, {r.x + 28, r.y + 5, r.w - 120, 22}, text);
       Text(body_, kFSmall, ink::Muted, {r.x + r.w - 92, r.y + 5, 88, 22}, FormatMB(s.bytes), Align::Far);
     }
@@ -730,7 +731,8 @@ void SetupWindow::StartImport(Source source) {
   heading_ = "Importing your game data";
   hint_ = "Your package is only read, never changed. Nothing is installed outside this folder.";
   status_ = tick_ + "  GoldenEye 007  " + dot_ + "  " +
-            (source.kind == SourceKind::PreviousInstall ? "previous install" : "Xbox LIVE Arcade package") + "  " +
+            (source.kind == SourceKind::PreviousInstall ? "previous install"
+             : source.kind == SourceKind::Extracted ? "extracted folder" : "Xbox LIVE Arcade package") + "  " +
             dot_ + "  " + FormatMB(source.bytes);
   status_color_ = ink::Ok;
   phase_ = "PREPARING";
