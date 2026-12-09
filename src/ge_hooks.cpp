@@ -865,18 +865,19 @@ void ge_fix_dam_spike(uint8_t* base) {
 
 // Train (stage 25), remastered graphics (#42): the new bellows gangway between
 // the last brown carriage and the blue one (new\background\train\default.bin)
-// still holds pieces of the classic gangway. A 16-vertex strip (file offset
-// 0x79D8C) has its two side walls exactly on the bellows' walls (z -199.68 and
-// -102.40, x -10618.88..-10531.84, y 128..317.44) and is drawn after them, so
-// those walls flicker between the black bellows and the strip's blue-grey
-// texture as the player moves. Its ceiling (y 317.44) is the gangway's top as
-// the player sees it, so only the side walls go: each side's four vertices are
-// moved onto one point. The piece toward the brown carriage (runs at 0x52924,
-// 0x531F4, 0x5482C) starts 15.36 units inside the bellows (x -10531.84): those
-// wall vertices move to the bellows' end (x -10516.48) with texture coordinates
-// and colours halfway to their neighbours at x -10501.12, so the part beyond
-// the bellows looks as before. Classic mode draws the classic background's own
-// copy (white vertex colours, other meshes), which doesn't match these bytes.
+// still holds the classic gangway's blue-black lining. A 16-vertex strip (file
+// offset 0x79D8C) has its two side walls exactly on the bellows' walls (z
+// -199.68 and -102.40, x -10618.88..-10531.84, y 128..317.44) and is drawn
+// after them, so those walls flickered between the lining and the shiny black
+// bellows as the player moved. The lining's ceiling (y 317.44) is the gangway's
+// top as the player sees it, so the lining is kept on all sides: its side walls
+// move 1 unit in from the bellows' walls, toward the middle of the gangway. The
+// piece toward the brown carriage (runs at 0x52924, 0x531F4, 0x5482C) starts
+// 15.36 units inside the bellows (x -10531.84): its wall vertices there move
+// the same 1 unit in, so it meets the strip and leans away from the bellows to
+// its own far end (x -10501.12, past the bellows), which stays. Classic mode
+// draws the classic background's own copy (white vertex colours, other
+// meshes), which doesn't match these bytes.
 constexpr uint8_t kTrainStrip[16 * 24] = {
     0xC6, 0x24, 0x8F, 0x5C, 0x43, 0x9E, 0xB8, 0x52, 0xC3, 0x47, 0xAE, 0x14, 0x00, 0x08, 0x04, 0x00, 0x00, 0xFD, 0x00, 0x80, 0xFF, 0x36, 0x36, 0x30,
     0xC6, 0x24, 0x8F, 0x5C, 0x43, 0x9E, 0xB8, 0x52, 0xC2, 0xCC, 0xCC, 0xCD, 0x00, 0x08, 0x04, 0x00, 0x00, 0xFD, 0xFF, 0x50, 0xFF, 0x35, 0x35, 0x30,
@@ -917,41 +918,37 @@ constexpr uint8_t kTrainEndC[8 * 24] = {
     0xC6, 0x24, 0x14, 0x7B, 0x43, 0x9E, 0xB8, 0x52, 0xC2, 0xCC, 0xCC, 0xCD, 0x20, 0x10, 0x00, 0x00, 0x00, 0x80, 0x00, 0x77, 0xFF, 0xFB, 0xFF, 0xFB,
     0xC6, 0x24, 0x14, 0x7B, 0x43, 0x82, 0x8F, 0x5C, 0xC2, 0xCC, 0xCC, 0xCD, 0x20, 0x10, 0x00, 0x00, 0x00, 0x5A, 0x00, 0x77, 0xFF, 0x92, 0x95, 0x91,
 };
-// One edit moves vertex v using vertex from (both indices into the run).
-struct TrainEdit {
-  uint8_t v, from;
+// One edit moves vertex v of the run by dz along z (toward the middle of the
+// gangway, which lies between z -199.68 and -102.40).
+struct TrainNudge {
+  uint8_t v;
+  int8_t dz;
 };
 struct TrainFix {
   const uint8_t* bytes;
-  size_t size;    // whole 24-byte vertices: float3 position, normal, s16 u/v, colour
-  bool collapse;  // true: v takes from's position; false: trim (see above)
-  TrainEdit edits[6];
+  size_t size;  // whole 24-byte vertices: float3 position, normal, s16 u/v, colour
+  TrainNudge nudges[8];
   int count;
 };
 constexpr TrainFix kTrainFixes[] = {
-    {kTrainStrip, sizeof(kTrainStrip), true, {{5, 4}, {6, 4}, {7, 4}, {13, 12}, {14, 12}, {15, 12}}, 6},
-    {kTrainEndA, sizeof(kTrainEndA), false, {{2, 1}, {3, 0}}, 2},
-    {kTrainEndB, sizeof(kTrainEndB), false, {{0, 3}, {1, 2}}, 2},
-    {kTrainEndC, sizeof(kTrainEndC), false, {{1, 0}, {3, 2}, {4, 7}, {5, 6}}, 4},
+    {kTrainStrip, sizeof(kTrainStrip), {{4, 1}, {5, 1}, {6, 1}, {7, 1}, {12, -1}, {13, -1}, {14, -1}, {15, -1}}, 8},
+    {kTrainEndA, sizeof(kTrainEndA), {{2, 1}, {3, 1}}, 2},
+    {kTrainEndB, sizeof(kTrainEndB), {{0, -1}, {1, -1}}, 2},
+    {kTrainEndC, sizeof(kTrainEndC), {{1, 1}, {3, 1}, {4, -1}, {5, -1}}, 4},
 };
-constexpr uint8_t kTrainBellowsEndX[4] = {0xC6, 0x24, 0x51, 0xEC};  // -10516.48f
 
 void ge_apply_train_fix(uint8_t* q, const TrainFix& fix) {
   for (int i = 0; i < fix.count; ++i) {
-    uint8_t* v = q + 24 * fix.edits[i].v;
-    const uint8_t* from = q + 24 * fix.edits[i].from;
-    if (fix.collapse) {
-      std::memcpy(v, from, 12);
-      continue;
-    }
-    std::memcpy(v, kTrainBellowsEndX, 4);
-    for (int k = 16; k < 20; k += 2) {  // u, v: big-endian s16
-      const int a = int16_t((v[k] << 8) | v[k + 1]), b = int16_t((from[k] << 8) | from[k + 1]);
-      const uint16_t m = uint16_t(int16_t((a + b) / 2));
-      v[k] = uint8_t(m >> 8);
-      v[k + 1] = uint8_t(m);
-    }
-    for (int k = 20; k < 24; ++k) v[k] = uint8_t((v[k] + from[k]) / 2);
+    uint8_t* const z = q + 24 * fix.nudges[i].v + 8;  // big-endian float
+    uint32_t bits = (uint32_t(z[0]) << 24) | (uint32_t(z[1]) << 16) | (uint32_t(z[2]) << 8) | z[3];
+    float f;
+    std::memcpy(&f, &bits, 4);
+    f += fix.nudges[i].dz;
+    std::memcpy(&bits, &f, 4);
+    z[0] = uint8_t(bits >> 24);
+    z[1] = uint8_t(bits >> 16);
+    z[2] = uint8_t(bits >> 8);
+    z[3] = uint8_t(bits);
   }
 }
 
@@ -994,7 +991,7 @@ void ge_fix_train_gangway(uint8_t* base) {
   const int n = ge_patch_train_gangway_in(base, 0xA0000000u, 0x20000000u);
   if (n) {
     found += n;
-    REXKRNL_INFO("GETRAINGANGWAY fixed {} of the blue carriage gangway's old wall runs (#42, search {:.0f} ms)", n,
+    REXKRNL_INFO("GETRAINGANGWAY fixed {} of the blue carriage gangway's lining runs (#42, search {:.0f} ms)", n,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   }
 }
