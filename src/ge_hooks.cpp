@@ -50,6 +50,8 @@
 #pragma comment(lib, "wevtapi.lib")
 #else
 #include <spawn.h>
+#include <sys/mman.h>  // mincore (level-data searches)
+#include <unistd.h>    // sysconf
 #include <rex/filesystem.h>  // GetExecutablePath (relaunch)
 extern char** environ;
 #include "ge_update_posix.h"  // StartScript (Run Setup Again)
@@ -810,34 +812,85 @@ struct DamFix {
 };
 constexpr DamFix kDamFixes[] = {{kDamSpike, sizeof(kDamSpike)}, {kDamBand, sizeof(kDamBand)}};
 
-// Patches every copy of every run in the committed parts of [lo, lo + size) of
-// guest memory; returns the number of runs patched.
-int ge_patch_dam_spike_in(uint8_t* base, uint32_t lo, uint32_t size) {
-  int patched = 0;
-  uint8_t* p = base + lo;
-  uint8_t* const end = p + size;
+// Calls fn(from, to) for each stretch of host memory in [p, end) that the
+// level-data searches below may read. Windows: the committed, readable
+// regions. Linux: the readable mappings (/proc/self/maps), and in them only
+// the pages already in memory (mincore): guest memory is a shared memory file
+// there, and reading a page nobody has written would add it to the file. Other
+// systems: none, so those fixes don't run there.
+template <typename Fn>
+void ge_for_each_readable(uint8_t* p, uint8_t* const end, Fn&& fn) {
+#if defined(_WIN32)
   while (p < end) {
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(p, &mbi, sizeof(mbi))) break;
     uint8_t* const region_end = std::min(end, static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize);
     const bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
                           (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READWRITE));
-    if (readable) {
-      // Vertex data is 4-byte aligned; each run's first word is rare.
-      for (uint8_t* q = p; q + 72 <= region_end; q += 4) {
-        for (const DamFix& fix : kDamFixes) {
-          if (std::memcmp(q, fix.bytes, 4) != 0 || q + fix.size > region_end) continue;
-          if (std::memcmp(q, fix.bytes, fix.size) != 0) continue;
-          for (size_t t = 0; t < fix.size; t += 72) {
-            std::memcpy(q + t + 24, q + t, 12);
-            std::memcpy(q + t + 48, q + t, 12);
-          }
-          ++patched;
-        }
-      }
-    }
+    if (readable) fn(p, region_end);
     p = region_end;
   }
+#elif defined(__linux__)
+  std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+  if (FILE* maps = std::fopen("/proc/self/maps", "r")) {
+    char line[256];
+    bool line_start = true;
+    while (std::fgets(line, sizeof(line), maps)) {
+      const bool at_start = line_start;
+      line_start = std::strchr(line, '\n') != nullptr;  // long lines come in parts
+      unsigned long from = 0, to = 0;
+      char perms[5] = {};
+      if (at_start && std::sscanf(line, "%lx-%lx %4s", &from, &to, perms) == 3 && perms[0] == 'r') {
+        ranges.emplace_back(from, to);
+      }
+    }
+    std::fclose(maps);
+  }
+  const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  std::vector<unsigned char> resident;
+  for (const auto& [from, to] : ranges) {
+    const uintptr_t lo = std::max(reinterpret_cast<uintptr_t>(p), from) & ~(page - 1);
+    const uintptr_t hi = std::min(reinterpret_cast<uintptr_t>(end), to);
+    if (lo >= hi) continue;
+    const size_t pages = (hi - lo + page - 1) / page;
+    resident.resize(pages);
+    if (mincore(reinterpret_cast<void*>(lo), hi - lo, resident.data()) != 0) continue;
+    for (size_t i = 0; i < pages;) {
+      if (!(resident[i] & 1)) {
+        ++i;
+        continue;
+      }
+      size_t j = i;
+      while (j < pages && (resident[j] & 1)) ++j;
+      fn(reinterpret_cast<uint8_t*>(lo + i * page), reinterpret_cast<uint8_t*>(std::min(hi, lo + j * page)));
+      i = j;
+    }
+  }
+#else
+  (void)p;
+  (void)end;
+  (void)fn;
+#endif
+}
+
+// Patches every copy of every run in the committed parts of [lo, lo + size) of
+// guest memory; returns the number of runs patched.
+int ge_patch_dam_spike_in(uint8_t* base, uint32_t lo, uint32_t size) {
+  int patched = 0;
+  ge_for_each_readable(base + lo, base + lo + size, [&](uint8_t* p, uint8_t* const region_end) {
+    // Vertex data is 4-byte aligned; each run's first word is rare.
+    for (uint8_t* q = p; q + 72 <= region_end; q += 4) {
+      for (const DamFix& fix : kDamFixes) {
+        if (std::memcmp(q, fix.bytes, 4) != 0 || q + fix.size > region_end) continue;
+        if (std::memcmp(q, fix.bytes, fix.size) != 0) continue;
+        for (size_t t = 0; t < fix.size; t += 72) {
+          std::memcpy(q + t + 24, q + t, 12);
+          std::memcpy(q + t + 48, q + t, 12);
+        }
+        ++patched;
+      }
+    }
+  });
   return patched;
 }
 
@@ -955,26 +1008,16 @@ void ge_apply_train_fix(uint8_t* q, const TrainFix& fix) {
 // Same search as ge_patch_dam_spike_in, for the Train runs.
 int ge_patch_train_gangway_in(uint8_t* base, uint32_t lo, uint32_t size) {
   int patched = 0;
-  uint8_t* p = base + lo;
-  uint8_t* const end = p + size;
-  while (p < end) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(p, &mbi, sizeof(mbi))) break;
-    uint8_t* const region_end = std::min(end, static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize);
-    const bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-                          (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READWRITE));
-    if (readable) {
-      for (uint8_t* q = p; q + 4 * 24 <= region_end; q += 4) {
-        if (q[0] != 0xC6 || q[1] != 0x24) continue;
-        for (const TrainFix& fix : kTrainFixes) {
-          if (q + fix.size > region_end || std::memcmp(q, fix.bytes, fix.size) != 0) continue;
-          ge_apply_train_fix(q, fix);
-          ++patched;
-        }
+  ge_for_each_readable(base + lo, base + lo + size, [&](uint8_t* p, uint8_t* const region_end) {
+    for (uint8_t* q = p; q + 4 * 24 <= region_end; q += 4) {
+      if (q[0] != 0xC6 || q[1] != 0x24) continue;
+      for (const TrainFix& fix : kTrainFixes) {
+        if (q + fix.size > region_end || std::memcmp(q, fix.bytes, fix.size) != 0) continue;
+        ge_apply_train_fix(q, fix);
+        ++patched;
       }
     }
-    p = region_end;
-  }
+  });
   return patched;
 }
 
