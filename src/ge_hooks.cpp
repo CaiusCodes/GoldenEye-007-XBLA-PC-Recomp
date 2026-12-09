@@ -1168,10 +1168,68 @@ void ge_fix_bunker_ring(uint8_t* base) {
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   }
 }
+
+// Aztec (stage 0x1C), remastered graphics (#44): the shuttle's red external
+// tank (new\prop\shuttle\default.bin, 24-byte vertices at file offset 0x888:
+// float3 position, normal, u/v, colour) narrows at the bottom to an octagon of
+// radius 100 (vertices 72-80, y 666.67) and stops there: there is no bottom.
+// The launch cutscene looks up at it from below, into the open tube, whose far
+// inside wall is a back face and isn't drawn, so the wall behind showed through
+// the tank. The ring's vertices move onto the tank's axis (x -1468.49,
+// z 294.70), which closes the bottom with a shallow cone in the tank's own
+// texture. The model is in memory from the level's start, before the ending.
+// (The two boosters' bottoms are open too, but the cutscene never shows them.)
+constexpr uint8_t kShuttleTankRing[9 * 24] = {
+    0xC4, 0xC4, 0x0F, 0x99, 0x44, 0x26, 0xAA, 0xAB, 0x43, 0x93, 0x5A, 0x25, 0x00, 0x09, 0x17, 0x03, 0xF0, 0x01, 0x40, 0x00, 0xFF, 0x00, 0x11, 0x73,
+    0xC4, 0xC0, 0x66, 0x57, 0x44, 0x26, 0xAA, 0xAB, 0x43, 0xB6, 0xB5, 0x1C, 0x0B, 0x39, 0x17, 0x4D, 0x00, 0x00, 0x40, 0x00, 0xFF, 0x00, 0x00, 0x62,
+    0xC4, 0xB7, 0x8F, 0x99, 0x44, 0x26, 0xAA, 0xAB, 0x43, 0xC5, 0x5A, 0x25, 0x0F, 0xD9, 0x14, 0x00, 0x10, 0x00, 0x40, 0x00, 0xFF, 0x00, 0x00, 0x62,
+    0xC4, 0xAE, 0xB8, 0xDB, 0x44, 0x26, 0xAA, 0xAB, 0x43, 0xB6, 0xB5, 0x1C, 0x0B, 0x39, 0x14, 0xB3, 0x20, 0x00, 0x40, 0x00, 0xFF, 0x00, 0x00, 0x62,
+    0xC4, 0xAB, 0x0F, 0x99, 0x44, 0x26, 0xAA, 0xAB, 0x43, 0x93, 0x5A, 0x25, 0x00, 0x09, 0x14, 0xFD, 0x30, 0x00, 0x40, 0x00, 0xFF, 0x00, 0x11, 0x73,
+    0xC4, 0xAE, 0xB8, 0xDB, 0x44, 0x26, 0xAA, 0xAB, 0x43, 0x5F, 0xFE, 0x5A, 0x34, 0xD9, 0x14, 0xB3, 0x40, 0x00, 0x40, 0x00, 0xFF, 0x00, 0x00, 0x51,
+    0xC4, 0xB7, 0x8F, 0x99, 0x44, 0x26, 0xAA, 0xAB, 0x43, 0x42, 0xB4, 0x49, 0x30, 0x39, 0x14, 0x00, 0x50, 0x00, 0x40, 0x00, 0xFF, 0x00, 0x00, 0x2F,
+    0xC4, 0xB7, 0x8F, 0x99, 0x44, 0x26, 0xAA, 0xAB, 0x43, 0x42, 0xB4, 0x49, 0x30, 0x39, 0x14, 0x00, 0xD0, 0x01, 0x40, 0x00, 0xFF, 0x00, 0x00, 0x2F,
+    0xC4, 0xC0, 0x66, 0x57, 0x44, 0x26, 0xAA, 0xAB, 0x43, 0x5F, 0xFE, 0x5A, 0x34, 0xD9, 0x17, 0x4D, 0xE0, 0x01, 0x40, 0x00, 0xFF, 0x00, 0x00, 0x51,
+};
+constexpr uint8_t kShuttleTankAxisX[4] = {0xC4, 0xB7, 0x8F, 0x99};  // -1468.49 (big-endian float)
+constexpr uint8_t kShuttleTankAxisZ[4] = {0x43, 0x93, 0x5A, 0x25};  // 294.70
+
+int ge_patch_shuttle_tank_in(uint8_t* base, uint32_t lo, uint32_t size) {
+  int patched = 0;
+  ge_for_each_readable(base + lo, base + lo + size, [&](uint8_t* p, uint8_t* const region_end) {
+    for (uint8_t* q = p; q + sizeof(kShuttleTankRing) <= region_end; q += 4) {
+      if (q[0] != 0xC4 || q[1] != 0xC4 || std::memcmp(q, kShuttleTankRing, sizeof(kShuttleTankRing)) != 0) continue;
+      for (int v = 0; v < 9; ++v) {
+        std::memcpy(q + 24 * v, kShuttleTankAxisX, 4);
+        std::memcpy(q + 24 * v + 8, kShuttleTankAxisZ, 4);
+      }
+      ++patched;
+    }
+  });
+  return patched;
+}
+
+void ge_fix_shuttle_tank(uint8_t* base) {
+  static uint32_t last_stage = 0;
+  static int found = 0;  // tanks closed since Aztec was entered
+  const uint32_t stage = LD32(base, 0x82423E00u);
+  if (stage != last_stage) {
+    last_stage = stage;
+    found = 0;
+  }
+  if (stage != 0x1Cu || found) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  const int n = ge_patch_shuttle_tank_in(base, 0xA0000000u, 0x20000000u);
+  if (n) {
+    found += n;
+    REXKRNL_INFO("GESHUTTLETANK closed the bottom of {} shuttle tank(s) (#44, search {:.0f} ms)", n,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  }
+}
 }  // namespace
 
 // Started from the per-frame input hook, alongside the mouse thread. Also runs
-// the Train gangway fix (#42) and the Bunker 1 helipad ring fix (#41).
+// the Train gangway fix (#42), the Bunker 1 helipad ring fix (#41) and the
+// Aztec shuttle tank fix (#44).
 void ge_start_dam_spike_fix_once(uint8_t* base) {
   static std::atomic<bool> started{false};
   bool expected = false;
@@ -1182,6 +1240,7 @@ void ge_start_dam_spike_fix_once(uint8_t* base) {
       ge_fix_dam_spike(base);
       ge_fix_train_gangway(base);
       ge_fix_bunker_ring(base);
+      ge_fix_shuttle_tank(base);
     }
   }).detach();
 }
@@ -4099,21 +4158,29 @@ GeTexInfo ge_tex_info(uint8_t* base, uint32_t tex) {
   t.width = (f2 & 0x1FFF) + 1;
   t.height = ((f2 >> 13) & 0x1FFF) + 1;
   const uint32_t phys = f1 & 0xFFFFF000u;
-  t.data = phys >= 0xE0000000u ? phys + ge::E0HostOffset() : 0;  // 0x1000 on Windows, 0 on Linux
+  // 0x1000 on Windows, 0 on Linux. Callers read up to 8 KB from data; an
+  // object that isn't a texture can hold anything, so a base that would run
+  // past the top of guest memory counts as none.
+  const uint64_t data = uint64_t(phys) + ge::E0HostOffset();
+  t.data = phys >= 0xE0000000u && data + 0x2000 <= 0x100000000ull ? uint32_t(data) : 0;
   return t;
 }
-bool ge_is_missing_texture(uint8_t* base, uint32_t tex) {
+// dxt5: also accept the DXT5 copy of the checker (16-byte blocks, colours
+// after the 8 alpha bytes), which Aztec uses once.
+bool ge_is_missing_texture(uint8_t* base, uint32_t tex, bool dxt5 = false) {
   const GeTexInfo t = ge_tex_info(base, tex);
-  if (t.fmt != 18 || t.width != 16 || t.height != 16 || !t.data) return false;  // k_DXT1
+  const bool is_dxt5 = dxt5 && t.fmt == 20;
+  if ((t.fmt != 18 && !is_dxt5) || t.width != 16 || t.height != 16 || !t.data) return false;  // k_DXT1 / k_DXT4_5
   // A small base level sits at an offset in its tile (packed mips), which can
   // be shared with other textures: count checker blocks over the 8 KB tile.
   auto magenta = [](uint16_t c) {  // RGB565 with no green and red = blue
     const int r = c >> 11, g = (c >> 5) & 0x3F, b = c & 0x1F;
     return r > 0 && g <= 2 && std::abs(r - b) <= 2;
   };
+  const uint32_t block = is_dxt5 ? 16 : 8, colours = is_dxt5 ? 8 : 0;
   int checker = 0;
-  for (uint32_t off = 0; off < 0x2000; off += 8) {
-    const uint16_t c0 = LD16(base, t.data + off), c1 = LD16(base, t.data + off + 2);
+  for (uint32_t off = 0; off < 0x2000; off += block) {
+    const uint16_t c0 = LD16(base, t.data + off + colours), c1 = LD16(base, t.data + off + colours + 2);
     if (magenta(c0) && magenta(c1)) ++checker;
   }
   return checker >= 16;  // the 16x16 base level alone is 16 blocks; the tile can hold other data
@@ -4168,8 +4235,73 @@ bool ge_egypt_set_texture(uint8_t* base, PPCRegister& r5) {
   return true;
 }
 
+// Aztec, remastered graphics (#44): Rare's unfinished background left five
+// materials without a texture, so the game binds its missing-texture checker
+// (magenta) for them: the hanging plants over the corridors after the drop
+// (leaves and stems) and the fluorescent lamps in the mural corridors (tube,
+// end caps and one more part). Each placeholder sits at a fixed place in the
+// level's texture table (objects 0x80 apart) next to the ivy leaf texture; it
+// is given a texture of the same level instead. Textures are told apart by
+// ge_tex_hash. Classic mode has neither the plants nor the lamps.
+REXCVAR_DEFINE_BOOL(ge_fix_aztec_textures, true, "Video",
+                    "Aztec: draw the plants and lamps the game left untextured with textures of the level");
+constexpr uint32_t GE_STAGE_AZTEC = 0x1Cu;
+bool ge_aztec_set_texture(uint8_t* base, PPCRegister& r5) {
+  constexpr uint32_t kIvy = 0x948B6696u;  // 512x512 ivy leaves: the anchor and the plants' leaves
+  constexpr uint32_t kRoots = 0x034C2B67u, kGlow = 0xB549D5DCu, kMetal = 0x6437DF5Bu;
+  struct Slot { int offset; uint32_t hash; const char* what; };
+  static constexpr Slot kSlots[] = {{1, kIvy, "plant leaves"},  {7, kRoots, "plant stems"},
+                                    {8, kGlow, "lamp tubes"},  {-17, kMetal, "lamp ends"},
+                                    {9, kMetal, "lamp parts"}};
+  static std::unordered_map<uint32_t, uint32_t> swaps;  // object -> replacement (0 = keep)
+  static uint32_t stage_seen = 0;
+  const uint32_t tex = r5.u32;
+  const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
+  if (stage != stage_seen) {  // a new level: its textures are new objects
+    stage_seen = stage;
+    swaps.clear();
+  }
+  if (stage != GE_STAGE_AZTEC || !REXCVAR_GET(ge_fix_aztec_textures)) return false;
+  auto it = swaps.find(tex);
+  if (it == swaps.end()) {
+    uint32_t to = 0;
+    if (ge_is_missing_texture(base, tex, true)) {
+      auto find = [&](uint32_t from, uint32_t hash) -> uint32_t {  // (not "near": a Windows macro)
+        for (int k = 0; k <= 64; ++k) {
+          for (const int sign : {-1, 1}) {
+            const uint32_t other = from + uint32_t(sign * k) * 0x80u;
+            const GeTexInfo t = ge_tex_info(base, other);
+            if (t.data && (t.fmt == 18 || t.fmt == 20) && t.width <= 1024 && t.height <= 1024 &&
+                ge_tex_hash(base, t) == hash)
+              return other;
+            if (!k) break;
+          }
+        }
+        return 0;
+      };
+      const uint32_t ivy = find(tex, kIvy);
+      const char* what = "unknown";
+      if (ivy) {
+        const int offset = int(int32_t(tex - ivy) / 0x80);
+        for (const Slot& slot : kSlots) {
+          if (slot.offset == offset) {
+            to = slot.hash == kIvy ? ivy : find(ivy, slot.hash);
+            what = slot.what;
+          }
+        }
+      }
+      REXKRNL_INFO("GEAZTEC missing-texture object {:08X} ({}) -> {:08X} (#44)", tex, what, to);
+    }
+    it = swaps.emplace(tex, to).first;
+  }
+  if (!it->second || base[0x82F0DF11u] != 0) return false;  // classic graphics: left alone
+  r5.u64 = it->second;
+  return true;
+}
+
 void ge_jungle_set_texture(PPCRegister& r5) {
   if (r5.u32 && ge_egypt_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
+  if (r5.u32 && ge_aztec_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   // The level's checker objects (it has two) and the leaf each one becomes.
   struct Swap { uint32_t missing, leaf; };
   static Swap swaps[4];
