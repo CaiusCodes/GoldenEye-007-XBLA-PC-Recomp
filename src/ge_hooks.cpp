@@ -1038,10 +1038,140 @@ void ge_fix_train_gangway(uint8_t* base) {
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   }
 }
+
+// Bunker 1 (stage 9), remastered graphics (#41): outside the exit door, the new
+// background leaves a hole round the helipad and fills it with a flat ring of
+// 14 quads (56 vertices of 32 bytes at file offset 0x8DB08 of
+// new\background\bunker\default.bin: float3 position, normal, s16 u/v /256,
+// second u/v, two colours; all at y 850) that lays a ragged snow edge over the
+// tarmac through a mask texture. The ring's first u/v set disagrees from quad
+// to quad (mostly across the ring, some reversed, rotated or squashed), so
+// each quad showed its own slice of the snow edge with straight cuts between
+// them: white wedges over the tarmac. Here v runs from 0 on the outer edge to 1
+// on the inner edge, the way the mask's snow edge runs, and u follows the ring
+// (21 repeats round it), so the snow edge goes evenly round the helipad. The
+// second u/v set (the tarmac) is left alone. The first colour (the snow's
+// shade) also differed between two quads at the same corner, which left
+// straight light and dark steps across the snow near the stairs; each corner
+// now gets the average of its copies, so the shade runs smoothly.
+// The new background also keeps a white, untextured fan of 12 triangles
+// (13 vertices of 20 bytes at 0x7386C: position, normal, colour) lying exactly
+// on the helipad, under the textured helipad drawn from the same corners. The
+// two fought for the same pixels: a grey band of fine lines across the
+// helipad. The fan is collapsed onto its first vertex, so it covers nothing.
+// Classic mode uses the classic background, which has neither run.
+constexpr int16_t kBunkerRingOldUV[56][2] = {
+    {-11, 7},   {17, 240},  {224, 244}, {284, 13},  {-18, 33},  {25, 248},  {217, 252}, {256, 38},
+    {-23, 49},  {17, 244},  {224, 244}, {272, 50},  {-23, 12},  {27, 244},  {237, 241}, {276, 8},
+    {-27, 15},  {17, 236},  {239, 238}, {289, 18},  {-20, 9},   {26, 242},  {240, 239}, {284, 5},
+    {-3, 14},   {14, 243},  {231, 242}, {306, 13},  {-39, 28},  {5, 239},   {83, 256},  {71, 53},
+    {71, 53},   {83, 256},  {225, 227}, {274, 12},  {146, 11},  {154, 227}, {242, 228}, {271, 12},
+    {-55, 10},  {15, 246},  {244, 246}, {271, 9},   {-38, 15},  {20, 239},  {255, 240}, {296, 16},
+    {-17, 23},  {8, 243},   {190, 237}, {242, 15},  {255, 1},   {222, 243}, {3, 247},   {-57, 6}};
+constexpr int16_t kBunkerRingNewUV[56][2] = {
+    {1932, 0},   {1471, 0},   {1471, 256}, {1932, 256}, {2351, 0},   {1932, 0},   {1932, 256}, {2351, 256},
+    {2816, 0},   {2351, 0},   {2351, 256}, {2816, 256}, {3224, 0},   {2816, 0},   {2816, 256}, {3224, 256},
+    {3598, 0},   {3224, 0},   {3224, 256}, {3598, 256}, {4078, 0},   {3598, 0},   {3598, 256}, {4078, 256},
+    {4366, 0},   {4078, 0},   {4078, 256}, {4366, 256}, {4465, 0},   {4366, 0},   {4465, 256}, {4366, 256},
+    {4646, 0},   {4465, 0},   {4465, 256}, {4646, 256}, {4850, 0},   {4646, 0},   {4646, 256}, {4850, 256},
+    {5376, 256}, {5376, 0},   {4850, 0},   {4850, 256}, {580, 0},    {0, 0},      {0, 256},    {580, 256},
+    {965, 0},    {580, 0},    {580, 256},  {965, 256},  {1471, 0},   {965, 0},    {965, 256},  {1471, 256}};
+constexpr uint8_t kBunkerRingFirst[12] = {0x45, 0x42, 0xC9, 0x54, 0x44, 0x54, 0x80, 0x02, 0xC6, 0x3B, 0xC2, 0x99};
+
+// True if the 56 vertices at q are the ring as Rare left it: the first
+// position, every vertex at y 850 (0x44548002 or 0x44548003) and the old u/v set.
+bool ge_is_bunker_ring(const uint8_t* q) {
+  if (std::memcmp(q, kBunkerRingFirst, sizeof(kBunkerRingFirst)) != 0) return false;
+  for (int v = 0; v < 56; ++v) {
+    const uint8_t* const p = q + 32 * v;
+    if (p[4] != 0x44 || p[5] != 0x54 || p[6] != 0x80 || (p[7] & 0xFE) != 0x02) return false;
+    const int16_t u = int16_t((p[16] << 8) | p[17]), w = int16_t((p[18] << 8) | p[19]);
+    if (u != kBunkerRingOldUV[v][0] || w != kBunkerRingOldUV[v][1]) return false;
+  }
+  return true;
+}
+
+constexpr uint8_t kBunkerFan[13 * 20] = {
+    0x44, 0x19, 0x8C, 0x38, 0x44, 0x54, 0x80, 0x01, 0xC6, 0x0A, 0xD8, 0x8D, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xC4, 0x68, 0x85, 0x5A, 0x44, 0x54, 0x80, 0x02, 0xC6, 0x03, 0x6E, 0x99, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xC4, 0x11, 0x05, 0x5A, 0x44, 0x54, 0x80, 0x02, 0xC5, 0xFB, 0x32, 0x88, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xC3, 0x14, 0x6A, 0xC4, 0x44, 0x54, 0x80, 0x02, 0xC5, 0xF6, 0xD2, 0x89, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x44, 0xA5, 0x40, 0x5F, 0x44, 0x54, 0x80, 0x01, 0xC6, 0x03, 0x51, 0x50, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x44, 0x4A, 0xEA, 0x0D, 0x44, 0x54, 0x80, 0x02, 0xC6, 0x0B, 0x57, 0x7E, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x44, 0xE0, 0xDF, 0x98, 0x44, 0x54, 0x80, 0x02, 0xC6, 0x0D, 0xD2, 0x34, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x44, 0xF9, 0x8E, 0x82, 0x44, 0x54, 0x80, 0x02, 0xC6, 0x0E, 0x51, 0x27, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x45, 0x24, 0xFE, 0xA8, 0x44, 0x54, 0x80, 0x02, 0xC6, 0x02, 0x56, 0x99, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x45, 0x41, 0x6E, 0xA8, 0x44, 0x54, 0x80, 0x02, 0xC6, 0x10, 0xBD, 0x44, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x44, 0xEE, 0x1D, 0x50, 0x44, 0x54, 0x80, 0x02, 0xC5, 0xF2, 0x72, 0x88, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x44, 0x32, 0xBA, 0xA4, 0x44, 0x54, 0x80, 0x02, 0xC5, 0xEC, 0x3F, 0xDD, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x40, 0x4F, 0xF9, 0xA4, 0x44, 0x54, 0x80, 0x02, 0xC5, 0xF0, 0x9F, 0xDE, 0x00, 0x07, 0xFC, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+};
+
+void ge_apply_bunker_ring_fix(uint8_t* q) {
+  for (int v = 0; v < 56; ++v) {
+    uint8_t* const uv = q + 32 * v + 16;
+    for (int c = 0; c < 2; ++c) {
+      const uint16_t s = uint16_t(kBunkerRingNewUV[v][c]);
+      uv[2 * c] = uint8_t(s >> 8);
+      uv[2 * c + 1] = uint8_t(s);
+    }
+  }
+  // Snow shade (first colour, A B G R at +24): one value per corner.
+  for (int v = 0; v < 56; ++v) {
+    int same[4], n = 0;
+    for (int w = 0; w < 56 && n < 4; ++w) {
+      if (std::memcmp(q + 32 * v, q + 32 * w, 12) == 0) same[n++] = w;
+    }
+    if (same[0] != v || n < 2) continue;  // done from the corner's first copy
+    for (int c = 1; c < 4; ++c) {
+      int sum = 0;
+      for (int i = 0; i < n; ++i) sum += q[32 * same[i] + 24 + c];
+      const uint8_t avg = uint8_t((sum + n / 2) / n);
+      for (int i = 0; i < n; ++i) q[32 * same[i] + 24 + c] = avg;
+    }
+  }
+}
+
+// Returns the rings fixed and adds the fans collapsed to *fans.
+int ge_patch_bunker_ring_in(uint8_t* base, uint32_t lo, uint32_t size, int* fans) {
+  int patched = 0;
+  ge_for_each_readable(base + lo, base + lo + size, [&](uint8_t* p, uint8_t* const region_end) {
+    for (uint8_t* q = p; q + sizeof(kBunkerFan) <= region_end; q += 4) {
+      if (q[0] == 0x45 && q[1] == 0x42 && q + 56 * 32 <= region_end && ge_is_bunker_ring(q)) {
+        ge_apply_bunker_ring_fix(q);
+        ++patched;
+      } else if (q[0] == 0x44 && q[1] == 0x19 && std::memcmp(q, kBunkerFan, sizeof(kBunkerFan)) == 0) {
+        for (int v = 1; v < 13; ++v) std::memcpy(q + 20 * v, q, 12);
+        ++*fans;
+      }
+    }
+  });
+  return patched;
+}
+
+void ge_fix_bunker_ring(uint8_t* base) {
+  static uint32_t last_stage = 0;
+  static int rings = 0, fans = 0;  // fixed since Bunker 1 was entered
+  const uint32_t stage = LD32(base, 0x82423E00u);
+  if (stage != last_stage) {
+    last_stage = stage;
+    rings = fans = 0;
+  }
+  if (stage != 9u || (rings && fans)) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  int new_fans = 0;
+  const int n = ge_patch_bunker_ring_in(base, 0xA0000000u, 0x20000000u, &new_fans);
+  if (n || new_fans) {
+    rings += n;
+    fans += new_fans;
+    REXKRNL_INFO("GEBUNKERRING fixed {} helipad snow ring(s) and {} helipad fan(s) (#41, search {:.0f} ms)", n, new_fans,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  }
+}
 }  // namespace
 
 // Started from the per-frame input hook, alongside the mouse thread. Also runs
-// the Train gangway fix (#42).
+// the Train gangway fix (#42) and the Bunker 1 helipad ring fix (#41).
 void ge_start_dam_spike_fix_once(uint8_t* base) {
   static std::atomic<bool> started{false};
   bool expected = false;
@@ -1051,6 +1181,7 @@ void ge_start_dam_spike_fix_once(uint8_t* base) {
       std::this_thread::sleep_for(std::chrono::seconds(2));
       ge_fix_dam_spike(base);
       ge_fix_train_gangway(base);
+      ge_fix_bunker_ring(base);
     }
   }).detach();
 }
