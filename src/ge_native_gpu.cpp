@@ -4565,6 +4565,8 @@ void record_recipe(const PipeRecipe& r, uint32_t stage) {
 void lower_thread_priority() {
 #if defined(_WIN32)
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__APPLE__)
+  // macOS has no gettid() and no per-thread nice; leave the thread as-is.
 #else
   setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 5);  // a per-thread nice on Linux
 #endif

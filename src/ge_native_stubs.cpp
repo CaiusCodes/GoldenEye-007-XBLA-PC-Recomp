@@ -129,6 +129,19 @@ int NativeAnisotropy() { return -1; }
 // No native renderer here; not running under Wine (ge_native_gpu.cpp on Windows / Linux).
 bool RunningUnderWine() { return false; }
 bool NativeUsesVulkan() { return false; }
+// No native renderer here, so it shows no pictures and never interpolates
+// above 60 fps; the screen rate is the primary display's (SDL), the same
+// display the game opens on outside Windows. (ge_native_gpu.cpp defines
+// these on Windows / Linux, where the native renderer is built.)
+uint64_t NativePicturesShown() { return 0; }
+bool NativeFrameRateOn() { return false; }
+double NativeDisplayRefreshHz() {
+  const SDL_DisplayMode* mode = StartupMode();
+  if (!mode) return 0.0;
+  if (mode->refresh_rate_numerator > 0 && mode->refresh_rate_denominator > 0)
+    return double(mode->refresh_rate_numerator) / double(mode->refresh_rate_denominator);
+  return mode->refresh_rate;
+}
 #endif
 
 }  // namespace ge

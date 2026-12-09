@@ -120,7 +120,13 @@ bool file_exists(const std::wstring& path) {
   std::error_code ec;
   return std::filesystem::exists(host_path(path), ec);
 }
-void lower_priority() { setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 5); }  // a per-thread nice on Linux
+void lower_priority() {
+#if defined(__APPLE__)
+  // macOS has no gettid() and no per-thread nice; leave the thread as-is.
+#else
+  setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 5);  // a per-thread nice on Linux
+#endif
+}
 #endif
 
 std::atomic<bool> g_spirv{false};
