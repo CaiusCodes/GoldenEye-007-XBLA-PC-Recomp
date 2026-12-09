@@ -46,6 +46,14 @@
 # watch-volume save continuations (CE enters the save routine past its clamp)
 0x82184E18 = { name = "ge_cont_82184E18" }
 0x82184E48 = { name = "ge_cont_82184E48" }
+# Vibration option (ge_pad_vibration): zero the motor speeds the XInputSetState
+# wrapper sub_824082F8 is about to pass to XamInputSetState.
+[[midasm_hook]]
+address = 0x824083A4
+name = "ge_pad_vibration_gate"
+registers = ["r1"]
+after_instruction = false
+
 [[midasm_hook]]
 address = 0x82198C94
 name = "ge_dbg_now"

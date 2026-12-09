@@ -2115,6 +2115,28 @@ REXCVAR_DEFINE_DOUBLE(ge_aim_turn_distance, 0.4, "Input",
 // ge_gun_sway_target).
 REXCVAR_DEFINE_BOOL(ge_gun_sway, true, "Input",
                     "Weapon sway: turning drifts the gun and where shots go (off = always centred)");
+// Vibration (Gamepad Look page). The game sends every pad's motor speeds each
+// frame through one XInputSetState wrapper (sub_824082F8, called from the pad
+// loop in sub_823B2548), so zeroing the speeds just before its
+// XamInputSetState call stops rumble for every pad and every input driver
+// (XInput, SDL on Linux/Steam Deck); a pad that is rumbling stops on the next
+// frame when the option is turned off.
+REXCVAR_DEFINE_BOOL(ge_pad_vibration, true, "Input", "Controller vibration (rumble)");
+// Vibration off (ge_pad_vibration): sub_824082F8 builds the XINPUT_VIBRATION
+// at sp+80 (left motor u16, right motor u16) and passes it as r5 to
+// XamInputSetState at 0x824083A4. Zero it there.
+void ge_pad_vibration_gate(PPCRegister& r1) {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  const uint32_t speeds = LD32(base, r1.u32 + 80);
+  if (!speeds) return;
+  static std::atomic<int> logged{0};  // bit 0 = passed once, bit 1 = blocked once
+  const bool on = REXCVAR_GET(ge_pad_vibration);
+  const int bit = on ? 1 : 2;
+  if (!(logged.fetch_or(bit) & bit))
+    REXLOG_INFO("[vibration] game asked for rumble {:04X}/{:04X}: {}", speeds >> 16, speeds & 0xFFFF,
+                on ? "sent to the pad" : "dropped (Vibration off)");
+  if (!on) ST32(base, r1.u32 + 80, 0);
+}
 
 REXCVAR_DEFINE_DOUBLE(ge_mouse_sens, 1.0, "Input", "Mouse look sensitivity").range(0.05, 20.0);
 REXCVAR_DEFINE_INT32(ge_window_width, 1280, "Video", "Window width in windowed mode");

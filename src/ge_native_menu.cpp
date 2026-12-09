@@ -715,6 +715,8 @@ std::vector<Row> BuildPage(Page page) {
       AddSlider(rows, "Deadzone:", "ge_pad_deadzone", 0.0f, 0.5f, 0.01f);
       AddSlider(rows, "Outer Deadzone:", "ge_pad_outer_deadzone", 0.0f, 0.3f, 0.01f);
       rows.push_back(Row{RowKind::Toggle, "Weapon Sway:", "ge_gun_sway"});  // = Keyboard & Mouse's
+      // Rumble for every pad (ge_hooks.cpp, ge_pad_vibration_gate).
+      rows.push_back(Row{RowKind::Toggle, "Vibration:", "ge_pad_vibration"});
       AddAction(rows, "Done", [] { g_leave_page = true; });
       break;
     }
