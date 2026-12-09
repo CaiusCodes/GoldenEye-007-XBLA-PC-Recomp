@@ -285,10 +285,23 @@ inline void GetLocalTime(SYSTEMTIME* st) {
 
 // Sleeps until `us` microseconds from now on the monotonic clock (the native
 // renderer's high-resolution waitable timers on Windows).
-// clock_nanosleep/TIMER_ABSTIME are Linux-only, so this uses sleep_until,
-// which is portable (Linux and macOS) and waits on the same steady clock.
+// Linux keeps the absolute clock_nanosleep the frame pacing was tuned with;
+// elsewhere (macOS, no TIMER_ABSTIME) sleep_until on the same steady clock.
 inline void PreciseSleepMicroseconds(uint64_t us) {
+#if defined(__linux__)
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  ts.tv_sec += static_cast<time_t>(us / 1000000);
+  ts.tv_nsec += static_cast<long>((us % 1000000) * 1000);
+  if (ts.tv_nsec >= 1000000000L) {
+    ts.tv_nsec -= 1000000000L;
+    ++ts.tv_sec;
+  }
+  while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
+  }
+#else
   std::this_thread::sleep_until(std::chrono::steady_clock::now() + std::chrono::microseconds(us));
+#endif
 }
 
 #endif  // _WIN32
