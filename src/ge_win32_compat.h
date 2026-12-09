@@ -35,6 +35,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>  // _NSGetExecutablePath: macOS has no /proc/self/exe
+#include <pthread.h>     // pthread_threadid_np: macOS has no gettid()
+#endif
+
 #include <rex/ui/sdl_virtual_key.h>
 #include <rex/ui/virtual_key.h>
 
@@ -230,9 +235,18 @@ inline std::filesystem::path HostPath(const wchar_t* path) {
 
 // The running executable's path (the module handle is ignored: always the exe).
 inline DWORD GetModuleFileNameW(void*, wchar_t* out, DWORD size) {
+  if (!size) return 0;
+#if defined(__APPLE__)
+  // macOS has no /proc/self/exe; _NSGetExecutablePath is the equivalent.
+  char buf[4096];
+  uint32_t bufsize = sizeof(buf);
+  if (_NSGetExecutablePath(buf, &bufsize) != 0) return 0;
+  const std::string narrow(buf);
+  const std::wstring p(narrow.begin(), narrow.end());
+#else
   std::error_code ec;
   const std::wstring p = std::filesystem::read_symlink("/proc/self/exe", ec).wstring();
-  if (!size) return 0;
+#endif
   const DWORD n = static_cast<DWORD>(std::min<size_t>(p.size(), size - 1));
   std::wmemcpy(out, p.data(), n);
   out[n] = L'\0';
@@ -245,7 +259,16 @@ inline BOOL CreateDirectoryW(const wchar_t* path, void*) {
 inline FILE* _wfopen(const wchar_t* path, const wchar_t* mode) {
   return _wfopen(ge::compat::HostPath(path).c_str(), mode);
 }
-inline DWORD GetCurrentThreadId() { return static_cast<DWORD>(gettid()); }
+inline DWORD GetCurrentThreadId() {
+#if defined(__APPLE__)
+  // gettid() is Linux-only; pthread_threadid_np is the macOS equivalent.
+  uint64_t tid = 0;
+  pthread_threadid_np(nullptr, &tid);
+  return static_cast<DWORD>(tid);
+#else
+  return static_cast<DWORD>(gettid());
+#endif
+}
 
 struct SYSTEMTIME {
   uint16_t wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
@@ -262,17 +285,10 @@ inline void GetLocalTime(SYSTEMTIME* st) {
 
 // Sleeps until `us` microseconds from now on the monotonic clock (the native
 // renderer's high-resolution waitable timers on Windows).
+// clock_nanosleep/TIMER_ABSTIME are Linux-only, so this uses sleep_until,
+// which is portable (Linux and macOS) and waits on the same steady clock.
 inline void PreciseSleepMicroseconds(uint64_t us) {
-  timespec ts{};
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  ts.tv_sec += static_cast<time_t>(us / 1000000);
-  ts.tv_nsec += static_cast<long>((us % 1000000) * 1000);
-  if (ts.tv_nsec >= 1000000000L) {
-    ts.tv_nsec -= 1000000000L;
-    ++ts.tv_sec;
-  }
-  while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
-  }
+  std::this_thread::sleep_until(std::chrono::steady_clock::now() + std::chrono::microseconds(us));
 }
 
 #endif  // _WIN32
