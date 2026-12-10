@@ -86,7 +86,8 @@ Help & Options on the main menu holds the PC settings:
                      letting go, and a small deadzone of your choosing.
                      Also response (linear, smooth, fine centre), look
                      speed, up/down speed, precise aim speed, deadzone and
-                     outer deadzone, Weapon Sway (below). Works for every
+                     outer deadzone, Weapon Sway (below), Vibration
+                     (controller rumble on or off). Works for every
                      pad in split-screen; up/down inversion stays each
                      player's Look Up/Down option. Control styles that
                      look up/down with the move stick keep the original
