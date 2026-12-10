@@ -853,6 +853,11 @@ struct InterpDraw {
   uint64_t push[3] = {};      // Vulkan: the draw's push constants (vertex, pixel, shared constant addresses)
   float step = -1;            // its largest translation change from its partner (interp_pair_frame), which
                               // the next frame's jump test compares with; -1: not paired (not known)
+  // How its first kMatchFloats constants changed since its partner (interp_pair_frame): the next
+  // frame's pairing looks for it where this change would take it (interp_distance). vn = 0: not known.
+  static constexpr uint32_t kMatchFloats = 36;
+  float v[kMatchFloats];
+  uint32_t vn = 0;
 };
 struct Interp {
   bool on = false;                     // this frame is being recorded for it (ge_frame_rate above 60)
@@ -929,6 +934,7 @@ struct Interp {
   uint64_t trimmed = 0;                // pictures left out to stay within it
   // Statistics (every 600 frames).
   uint64_t frames = 0, shown = 0, cuts = 0, bad = 0, draws = 0, paired = 0, blended = 0, jumped = 0;
+  uint64_t match_order = 0, match_nearest = 0;  // same-count key groups paired in draw order / by nearest
   double replay_ms = 0;
 } g_interp;
 // Per frame slot and in-between picture (Dam: ~550 draws, well under 1 MB; the most used is logged).
@@ -5525,13 +5531,17 @@ uint64_t interp_key(const InterpDraw& d) {
 }
 
 // How far apart two draws' constants are: the first 9 registers, whose matrices' translations
-// dominate. For draws that share a key.
+// dominate. For draws that share a key. The last frame's draw is first moved on by its own last
+// change (InterpDraw::v), so a steady turn doesn't count: while the camera turns, a far object's
+// constants change more in a frame than the gap to the next one of its kind (Surface 1's trees),
+// and without this it would pair with its neighbour and slide between the two in the pictures.
 float interp_distance(const InterpDraw& a, const InterpDraw& b) {
   if (a.c.size() != b.c.size()) return std::numeric_limits<float>::infinity();
-  const size_t n = std::min<size_t>(a.c.size(), 36);
+  const size_t n = std::min<size_t>(a.c.size(), InterpDraw::kMatchFloats);
+  const bool moving = a.vn == n;
   float d2 = 0;
   for (size_t j = 0; j < n; ++j) {
-    const float d = b.c[j] - a.c[j];
+    const float d = b.c[j] - (moving ? a.c[j] + a.v[j] : a.c[j]);
     if (std::isfinite(d)) d2 += d * d;
   }
   return d2;
@@ -5541,8 +5551,9 @@ float interp_distance(const InterpDraw& a, const InterpDraw& b) {
 // pairs with the last frame's only one; when several draws share a key (one guard type, pickups,
 // glass), they pair by the nearest constants (greedy: the closest pairs first), not by draw order -
 // one of them culled or added earlier in the order would otherwise shift every later one onto
-// another's partner and blend two guards into a ghost between them. (Over 64 x 64 draws in a key:
-// draw order.) Reused buffers: no allocation a frame.
+// another's partner and blend two guards into a ghost between them. With as many as the last frame
+// they pair in draw order unless that is far worse than the nearest pairs (see below). (Over 64 x 64
+// draws in a key: draw order.) Reused buffers: no allocation a frame.
 void interp_match(std::vector<uint32_t>& partner) {
   Interp& I = g_interp;
   static std::vector<std::pair<uint64_t, uint32_t>> pk, ck;  // (key, index), sorted
@@ -5575,12 +5586,32 @@ void interp_match(std::vector<uint32_t>& partner) {
           cand.emplace_back(interp_distance(I.prev[pk[a].second], I.cur[ck[b].second]), pk[a].second, ck[b].second);
       std::sort(cand.begin(), cand.end());
       size_t left = std::min(nc, np);
+      double greedy_cost = 0;
       for (const auto& [d, ai, bi] : cand) {
         if (!left) break;
         if (taken[ai] || partner[bi] != UINT32_MAX || !std::isfinite(d)) continue;
         taken[ai] = 1;
         partner[bi] = ai;
+        greedy_cost += d;
         --left;
+      }
+      // As many as the last frame: the game usually drew them in the same order (its object list), so
+      // pair in order unless that costs far more than the nearest pairs - one culled and another added
+      // in the same frame. Nearest pairs alone can cross two neighbours when a turn moves them more
+      // than their gap and the turn's change isn't known yet (its first frame).
+      if (nc == np) {
+        double order_cost = 0;
+        for (size_t j = 0; j < nc && std::isfinite(order_cost); ++j)
+          order_cost += interp_distance(I.prev[pk[p + j].second], I.cur[ck[c + j].second]);
+        if (std::isfinite(order_cost) && order_cost <= 4.0 * greedy_cost + 1.0) {
+          for (size_t j = 0; j < nc; ++j) {
+            partner[ck[c + j].second] = pk[p + j].second;
+            taken[pk[p + j].second] = 1;
+          }
+          ++I.match_order;
+        } else {
+          ++I.match_nearest;
+        }
       }
     }
     c = c_end;
@@ -5665,6 +5696,12 @@ bool interp_pair_frame() {
                    "(step {:.1f}, last {:.1f}, translation {:.1f})", i, b.vs, b.ps, b.prim, b.count, b.tex0,
                    b.up ? " UP" : "", ai, regs, jump ? " JUMP" : differs ? " blended" : " same", step, a.step, reach);
     if (jump) { ++jumped; continue; }
+    // Its change, for the next frame's pairing (interp_distance; a jump leaves it unknown).
+    b.vn = uint32_t(std::min<size_t>(b.c.size(), InterpDraw::kMatchFloats));
+    for (uint32_t j = 0; j < b.vn; ++j) {
+      const float d = b.c[j] - a.c[j];
+      b.v[j] = std::isfinite(d) ? d : 0.0f;
+    }
     if (differs) I.pairs.emplace_back(i, ai);
   }
   I.draws += I.cur.size();
@@ -5680,9 +5717,10 @@ bool interp_pair_frame() {
   if (cut) I.last_cut = g.frames;
   if (REXCVAR_GET(gpu_native_interp_debug) == 3)
     REXKRNL_INFO("GENATIVE interp frame {}: {} draws ({} not UP), {} paired, {} jumped ({} turned, {} far, {} sudden), "
-                 "{} blended; largest row change {:.3f}, step {:.1f} ({:.1f} blended){}", g.frames + 1, I.cur.size(),
-                 solid, paired, jumped, jumped_turn, jumped_far, jumped_sudden, I.pairs.size(), max_turn, max_move,
-                 max_kept, cut ? ": CUT" : "");
+                 "{} blended; largest row change {:.3f}, step {:.1f} ({:.1f} blended); groups paired in order {}, "
+                 "by nearest {} (so far){}", g.frames + 1, I.cur.size(), solid, paired, jumped, jumped_turn, jumped_far,
+                 jumped_sudden, I.pairs.size(), max_turn, max_move, max_kept, I.match_order, I.match_nearest,
+                 cut ? ": CUT" : "");
   if (cut) {
     ++I.cuts;
     return false;
