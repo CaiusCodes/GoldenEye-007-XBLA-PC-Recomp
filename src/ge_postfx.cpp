@@ -215,7 +215,7 @@ bool BackdropBars::WantsContinuousRedraw() const { return MatchStarting(); }
 bool MatchStarting();  // ge_hooks.cpp: the lobby's match is loading
 uint32_t GuestPresentCount();  // ge_hooks.cpp: frames the game has presented
 void GuestFrameTimes(double window_ms, std::vector<double>& out);  // ge_hooks.cpp
-uint64_t NativePicturesShown();  // ge_native_gpu.cpp: pictures sent to the screen so far
+uint64_t NativePicturesShown();  // ge_native_gpu.cpp: new pictures sent to the screen so far (repeats left out)
 bool NativeFrameRateOn();        // ge_native_gpu.cpp: Frame Rate above 60 now
 bool CenterDotVisible();  // ge_hooks.cpp: Show Crosshair is on and Bond is in control
 

@@ -898,7 +898,8 @@ struct Interp {
   double replay_gpu_ms = 1.0, real_gpu_ms = 1.0;
   uint32_t timed[kFrames] = {};  // pictures timed in that slot's last use
   // This frame's pictures (present_frame): time, blend amount (1 = the real frame), shared frame.
-  struct Picture { double at; float alpha; uint32_t k; bool real; uint32_t sub = 0; };
+  // (repeat: the frame's real picture again, after its first showing; not counted by Show FPS)
+  struct Picture { double at; float alpha; uint32_t k; bool real; uint32_t sub = 0; bool repeat = false; };
   // Statistics for the Frame Rate line (every 600 frames).
   uint64_t pics_made = 0, pics_skipped_late = 0, pics_trimmed = 0;
   double latency_sum = 0;
@@ -930,6 +931,10 @@ struct Interp {
   // game's frame limiter wait) plus the in-between pictures' replays (CPU, measured per picture) must
   // leave room in the 16.7 ms.
   double swap_arrive_ms = 0, present_end_ms = 0, work_ms = 0, per_sub_ms = 1.0;
+  // ... and its running average (the game thread's usual work), and whether this frame came a little
+  // late (20 ms to 2.5 frames after the last: interp_hold).
+  double work_avg_ms = 0;
+  bool late = false;
   std::atomic<double> limiter_wait_ms{0};  // the frame limiter's wait this frame (ge_native_frame_wait)
   uint64_t trimmed = 0;                // pictures left out to stay within it
   // Statistics (every 600 frames).
@@ -943,9 +948,15 @@ uint64_t g_interp_consts_most = 0;
 
 double now_ms();
 void precise_wait_until(double target_ms);
-// Pictures that went to the screen (Show FPS: with Frame Rate above 60, more than the game's frames).
+// Pictures that went to the screen (with Frame Rate above 60, more than the game's frames), and of
+// those the different ones (Show FPS): a frame without in-between pictures is presented again on its
+// window's other times (gpu_native_interp_keep_cadence), and those repeats show nothing new.
 std::atomic<uint64_t> g_pictures{0};
-void note_picture() { g_pictures.fetch_add(1, std::memory_order_relaxed); }
+std::atomic<uint64_t> g_pictures_new{0};
+void note_picture(bool repeat = false) {
+  g_pictures.fetch_add(1, std::memory_order_relaxed);
+  if (!repeat) g_pictures_new.fetch_add(1, std::memory_order_relaxed);
+}
 
 #if GE_NATIVE_D3D12
 // Presents at set moments on a thread of its own while Frame Rate is above 60 (all of them:
@@ -954,7 +965,7 @@ void note_picture() { g_pictures.fetch_add(1, std::memory_order_relaxed); }
 // its own pacing thread shows at most one a guest vblank.
 void present_to_presenter(uint32_t k);
 struct PresentQueue {
-  struct Item { double at; uint32_t k; };
+  struct Item { double at; uint32_t k; bool repeat = false; };
   std::mutex mutex;
   std::condition_variable cv;
   std::deque<Item> items;
@@ -999,7 +1010,7 @@ void present_thread_main() {
       if (g.out.ready && g.out.ready->GetCompletedValue() < g.out.tex_ready[it.k])
         g_pq.gpu_late.fetch_add(1, std::memory_order_relaxed);
       present_to_presenter(it.k);
-      note_picture();
+      note_picture(it.repeat);
     }
     {
       std::lock_guard<std::mutex> lock(g_pq.mutex);
@@ -1037,14 +1048,14 @@ void present_thread_main() {
     g_pq.cv.notify_all();
   }
 }
-void present_at(double at, uint32_t k) {
+void present_at(double at, uint32_t k, bool repeat = false) {
   {
     std::lock_guard<std::mutex> lock(g_pq.mutex);
     if (!g_pq.started) {
       g_pq.started = true;
       std::thread(present_thread_main).detach();
     }
-    g_pq.items.push_back({at, k});
+    g_pq.items.push_back({at, k, repeat});
     ++g_pq.in_use[k];
   }
   g_pq.cv.notify_all();
@@ -6129,7 +6140,12 @@ uint32_t interp_schedule(double moment, bool blend, uint32_t replays, Interp::Pi
       end = moment + P * (n - 1) / n + I.lead_ms;
       const double start = joined && I.window_end > 0 && end - I.window_end > P * 0.4 && end - I.window_end < P * 3.0
                                ? I.window_end : end - P;
-      for (uint32_t i = 1; i < n; ++i) slots[count++] = {start + (end - start) * i / n, float(i) / float(n)};
+      // Fewer in-between pictures than asked (the CPU / GPU budget): the ones made are spread evenly
+      // over the frame's window (3 a frame at 240 is an even 180, not pictures at 1/4 and 3/4 and the
+      // real one: 4, 8 and 4 ms apart, a judder).
+      // (None at all: the window's times stay, for keep_cadence below.)
+      const uint32_t m = blend && replays > 0 ? std::clamp(replays + 1, 2u, n) : n;
+      for (uint32_t i = 1; i < m; ++i) slots[count++] = {start + (end - start) * i / m, float(i) / float(m)};
       latency = end - moment;
       break;
     }
@@ -6208,6 +6224,9 @@ uint32_t interp_schedule(double moment, bool blend, uint32_t replays, Interp::Pi
     end = I.mode == Interp::kEven ? std::max(now + 0.3, I.window_end + 0.5)
                                   : grid_at_or_after(std::max(now + 0.3, I.window_end + I.step_ms * 0.5));
   if (end >= 0) pics[n++] = {end, 1.0f, 0, true};
+  // The frame's real picture shown again (keep_cadence) is a repeat: Show FPS counts only new pictures.
+  for (uint32_t i = 0, seen = 0; i < n; ++i)
+    if (pics[i].real) pics[i].repeat = seen++ > 0;
   I.window_end = pics[n - 1].at;
   // (Never before a picture already queued: the present thread shows them in order.)
   for (uint32_t i = 0; i < n; ++i) {
@@ -6259,12 +6278,14 @@ void interp_adapt() {
     const double P = 1000.0 / game_rate_hz();
     const uint32_t most = g.out.vk ? 4u : uint32_t(std::clamp(REXCVAR_GET(gpu_native_interp_max_pictures), 2, int(Interp::kSubMax)));
     if (++I.adapt_frames >= 60) {
-      if (I.adapt_bad > 2 && I.unlimited_n > 2) {
+      // (More than 6 frames in the 60 with trouble: a few trims from a busy moment on the PC no longer
+      // drop it a step at once, which showed as 120 for a few seconds, then back up.)
+      if (I.adapt_bad > 6 && I.unlimited_n > 2) {
         --I.unlimited_n;
         I.adapt_good = 0;
       } else if (I.adapt_bad == 0 && ++I.adapt_good >= 2 && I.unlimited_n < most &&
                  I.real_gpu_ms + I.replay_gpu_ms * I.unlimited_n < P * 0.7 &&
-                 I.work_ms + I.pair_ms + I.per_sub_ms * I.unlimited_n < 9.0) {
+                 I.work_avg_ms + I.pair_ms + I.per_sub_ms * I.unlimited_n < 9.0) {
         ++I.unlimited_n;
         I.adapt_good = 0;
       } else if (I.adapt_bad) {
@@ -6340,19 +6361,22 @@ void interp_frame_done(bool hidden) {
                                  : std::string()));
     {  // pictures made and shown, and their timing
       static double last_t = 0;
-      static uint64_t last_pics = 0;
+      static uint64_t last_pics = 0, last_new = 0;
       const double t = now_ms();
       const uint64_t pics = g_pictures.load(std::memory_order_relaxed);
+      const uint64_t fresh = g_pictures_new.load(std::memory_order_relaxed);
 #if GE_NATIVE_D3D12
       const uint64_t dropped = g_pq.dropped;
 #else
       const uint64_t dropped = 0;
 #endif
       if (last_t > 0)
-        REXKRNL_INFO("GENATIVE frame rate: {:.1f} pictures a second shown ({:.1f} game frames), {} blended made, {} "
+        REXKRNL_INFO("GENATIVE frame rate: {:.1f} pictures a second shown, {:.1f} of them new (Show FPS; {:.1f} game "
+                     "frames), {} blended made, {} "
                      "not made (due already: {}, over the budget: {}), lead {:.2f} ms, game shown {:.2f} ms after "
                      "its moment on average; GPU {:.2f} ms a frame + {:.2f} a blended picture{}",
-                     (pics - last_pics) * 1000.0 / (t - last_t), 600 * 1000.0 / (t - last_t), I.pics_made,
+                     (pics - last_pics) * 1000.0 / (t - last_t), (fresh - last_new) * 1000.0 / (t - last_t),
+                     600 * 1000.0 / (t - last_t), I.pics_made,
                      I.pics_skipped_late + I.pics_trimmed, I.pics_skipped_late, I.pics_trimmed, I.lead_ms,
                      I.latency_sum / 600.0, I.real_gpu_ms, I.replay_gpu_ms,
                      REXCVAR_GET(ge_frame_rate) == 0 ? fmt::format(", Unlimited at {} a frame", I.unlimited_n)
@@ -6360,6 +6384,7 @@ void interp_frame_done(bool hidden) {
       (void)dropped;
       last_t = t;
       last_pics = pics;
+      last_new = fresh;
       I.pics_made = I.pics_skipped_late = I.pics_trimmed = 0;
       I.latency_sum = 0;
     }
@@ -6376,7 +6401,8 @@ void interp_frame_done(bool hidden) {
 uint32_t interp_budget_subs() {
   Interp& I = g_interp;
   uint32_t subs = I.subs;
-  while (subs > 0 && I.work_ms + I.pair_ms + I.per_sub_ms * subs > 11.0) --subs;
+  // (A late frame's own work includes the time the PC held the game thread up: its usual work counts.)
+  while (subs > 0 && (I.late ? I.work_avg_ms : I.work_ms) + I.pair_ms + I.per_sub_ms * subs > 11.0) --subs;
   const double P = 1000.0 / game_rate_hz();
   while (subs > 1 && I.real_gpu_ms + I.replay_gpu_ms * subs > P * 0.85) --subs;
   if (subs < I.subs) {
@@ -6387,9 +6413,16 @@ uint32_t interp_budget_subs() {
 }
 
 // Whether this frame's blended pictures are left out: the first 2 s of a stage (loading: shaders,
-// textures), a frame that came late (over 20 ms after the last one: the game catches up a late frame
-// with a bigger step, as it does at any setting; Frame Smoothing must never be the cause), the game
-// paused (nothing moves), split-screen, or the GPU still busy with the last frame's pictures.
+// textures), a frame that came very late (over 2.5 frames after the last one: a real hitch, whose
+// window isn't joined to the last), the game paused (nothing moves), split-screen, or the GPU still
+// busy with the last frame's pictures.
+// A frame a little late (20 ms to 2.5 frames: the PC busy with something else for a moment) is
+// blended over its longer window while the game thread usually has plenty of room (its average work
+// plus the pictures under 8 ms of the 16.7). Until 0.9.8c every frame over 20 ms was held, so on a
+// busy PC a frame in ten or so showed a 60 fps step (a stutter) while the real frame was repeated in
+// its slots and Show FPS read the full rate. Short of CPU all the time, late frames are still held:
+// their pictures would make the game thread later still (blending every late frame slowed the game
+// to 52-54 fps with the CPU loaded; this way it stayed at 59-60, as before).
 bool interp_hold() {
   Interp& I = g_interp;
   const double now = now_ms();
@@ -6397,6 +6430,7 @@ bool interp_hold() {
   const double limiter = I.limiter_wait_ms.exchange(0.0, std::memory_order_relaxed);
   I.work_ms = I.present_end_ms > 0 && I.swap_arrive_ms > I.present_end_ms
                   ? std::max(0.0, I.swap_arrive_ms - I.present_end_ms - limiter) : 0;
+  if (I.work_ms > 0) I.work_avg_ms += (std::min(I.work_ms, 50.0) - I.work_avg_ms) * 0.1;
   I.last_frame_ms = now;
   static uint32_t stage_seen = ~0u;
   static uint64_t stage_frame = 0;
@@ -6405,7 +6439,9 @@ bool interp_hold() {
     stage_seen = stage;
     stage_frame = g.frames;
   }
-  const bool hold = g.frames - stage_frame < 120 || I.frame_interval_ms > 20.0;
+  I.late = I.frame_interval_ms > 20.0;
+  const bool hold = g.frames - stage_frame < 120 || I.frame_interval_ms > 2.5 * 1000.0 / game_rate_hz() ||
+                    (I.late && I.work_avg_ms + I.pair_ms + I.per_sub_ms * I.subs > 8.0);
   if (hold) { ++I.held; return true; }
   // Paused in a level (the watch, the pause menu): the game's clock (the N64's g_ClockTimer,
   // HIGHFPS-NOTES.md) is 0, nothing moves. (The front end, stage 90, runs no level clock.)
@@ -6736,7 +6772,7 @@ void present_frame() {
         const Interp::Picture& pic = pics[i];
         if (pic.k == UINT32_MAX || (pic.real && !show_real)) continue;
         present_to_presenter_vk(pic.k, pic.real ? nullptr : g_interp.fences[g.slot][pic.sub].get(), std::max(pic.at, 1.0));
-        note_picture();
+        note_picture(pic.repeat);
       }
     } else if (g.out.vk) {
       present_to_presenter_vk(vk_frame);  // (reports the vblank itself, once handed over)
@@ -6750,7 +6786,7 @@ void present_frame() {
         for (uint32_t i = 0; i < npics; ++i) {
           const Interp::Picture& pic = pics[i];
           if (pic.k == UINT32_MAX || (pic.real && !show_real)) continue;
-          present_at(pic.at, pic.k);
+          present_at(pic.at, pic.k, pic.repeat);
           last_k = pic.k;
         }
       } else {
@@ -7180,7 +7216,7 @@ void NativeEnableDred() {}
 bool NativeDeviceLost() { return false; }
 #endif
 // Pictures shown so far (Show FPS), whether Frame Rate is drawing in-between pictures, the screen's rate.
-uint64_t NativePicturesShown() { return g_pictures.load(std::memory_order_relaxed); }
+uint64_t NativePicturesShown() { return g_pictures_new.load(std::memory_order_relaxed); }  // (repeats left out)
 bool NativeFrameRateOn() { return g_interp.on; }
 double NativeDisplayRefreshHz() { return display_refresh_hz(); }
 }  // namespace ge
