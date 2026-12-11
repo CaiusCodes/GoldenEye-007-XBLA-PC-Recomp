@@ -32,6 +32,7 @@
 #include "ge_guest_memory.h"
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <bit>
 #include <condition_variable>
@@ -141,6 +142,9 @@ REXCVAR_DEFINE_BOOL(gpu_native_presenter, true, "GPU",
                     "scaling) instead of a swap chain of its own");
 REXCVAR_DEFINE_BOOL(gpu_native_debug_layer, false, "GPU",
                     "Native renderer test: enable the D3D12 debug layer and log its messages");
+REXCVAR_DEFINE_INT32(gpu_native_test_d3d12_fail, 0, "GPU",
+                     "Native renderer test: act as if Direct3D 12 cannot start (1: as on Windows 10 1809, build 17763; "
+                     "2: only when the renderer makes its device)");
 REXCVAR_DEFINE_INT32(gpu_native_test_remove, 0, "GPU",
                      "Native renderer test: remove the D3D12 device (as a driver reset does) after this many frames");
 REXCVAR_DEFINE_BOOL(gpu_native_dred, true, "GPU",
@@ -242,21 +246,6 @@ REXCVAR_DEFINE_DOUBLE(gpu_native_interp_show_gap, 0.0, "GPU",
                       "Frame Rate test: if above 0, the present thread skips a picture that comes less than "
                       "this many ms after the last one shown while a newer one is queued");
 
-namespace ge {
-// The native renderer's graphics API this run: gpu_native_api "vulkan", or
-// "auto" under Wine/Proton. There Direct3D 12 is vkd3d-proton over Vulkan, which
-// drew 16x16 stale/black tiles on AMD RDNA 4 (issue #25); Vulkan goes straight
-// to the driver. "auto" on Windows stays Direct3D 12 (Vulkan if that fails).
-bool NativeUsesVulkan() {
-#if !GE_NATIVE_D3D12
-  return true;  // the only API outside Windows
-#else
-  const std::string api = REXCVAR_GET(gpu_native_api);
-  return api == "vulkan" || (api == "auto" && RunningUnderWine());
-#endif
-}
-}  // namespace ge
-
 HWND g_game_hwnd_for_resize();  // ge_hooks.cpp
 
 namespace plume {
@@ -265,6 +254,78 @@ std::unique_ptr<RenderInterface> CreateD3D12Interface();
 #endif
 std::unique_ptr<RenderInterface> CreateVulkanInterface();
 }
+
+namespace ge {
+namespace {
+enum class NativeApi { kNone, kD3D12, kVulkan };
+
+#if GE_NATIVE_D3D12
+// Windows' build number (RtlGetVersion: GetVersionEx answers by the manifest).
+uint32_t windows_build() {
+  using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+  OSVERSIONINFOW v{};
+  v.dwOSVersionInfoSize = sizeof(v);
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  auto fn = ntdll ? reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion")) : nullptr;
+  return fn && fn(&v) == 0 ? v.dwBuildNumber : 0;
+}
+
+// Whether Plume can make a Vulkan device: the same call the renderer makes
+// later, done once at startup and thrown away. Only asked on old Windows.
+bool vulkan_device_works() {
+  const auto t0 = std::chrono::steady_clock::now();
+  std::unique_ptr<plume::RenderInterface> api = plume::CreateVulkanInterface();
+  std::unique_ptr<plume::RenderDevice> dev = api ? api->createDevice("") : nullptr;
+  const std::string name = dev ? dev->getDescription().name : std::string();
+  const bool ok = dev != nullptr;
+  dev.reset();
+  api.reset();
+  REXLOG_INFO("GENATIVE Vulkan check: {} ({:.0f} ms)", ok ? "device up on " + name : std::string("no device"),
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  return ok;
+}
+#endif
+
+// The native renderer's graphics API this run, decided once at startup, before
+// the presenter is made: the presenter must use the same API, or the native
+// frames never reach the window (Vulkan frames under a Direct3D 12 presenter
+// showed a black screen with sound: RecompLauncher report on Windows 10 1809).
+//  - "vulkan", or "auto" under Wine/Proton: Vulkan. There Direct3D 12 is
+//    vkd3d-proton over Vulkan, which drew 16x16 stale/black tiles on AMD RDNA 4
+//    (issue #25); Vulkan goes straight to the driver.
+//  - "d3d12": Direct3D 12 as asked.
+//  - "auto" on Windows: Direct3D 12 from Windows 10 version 2004 (build 19041)
+//    on: Plume's device is an ID3D12Device8, which older Windows does not have.
+//    Older Windows gets Vulkan, or the classic renderer when Vulkan cannot start
+//    either. (A test device here cost 600 ms on every start, so only the build
+//    is checked; a Direct3D 12 device that still fails later restarts the game
+//    on Vulkan: ensure_device.)
+NativeApi chosen_native_api() {
+#if !GE_NATIVE_D3D12
+  return NativeApi::kVulkan;  // the only API outside Windows
+#else
+  static const NativeApi chosen = [] {
+    const std::string want = REXCVAR_GET(gpu_native_api);
+    if (want == "vulkan" || (want == "auto" && RunningUnderWine())) return NativeApi::kVulkan;
+    if (want != "auto") return NativeApi::kD3D12;
+    const uint32_t build = REXCVAR_GET(gpu_native_test_d3d12_fail) == 1 ? 17763 : windows_build();
+    if (build == 0 || build >= 19041) return NativeApi::kD3D12;
+    REXLOG_WARN("GENATIVE Windows build {}: Direct3D 12 needs Windows 10 version 2004 (build 19041) or later, "
+                "using Vulkan", build);
+    if (vulkan_device_works()) return NativeApi::kVulkan;
+    REXLOG_WARN("GENATIVE Vulkan cannot start either: using the classic renderer");
+    return NativeApi::kNone;
+  }();
+  return chosen;
+#endif
+}
+}  // namespace
+
+bool NativeUsesVulkan() { return chosen_native_api() == NativeApi::kVulkan; }
+// False when no graphics API the native renderer needs can start ("auto" only):
+// ge_app.h then uses the classic renderer this run.
+bool NativeRendererCanStart() { return chosen_native_api() != NativeApi::kNone; }
+}  // namespace ge
 
 using namespace plume;
 
@@ -2305,7 +2366,20 @@ bool ensure_device() {
   if (!g_vulkan) {
     g.api = CreateD3D12Interface();
     if (g.api) g.device = g.api->createDevice(sdk_adapter_name());
+    if (REXCVAR_GET(gpu_native_test_d3d12_fail) == 2) g.device.reset();
     if (!g.device && REXCVAR_GET(gpu_native_api) == "auto") {
+      // The startup check (chosen_native_api) made a device, this one failed.
+      // The presenter was made for Direct3D 12 then: Vulkan frames could not
+      // reach it (black screen), so restart with Vulkan for both.
+      auto* gs = static_cast<rex::system::IGraphicsSystem*>(rex::system::kernel_state()->emulator()->graphics_system());
+      auto* pgs = dynamic_cast<rex::ui::PresenterGraphicsSystem*>(gs);
+      if (pgs && pgs->api() != rex::ui::PresenterGraphicsSystem::Api::kVulkan) {
+        g.failed = true;
+        REXKRNL_ERROR("GENATIVE could not create a D3D12 device: switching to Vulkan and restarting");
+        rex::cvar::SetFlagByName("gpu_native_api", "vulkan");
+        ge::PersistSettings();
+        ge::RestartSelf();
+      }
       REXKRNL_WARN("GENATIVE could not create a D3D12 device: trying Vulkan");
       g.api.reset();
       g_vulkan = true;
@@ -2454,7 +2528,8 @@ bool ensure_device() {
   for (uint32_t i = 0; i < kTextureSlots; ++i) g.textures->setTexture(i, g.white.get(), RenderTextureLayout::SHADER_READ);
 
   if (g.swapchain)
-    REXKRNL_INFO("GENATIVE D3D12 device up, swapchain {}x{}", g.swapchain->getWidth(), g.swapchain->getHeight());
+    REXKRNL_INFO("GENATIVE {} device up, swap chain of its own {}x{}", g_vulkan ? "Vulkan" : "D3D12",
+                 g.swapchain->getWidth(), g.swapchain->getHeight());
   else
     REXKRNL_INFO("GENATIVE {} device up, frames go to the SDK presenter", g_vulkan ? "Vulkan" : "D3D12");
   prebuild_device_ready();

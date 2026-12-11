@@ -129,6 +129,7 @@ int NativeAnisotropy() { return -1; }
 // No native renderer here; not running under Wine (ge_native_gpu.cpp on Windows / Linux).
 bool RunningUnderWine() { return false; }
 bool NativeUsesVulkan() { return false; }
+bool NativeRendererCanStart() { return false; }
 // No native renderer here, so it shows no pictures and never interpolates
 // above 60 fps; the screen rate is the primary display's (SDL), the same
 // display the game opens on outside Windows. (ge_native_gpu.cpp defines

@@ -57,6 +57,7 @@ int NativeAnisotropy();
 // Wine/Proton, and the native renderer's API this run (ge_native_gpu.cpp).
 bool RunningUnderWine();
 bool NativeUsesVulkan();
+bool NativeRendererCanStart();  // false: no graphics API it needs starts here (gpu_native_api auto)
 // The release launcher's path (empty in a dev build), and "Run Setup Again":
 // open its setup window and end the game.
 std::wstring LauncherPath();
@@ -227,6 +228,10 @@ class GeApp : public rex::ReXApp {
         REXLOG_WARN("dxcompiler.dll not found: using the classic renderer this run");
         rex::cvar::SetFlagByName("gpu_native", "false");
       }
+      // Neither Direct3D 12 nor Vulkan can start (ge_native_gpu.cpp
+      // chosen_native_api): classic this run, before the presenter is made.
+      if (REXCVAR_GET(gpu_native) && !ge::NativeRendererCanStart())
+        rex::cvar::SetFlagByName("gpu_native", "false");
 #elif defined(__linux__)
       // Linux: the native renderer on Vulkan, with libdxcompiler.so beside the
       // game (SPIR-V needs no dxil). Without it: classic this run.
