@@ -2115,6 +2115,25 @@ REXCVAR_DEFINE_DOUBLE(ge_aim_turn_distance, 0.4, "Input",
 // ge_gun_sway_target).
 REXCVAR_DEFINE_BOOL(ge_gun_sway, true, "Input",
                     "Weapon sway: turning drifts the gun and where shots go (off = always centred)");
+REXCVAR_DEFINE_BOOL(ge_debug_sway, false, "Debug",
+                    "Test-only: log the weapon sway target, turn speeds and gun position each frame");
+// Mouse weapon sway (issue #46). The game sways the gun itself: every tick it
+// eases the gun and the aim point toward a point made from the look stick's
+// turn speed (ge_gun_sway_target). Mouse-look turns the camera directly, so
+// that point stayed at the centre and the game pulled any sway added to the
+// gun straight back (tiny, brief, snapping back). Instead ge_mouse_camera
+// adds up how far the mouse turned the view (degrees), and ge_gun_sway_target
+// turns that into the same kind of point the stick makes, so the game's own
+// easing (and each weapon's weight) moves the gun and brings it back.
+static float g_mouse_turn_yaw = 0.f, g_mouse_turn_pitch = 0.f;
+static uint32_t g_mouse_turn_player = 0;
+static int g_mouse_turn_age = 0;  // ge_mouse_camera frames since ge_gun_sway_target used the sums
+static void ge_mouse_turn_add(uint32_t player, float yaw_deg, float pitch_deg) {
+  if (g_mouse_turn_age > 8 || player != g_mouse_turn_player) g_mouse_turn_yaw = g_mouse_turn_pitch = 0.f;
+  g_mouse_turn_player = player;
+  g_mouse_turn_yaw += yaw_deg;
+  g_mouse_turn_pitch += pitch_deg;
+}
 // Vibration (Gamepad Look page). The game sends every pad's motor speeds each
 // frame through one XInputSetState wrapper (sub_824082F8, called from the pad
 // loop in sub_823B2548), so zeroing the speeds just before its
@@ -3531,15 +3550,13 @@ bool ge_menu_cursor_from_pointer(uint8_t* base) {
 void ge_mouse_camera(uint8_t* base) {
   // Persistent state (= GoldeneyeGame member vars in xenia).
   static uint32_t prev_pause = 0, prev_disabled = 0, prev_aim_mode = 0;
-  static bool start_centering = false, disable_sway = false;
-  static float centering_speed = 0.0125f;
 
   const float sensitivity = static_cast<float>(REXCVAR_GET(ge_mouse_sens));
   const float menu_sensitivity = static_cast<float>(REXCVAR_GET(ge_menu_sensitivity));
   const bool invert_x = REXCVAR_GET(ge_invert_x);
   const bool invert_y = REXCVAR_GET(ge_invert_y);
   const bool disable_autoaim = REXCVAR_GET(ge_disable_autoaim);
-  const bool gun_sway = REXCVAR_GET(ge_gun_sway);
+  ++g_mouse_turn_age;
 
   // Consume this frame's raw mouse delta once; used for both menu and camera.
   float mdx = static_cast<float>(ge_take_mouse_dx());
@@ -3691,9 +3708,6 @@ void ge_mouse_camera(uint8_t* base) {
     prev_aim_mode = aim_mode;
   }
 
-  const float bounds = 1.f;
-  const float crosshair_multiplier = 1.f, centering_multiplier = 1.f;
-
   if (aim_mode == 1) {
     // Precise aim turns slower (ge_aim_sens), and slower again the further
     // the weapon zooms in: the view's vertical FOV (player+0x115C) against the
@@ -3735,8 +3749,6 @@ void ge_mouse_camera(uint8_t* base) {
       STF32(base, player + GE_OFF_GUN_X, 0.f);
       STF32(base, player + GE_OFF_GUN_Y, 0.f);
     }
-    start_centering = false;   // nothing to centre -> no spring-back
-    disable_sway = false;
   } else {
     // #10: with the game's Auto-Aim on, the game itself moves the gun and the
     // crosshair onto the target, and shots go where the crosshair is. Our sway
@@ -3748,77 +3760,29 @@ void ge_mouse_camera(uint8_t* base) {
       if (look_mdx != 0.f || mdy != 0.f) {
         float camX = LDF32(base, player + GE_OFF_CAM_X);
         float camY = LDF32(base, player + GE_OFF_CAM_Y);
-        camX += (invert_x ? -1.f : 1.f) * (look_mdx / 10.f) * sensitivity;
-        camY -= (invert_y ? -1.f : 1.f) * (mdy / 10.f) * sensitivity;
-        STF32(base, player + GE_OFF_CAM_X, camX);
-        STF32(base, player + GE_OFF_CAM_Y, camY);
+        const float turn_x = (invert_x ? -1.f : 1.f) * (look_mdx / 10.f) * sensitivity;
+        const float turn_y = -(invert_y ? -1.f : 1.f) * (mdy / 10.f) * sensitivity;
+        STF32(base, player + GE_OFF_CAM_X, camX + turn_x);
+        STF32(base, player + GE_OFF_CAM_Y, camY + turn_y);
+        ge_mouse_turn_add(player, turn_x, turn_y);
       }
-      start_centering = false;
       return;
     }
-    float gX = LDF32(base, player + GE_OFF_GUN_X);
-    float gY = LDF32(base, player + GE_OFF_GUN_Y);
-
-    // Gun-centering back to the middle after aim-mode / when idle.
-    if (start_centering) {
-      if (gX != 0 || gY != 0) {
-        if (gX > 0) gX -= std::min(centering_speed * centering_multiplier, gX);
-        if (gX < 0) gX += std::min(centering_speed * centering_multiplier, -gX);
-        if (gY > 0) gY -= std::min(centering_speed * centering_multiplier, gY);
-        if (gY < 0) gY += std::min(centering_speed * centering_multiplier, -gY);
-      }
-      if (gX == 0 && gY == 0) {
-        centering_speed = 0.0125f;
-        start_centering = false;
-        disable_sway = false;
-      }
-    }
-
+    // Not aiming: the mouse turns the camera. The gun and the aim point are
+    // the game's own: it eases them toward the sway point ge_gun_sway_target
+    // makes from this turn (issue #46), and back to the centre when the mouse
+    // stops, as with the look stick. (This used to add its own small sway to
+    // the gun here and pull it back 0.0125 a frame, while the game pulled it
+    // back too, so the sway was tiny and snapped back.)
     if (look_mdx != 0.f || mdy != 0.f) {
-      float camX = LDF32(base, player + GE_OFF_CAM_X);
-      float camY = LDF32(base, player + GE_OFF_CAM_Y);
-
-      camX += (invert_x ? -1.f : 1.f) * (look_mdx / 10.f) * sensitivity;
-
-      // Add 'sway' to the gun as the camera turns.
-      const float gun_sway_x = ((look_mdx / 16000.f) * sensitivity) * bounds;
-      const float gun_sway_y = ((mdy / 16000.f) * sensitivity) * bounds;
-      float gun_sway_x_changed = gX + gun_sway_x;
-      float gun_sway_y_changed = gY + gun_sway_y;
-
-      if (!invert_y) {
-        camY -= (mdy / 10.f) * sensitivity;
-      } else {
-        camY += (mdy / 10.f) * sensitivity;
-        gun_sway_y_changed = gY - gun_sway_y;
-      }
-
-      STF32(base, player + GE_OFF_CAM_X, camX);
-      STF32(base, player + GE_OFF_CAM_Y, camY);
-
-      if (gun_sway && !disable_sway) {
-        // Bound the sway to [0.2:-0.2] (only if it would push further OOB).
-        if (gun_sway_x_changed > (0.2f * bounds) && gun_sway_x > 0) gun_sway_x_changed = gX;
-        if (gun_sway_x_changed < -(0.2f * bounds) && gun_sway_x < 0) gun_sway_x_changed = gX;
-        if (gun_sway_y_changed > (0.2f * bounds) && gun_sway_y > 0) gun_sway_y_changed = gY;
-        if (gun_sway_y_changed < -(0.2f * bounds) && gun_sway_y < 0) gun_sway_y_changed = gY;
-        gX = gun_sway_x_changed;
-        gY = gun_sway_y_changed;
-      }
-    } else {
-      if (!start_centering) {
-        start_centering = true;
-        centering_speed = 0.0125f;
-      }
+      const float camX = LDF32(base, player + GE_OFF_CAM_X);
+      const float camY = LDF32(base, player + GE_OFF_CAM_Y);
+      const float turn_x = (invert_x ? -1.f : 1.f) * (look_mdx / 10.f) * sensitivity;
+      const float turn_y = -(invert_y ? -1.f : 1.f) * (mdy / 10.f) * sensitivity;
+      STF32(base, player + GE_OFF_CAM_X, camX + turn_x);
+      STF32(base, player + GE_OFF_CAM_Y, camY + turn_y);
+      ge_mouse_turn_add(player, turn_x, turn_y);
     }
-
-    gX = std::min(gX, bounds); gX = std::max(gX, -bounds);
-    gY = std::min(gY, bounds); gY = std::max(gY, -bounds);
-
-    STF32(base, player + GE_OFF_CH_X, gX * crosshair_multiplier);
-    STF32(base, player + GE_OFF_CH_Y, gY * crosshair_multiplier);
-    STF32(base, player + GE_OFF_GUN_X, gX);
-    STF32(base, player + GE_OFF_GUN_Y, gY);
   }
 }
 
@@ -4030,11 +3994,56 @@ void ge_pad_look_hold_pitch(PPCRegister& r11) {
 // on. Shots then went off the centre of the screen while turning. At 0x820BBB98
 // (the call on the not-locked path) the point is put back to the centre, so
 // the aim point and gun stay centred; Auto-Aim's own path and aim mode are left
-// alone. The mouse's sway is ge_mouse_camera's (same cvar).
+// alone.
+//
+// Weapon Sway on, mouse (issue #46): the mouse's turn since the last call
+// (ge_mouse_camera, degrees) is turned into a turn speed a tick and added to
+// the point the same way the stick's is, so the gun swings out while the mouse
+// turns and the game eases it back when it stops: the mouse gives the point
+// the stick would give for the same turn speed, up to the stick's full tilt.
 void ge_gun_sway_target(PPCRegister& f1, PPCRegister& f2) {
-  if (REXCVAR_GET(ge_gun_sway)) return;
-  f1.f64 = 0.0;
-  f2.f64 = 0.0;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  const uint32_t player = LD32(base, GE_BONDVIEW_CUR);
+  const int32_t ticks = static_cast<int32_t>(LD32(base, 0x82F1E710u));  // ticks this frame
+  const bool debug = REXCVAR_GET(ge_debug_sway);
+  const double pad_x = f1.f64, pad_y = f2.f64;
+  float mouse_yaw = 0.f, mouse_pitch = 0.f;
+  // A frame with no game tick (frame rates above 60) eases nothing: keep the
+  // mouse's turn for the next frame that has one.
+  if (player && player == g_mouse_turn_player && ticks > 0) {
+    if (g_mouse_turn_age <= 8) {
+      mouse_yaw = g_mouse_turn_yaw;
+      mouse_pitch = g_mouse_turn_pitch;
+    }
+    g_mouse_turn_yaw = g_mouse_turn_pitch = 0.f;
+    g_mouse_turn_age = 0;
+  }
+  if (!REXCVAR_GET(ge_gun_sway)) {
+    f1.f64 = 0.0;
+    f2.f64 = 0.0;
+  } else if (mouse_yaw != 0.f || mouse_pitch != 0.f) {
+    // Measured with the stick (ge_debug_sway, 2026-12-11): full tilt turns
+    // 3.5 degrees a tick either way and makes the point 0.3 (left/right) and
+    // -0.1 (up/down; looking up makes it negative); part tilt is in proportion.
+    constexpr float kMouseSwayYaw = 0.3f / 3.5f, kMouseSwayPitch = -0.1f / 3.5f;
+    constexpr float kMouseSwayMaxX = 0.3f, kMouseSwayMaxY = 0.1f;
+    const float per_tick = 1.f / static_cast<float>(ticks);
+    const float x = std::clamp(static_cast<float>(pad_x) + kMouseSwayYaw * mouse_yaw * per_tick,
+                               -kMouseSwayMaxX, kMouseSwayMaxX);
+    const float y = std::clamp(static_cast<float>(pad_y) + kMouseSwayPitch * mouse_pitch * per_tick,
+                               -kMouseSwayMaxY, kMouseSwayMaxY);
+    f1.f64 = x;
+    f2.f64 = y;
+  }
+  if (debug && player) {
+    REXKRNL_INFO("[sway] ticks {} turn600 {:.4f} turn620 {:.4f} pad {:.4f} {:.4f} mouse {:.3f} {:.3f} "
+                 "target {:.4f} {:.4f} gun {:.4f} {:.4f} ch {:.4f} {:.4f} yaw {:.3f} pitch {:.3f}",
+                 ticks, LDF32(base, player + 600u), LDF32(base, player + 620u), pad_x, pad_y, mouse_yaw,
+                 mouse_pitch, f1.f64, f2.f64, LDF32(base, player + GE_OFF_GUN_X),
+                 LDF32(base, player + GE_OFF_GUN_Y), LDF32(base, player + GE_OFF_CH_X),
+                 LDF32(base, player + GE_OFF_CH_Y), LDF32(base, player + GE_OFF_CAM_X),
+                 LDF32(base, player + GE_OFF_CAM_Y));
+  }
 }
 
 
