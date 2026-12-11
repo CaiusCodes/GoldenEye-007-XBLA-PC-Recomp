@@ -80,25 +80,22 @@ SETTINGS
 --------
 
 Help & Options on the main menu holds the PC settings:
+  Keyboard & Mouse   mouse look, sensitivity, precise aim sensitivity,
+                     invert look, key bindings.
+  Gamepad Settings   the game's own controller options, and Vibration
+                     (controller rumble on or off, for every controller).
   Gamepad Look       Modern Stick Look (off by default): the look stick
                      turns the camera directly and evenly, as the mouse
                      does, with no speed-up, no spring back when aiming or
                      letting go, and a small deadzone of your choosing.
                      Also response (linear, smooth, fine centre), look
                      speed, up/down speed, precise aim speed, deadzone and
-                     outer deadzone, Weapon Sway (below), Vibration
-                     (controller rumble on or off). Works for every
+                     outer deadzone. Works for every
                      pad in split-screen; up/down inversion stays each
                      player's Look Up/Down option. Control styles that
                      look up/down with the move stick keep the original
                      controls.
-  Keyboard & Mouse   mouse look, sensitivity, precise aim sensitivity,
-                     invert look, Weapon Sway, key bindings. Weapon Sway
-                     on (the original feel) lets the gun drift as you
-                     turn, and shots go where it points, not always to
-                     the centre of the screen; off keeps both centred
-                     when not aiming (same setting on Gamepad Look).
-  Video Settings     windowed or fullscreen, window size (up to 3840x2160),
+  Video Settings    windowed or fullscreen, window size (up to 3840x2160),
                      screen ratio (4:3, 16:9 or 21:9; the window sizes
                      offered follow it), V-Sync, render scale (1x =
                      1280x720 by default; 1.5x (new renderer), 2x and 3x
@@ -115,10 +112,15 @@ Help & Options on the main menu holds the PC settings:
                      refresh rate turns V-Sync off so that rate runs
                      (the extra pictures can tear); turning V-Sync on
                      sets it to Display. Off in split-screen.
+  Audio Settings     music volume and sound effects volume
   Online Settings    LAN Address (which network LAN play uses), this PC's
                      address and the player name (see MULTIPLAYER)
   Other Settings     the game's own options, Camera Bob (turn off the head
-                     bob while walking) and Run Setup Again
+                     bob while walking), Weapon Sway and Run Setup Again.
+                     Weapon Sway on (the original feel) lets the gun drift
+                     as you turn, and shots go where it points, not always
+                     to the centre of the screen; off keeps both centred
+                     when not aiming. One setting for mouse and controller.
   Check for Updates  asks GitHub for a newer version (see UPDATING)
 
 MULTIPLAYER OVER LAN OR A VIRTUAL LAN

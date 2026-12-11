@@ -235,9 +235,10 @@ name = "ge_watch_hide_ratio_nav"
 registers = ["r11"]
 after_instruction = false
 
-# Other Settings: rows 2..7 are drawn by ge_other_rows_draw (Screen Ratio hidden,
-# it is set from the window shape; Show Crosshair added as the third row) and
-# a chosen row is remapped by ge_other_row_select (ge_native_menu.cpp).
+# Other Settings: the rows below the volume bars are drawn by ge_other_rows_draw
+# (Screen Ratio hidden, it is set from the window shape; Show Crosshair, Camera Bob
+# and Weapon Sway added) and a chosen row is remapped by ge_other_row_select
+# (ge_native_menu.cpp). On Audio Settings (the same page) only the volume bars show.
 [[midasm_hook]]
 address = 0x820FE53C
 name = "ge_other_rows_draw"
@@ -247,6 +248,33 @@ jump_address = 0x820FE75C
 [[midasm_hook]]
 address = 0x820F1FC0
 name = "ge_other_row_select"
+registers = ["r11"]
+after_instruction = true
+# Audio Settings / Other Settings share this page: the hovered row once the game
+# has worked it out (Other Settings has no volume bars to drag, Audio Settings
+# no rows below them).
+[[midasm_hook]]
+address = 0x820F1E3C
+name = "ge_other_hover"
+registers = []
+after_instruction = false
+
+# Gamepad Settings (the game's page, menu 34): a Vibration row after Look Ahead
+# (ge_native_menu.cpp): drawn after the game's rows, hovered below them, toggled
+# on select.
+[[midasm_hook]]
+address = 0x820FE120
+name = "ge_pad_settings_draw"
+registers = []
+after_instruction = false
+[[midasm_hook]]
+address = 0x820F1680
+name = "ge_pad_settings_hover"
+registers = ["r3"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820F16D8
+name = "ge_pad_settings_select"
 registers = ["r11"]
 after_instruction = true
 

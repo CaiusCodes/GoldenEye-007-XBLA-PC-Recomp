@@ -1,15 +1,18 @@
 // ge - native PC settings pages inside the game's own Help & Options menu.
 //
 // Help & Options (menu 33) normally lists five rows from a table of text ids at
-// 0x8272C344. We give it ten:
+// 0x8272C344. We give it eleven:
 //   How to Play | Keyboard & Mouse | Gamepad Settings | Gamepad Look |
-//   Video Settings | Online Settings | Other Settings | Check for Updates |
-//   Credits | Done
+//   Video Settings | Audio Settings | Online Settings | Other Settings |
+//   Check for Updates | Credits | Done
 // The PC rows open the game's Other Settings page (menu 35) with a page
 // flag set; while the flag is set, the Other Settings draw and update
 // functions are skipped and our own rows are drawn with the game's own text,
 // highlight and sound routines, and driven by the game's menu cursor and
 // buttons, so the pages look and behave like the rest of the menus.
+// Audio Settings and Other Settings are both the game's own Other Settings
+// page: Audio Settings shows only its two volume bars, Other Settings only the
+// rows below them (see "Other Settings" further down).
 //
 // New text uses ids 0xF000 and up, answered by a hook on the game's string
 // lookup (sub_82136AD8) from UTF-16 strings kept in guest memory.
@@ -165,6 +168,7 @@ enum : uint32_t {
   kTxtVersion,
   kTxtUpdates,
   kTxtGamepadLook,
+  kTxtAudio,
   kTxtFirstDynamic = kCustomBase + 16,  // page labels and values, rewritten per frame
 };
 
@@ -682,10 +686,7 @@ std::vector<Row> BuildPage(Page page) {
       rows.push_back(Row{RowKind::Toggle, "Mouse Look:", "ge_mouselook_enable"});
       AddSlider(rows, "Mouse Sensitivity:", "ge_mouse_sens", 0.1f, 5.0f, 0.05f);
       AddSlider(rows, "Precise Aim Sensitivity:", "ge_aim_sens", 0.1f, 1.5f, 0.05f);
-      // Weapon Sway (ge_hooks.cpp, issue #26): off keeps the gun and where shots
-      // go centred while turning. One setting for mouse and controller; it is
-      // on the Gamepad Look page too.
-      rows.push_back(Row{RowKind::Toggle, "Weapon Sway:", "ge_gun_sway"});
+      // (Weapon Sway, one setting for mouse and controller, is on Other Settings.)
       rows.push_back(Row{RowKind::Toggle, "Keyboard Controls:", "ge_keyboard_enable"});
       AddAction(rows, "Key Bindings: Movement", [] { g_page = Page::Bindings1; });
       AddAction(rows, "Key Bindings: Buttons", [] { g_page = Page::Bindings2; });
@@ -714,9 +715,7 @@ std::vector<Row> BuildPage(Page page) {
       AddSlider(rows, "Precise Aim Speed:", "ge_pad_aim_sens", 0.1f, 1.5f, 0.05f);
       AddSlider(rows, "Deadzone:", "ge_pad_deadzone", 0.0f, 0.5f, 0.01f);
       AddSlider(rows, "Outer Deadzone:", "ge_pad_outer_deadzone", 0.0f, 0.3f, 0.01f);
-      rows.push_back(Row{RowKind::Toggle, "Weapon Sway:", "ge_gun_sway"});  // = Keyboard & Mouse's
-      // Rumble for every pad (ge_hooks.cpp, ge_pad_vibration_gate).
-      rows.push_back(Row{RowKind::Toggle, "Vibration:", "ge_pad_vibration"});
+      // (Weapon Sway is on Other Settings, Vibration on the game's Gamepad Settings.)
       AddAction(rows, "Done", [] { g_leave_page = true; });
       break;
     }
@@ -1388,9 +1387,15 @@ bool ge_str_lookup(PPCRegister& r3) {
 
 // --- Help & Options (menu 33) ---------------------------------------------
 // Rows: 0 How to Play, 1 Keyboard & Mouse, 2 Gamepad, 3 Gamepad Look, 4 Video,
-//       5 Online, 6 Other Settings, 7 Check for Updates, 8 Credits, 9 Done.
+//       5 Audio, 6 Online, 7 Other Settings, 8 Check for Updates, 9 Credits,
+//       10 Done.
 namespace {
-constexpr int kHelpRows = 10;
+constexpr int kHelpRows = 11;
+// Which part of the game's Other Settings page (menu 35) is shown, while no
+// page of ours is (g_page == Page::None): Audio Settings = its two volume
+// bars, Other Settings = the rows below them.
+enum class OtherMode { Settings, Audio };
+OtherMode g_other_mode = OtherMode::Settings;
 void PrepareHelpTable(uint8_t* base) {
   if (!EnsureGuestBlocks(base)) return;
   static bool done = false;
@@ -1399,16 +1404,21 @@ void PrepareHelpTable(uint8_t* base) {
   SetCustomText(base, kTxtGamepad, "Gamepad Settings");
   SetCustomText(base, kTxtKeyboard, "Keyboard & Mouse");
   SetCustomText(base, kTxtVideo, "Video Settings");
+  SetCustomText(base, kTxtAudio, "Audio Settings");
   SetCustomText(base, kTxtOnline, "Online Settings");
   SetCustomText(base, kTxtUpdates, "Check for Updates");
   SetCustomText(base, kTxtGamepadLook, "Gamepad Look");
-  const uint32_t ids[kHelpRows] = {0x9D55, kTxtKeyboard, kTxtGamepad, kTxtGamepadLook, kTxtVideo,
+  const uint32_t ids[kHelpRows] = {0x9D55, kTxtKeyboard, kTxtGamepad, kTxtGamepadLook, kTxtVideo, kTxtAudio,
                                    kTxtOnline, 0x9D54, kTxtUpdates, 0x9D67, 0x9D66};
   for (int i = 0; i < kHelpRows; ++i) ST32(base, g_help_table + i * 4, ids[i]);
-  // Ten rows need a tighter column than the original five; Done ends up about
-  // where it was with eight rows (118 + 7 * 24 = 286).
-  STF32(base, kHelpY0, 112.0f);
-  STF32(base, kHelpSpacing, 19.5f);
+  // Eleven rows need a tighter column than the original five; Done stays
+  // where it was with ten (112 + 9 * 19.5 = 98 + 10 * 19 = 288).
+  STF32(base, kHelpY0, 98.0f);
+  STF32(base, kHelpSpacing, 19.0f);
+  // Gamepad Settings (only opened from here) has a sixth row, Vibration: its
+  // rows go 18 apart instead of 20, so the last stays clear of the screen's
+  // bottom edge (205 + 5 * 18 = 295). Its draw and hover both read this.
+  STF32(base, 0x8272C3DCu, 18.0f);
 }
 }  // namespace
 
@@ -1428,36 +1438,53 @@ void ge_help_default_row(PPCRegister& r11) {
   PrepareHelpTable(base);
   r11.u64 = kHelpRows - 1;
 }
-// Update: the hover loop runs over eight rows (was `cmpwi r11,5`).
+// Update: the hover loop runs over all our rows (was `cmpwi r11,5`).
 bool ge_help_row_loop(PPCRegister& r11) { return r11.s32 < kHelpRows; }
-// Update: the chosen row (r9) is mapped onto the original handlers; the three
-// PC rows use the Other Settings path with our page flag set.
+// Update: the chosen row (r9) is mapped onto the original handlers; the PC
+// rows use the Other Settings path with our page flag set.
 void ge_help_route(PPCRegister& r9) {
   switch (r9.s32) {
     case 0: r9.u64 = 0; break;                                  // How to Play
     case 1: g_page = Page::Keyboard; r9.u64 = 2; break;         // -> menu 35, ours
-    case 2: r9.u64 = 1; break;                                  // Gamepad
+    case 2: r9.u64 = 1; break;                                  // Gamepad (the game's)
     case 3: g_page = Page::Gamepad; r9.u64 = 2; break;          // Gamepad Look
     case 4: g_page = Page::Video; r9.u64 = 2; break;
-    case 5: g_page = Page::Online; r9.u64 = 2; break;
-    case 6: g_page = Page::None; r9.u64 = 2; break;             // Other Settings
-    case 7:                                                     // Check for Updates
+    case 5:                                                     // Audio Settings
+      g_page = Page::None;
+      g_other_mode = OtherMode::Audio;
+      r9.u64 = 2;
+      break;
+    case 6: g_page = Page::Online; r9.u64 = 2; break;
+    case 7:                                                     // Other Settings
+      g_page = Page::None;
+      g_other_mode = OtherMode::Settings;
+      r9.u64 = 2;
+      break;
+    case 8:                                                     // Check for Updates
       g_page = Page::Update;
       StartUpdateCheck();
       r9.u64 = 2;
       break;
-    case 8: r9.u64 = 3; break;                                  // Credits
+    case 9: r9.u64 = 3; break;                                  // Credits
     default: r9.u64 = 4; break;                                 // Done
   }
   g_hover = -1;
   g_slider_row = -1;
 }
 
+void ge_other_rows_draw();  // below
+
 // --- Other Settings (menu 35) draw/update take our page when one is set ---
 // Draw (sub_820FE1B8) after its two common calls; true = skip to its end.
+// Other Settings itself skips the game's two volume bars and draws only the
+// rows below them (moved up into the bars' place).
 bool ge_other_draw(PPCRegister& r3) {
   (void)r3;
-  if (g_page == Page::None) return false;
+  if (g_page == Page::None) {
+    if (g_other_mode == OtherMode::Audio) return false;
+    ge_other_rows_draw();
+    return true;
+  }
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   DrawPage(*ctx, base);
   return true;
@@ -1477,48 +1504,58 @@ bool ge_other_update(PPCRegister& r25) {
   return true;
 }
 
-// --- Other Settings (the game's own page): Show Crosshair -------------------
-// The game draws rows 0-1 (volume sliders) and rows 2-7 in a loop (sub_820FE1B8
-// from 0x820FE53C): y = 122 + 23 * row, label/value texts from the row table.
-// We draw rows 2-7 instead so a "Show Crosshair" row (white dot at the centre
-// of the screen when not aiming, ge_center_dot) sits third, the game's rows 2-6
-// move down one place and row 7 (Screen Ratio, set from the window shape) is
-// gone. A "Camera Bob" row (ge_view_bob, ge_hooks.cpp) follows Camera Roll
-// While Walking, and Run Setup Again comes last. Rows 2 and on are drawn
-// closer together than the game's own (so the last stays on the page) and are
-// hovered by our own cursor test; ge_other_row_select maps a chosen row back
-// to the game's row.
+// --- Other Settings (the game's own page) -----------------------------------
+// The game draws rows 0-1 (Music and Sound Effects volume bars) and rows 2-7 in
+// a loop (sub_820FE1B8 from 0x820FE53C): y = 122 + 23 * row, label/value texts
+// from the row table. Help & Options opens this page twice:
+//   - Audio Settings: the game's own volume bars and nothing else (rows 2-7 are
+//     not drawn, and their hover and select are dropped).
+//   - Other Settings: the volume bars are not drawn (ge_other_draw) and the rows
+//     below them move up into their place, at the game's own row spacing:
+//     Show Crosshair (ge_center_dot, a white dot at the centre of the screen
+//     when not aiming), the game's rows 2-5, Camera Bob (ge_view_bob,
+//     ge_hooks.cpp), Weapon Sway (ge_gun_sway, ge_hooks.cpp: one setting for
+//     mouse and controller), the game's Screen Letterbox (row 6) and Run Setup
+//     Again. The game's row 7 (Screen Ratio, set from the window shape) is gone.
+//     The rows are hovered by our own cursor test (ge_other_hover keeps the
+//     game's hover off the volume bars), and ge_other_row_select maps a chosen
+//     row back to the game's row.
 REXCVAR_DEFINE_BOOL(ge_center_dot, false, "Controls",
                     "Show a white dot at the centre of the screen when not aiming");
 namespace {
 constexpr uint32_t kOtherText = 0x8272C500;   // 16 bytes a row: label id, value ids
-constexpr uint32_t kOtherPos = 0x8272C580;    // label x, value x, first y, row spacing
-constexpr uint32_t kOtherHover = 0x8272C4FC;  // hovered row (screen position)
-constexpr int kCenterDotRow = 2;              // screen position of Show Crosshair
-constexpr int kCameraBobRow = 7;              // screen position of Camera Bob
-constexpr int kSetupRow = 9;                  // screen position of Run Setup Again
-// Rows 2..9 fit where the game's rows 2..8 were.
-constexpr float kOtherSpacing = 6.0f / 7.0f;  // of the game's row spacing
+constexpr uint32_t kOtherPos = 0x8272C580;    // label x, value x, first y, row spacing, row 0 y
+constexpr uint32_t kOtherHover = 0x8272C4FC;  // hovered row (the game's, or our screen position)
+constexpr int kCenterDotRow = 2;              // screen positions of our rows
+constexpr int kCameraBobRow = 7;
+constexpr int kWeaponSwayRow = 8;
+constexpr int kLetterboxRow = 9;              // the game's row 6
+constexpr int kSetupRow = 10;                 // Run Setup Again (release layout only)
+constexpr uint32_t kPrevTab = 0x82F60FA8;     // the crosshair is on the PREVIOUS tab (this page's and Gamepad Settings')
 
 // The game's row shown at a screen position (-1: one of ours).
 int OtherGameRow(int pos) {
   if (pos > kCenterDotRow && pos < kCameraBobRow) return pos - 1;  // rows 2..5
-  if (pos == kCameraBobRow + 1) return 6;                           // Screen Letterbox
+  if (pos == kLetterboxRow) return 6;                               // Screen Letterbox
   return -1;
 }
+// Rows from where Music Volume's label is (row 0), a game row spacing apart.
 float OtherRowY(uint8_t* base, int pos) {
-  const float y0 = LDF32(base, kOtherPos + 8);
+  const float y0 = LDF32(base, kOtherPos + 16);
   const float step = LDF32(base, kOtherPos + 12);
-  return y0 + step * (2.0f + kOtherSpacing * static_cast<float>(pos - 2));
+  return y0 + step * static_cast<float>(pos - 2);
 }
-// The row of ours under the crosshair (2..9), or -1 (the volume sliders, or
-// off the rows).
-int OtherHoverRow(uint8_t* base) {
+int OtherLastRow() {
   static const bool have_launcher = !ge::LauncherPath().empty();
-  const int last = have_launcher ? kSetupRow : kSetupRow - 1;
-  const float step = LDF32(base, kOtherPos + 12) * kOtherSpacing;
+  return have_launcher ? kSetupRow : kSetupRow - 1;
+}
+// The row of ours under the crosshair (2..10), or -1 (off the rows, or on the
+// PREVIOUS tab).
+int OtherHoverRow(uint8_t* base) {
+  if (LD32(base, kPrevTab) != 0) return -1;
+  const float step = LDF32(base, kOtherPos + 12);
   const float cy = LDF32(base, kCursorY);
-  for (int pos = 2; pos <= last; ++pos) {
+  for (int pos = 2; pos <= OtherLastRow(); ++pos) {
     if (InRowBand(cy, OtherRowY(base, pos), step)) return pos;
   }
   return -1;
@@ -1540,9 +1577,15 @@ uint32_t OtherRowValue(PPCContext& ctx, uint8_t* base, int row) {
   }
   return ctx.r3.u32;
 }
+
+// The game's ON / OFF texts (its own toggle rows').
+uint32_t OnOffText(uint8_t* base, bool on) { return LD32(base, kOtherText + 2 * 16 + 4 + (on ? 4 : 0)); }
 }  // namespace
 
+// Draws the Other Settings rows (from ge_other_draw), and stands in for the
+// game's loop over rows 2-7 (0x820FE53C), which Audio Settings does not show.
 void ge_other_rows_draw() {
+  if (g_page != Page::None || g_other_mode == OtherMode::Audio) return;
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   if (!EnsureGuestBlocks(base)) return;
   const PPCContext saved = *ctx;
@@ -1554,29 +1597,21 @@ void ge_other_rows_draw() {
     SetCustomText(base, kTxtFirstDynamic + 122, "Show Crosshair:");
     SetCustomText(base, kTxtFirstDynamic + 123, "Run Setup Again");
     SetCustomText(base, kTxtFirstDynamic + 124, "Camera Bob:");
-    // Our rows are hovered by our own test (the game's assumes its spacing
-    // and only rows 0-7); over the volume sliders the game's hover stands.
-    // Below its rows the game keeps its last hover, so rows 8 and 9 are set
-    // here for its select to fire (as Run Setup Again always was).
-    const int ours = OtherHoverRow(base);
-    if (ours >= 8) ST32(base, kOtherHover, static_cast<uint32_t>(ours));
-    const int game_hover = static_cast<int32_t>(LD32(base, kOtherHover));
-    const int hover_now = ours >= 0 ? ours : game_hover < 2 ? game_hover : -1;
-    // Run Setup Again: release layout only.
-    static const bool have_launcher = !ge::LauncherPath().empty();
-    const int last = have_launcher ? kSetupRow : kSetupRow - 1;
-    // The ON/OFF texts of the game's own toggle rows.
-    auto on_off = [&](bool on) { return LD32(base, kOtherText + 2 * 16 + 4 + (on ? 4 : 0)); };
-    for (int pos = 2; pos <= last; ++pos) {
+    SetCustomText(base, kTxtFirstDynamic + 125, "Weapon Sway:");
+    const int hover_now = OtherHoverRow(base);
+    for (int pos = 2; pos <= OtherLastRow(); ++pos) {
       const float y = OtherRowY(base, pos);
       uint32_t label_id, value_id = 0;
       const int row = OtherGameRow(pos);
       if (pos == kCenterDotRow) {
         label_id = kTxtFirstDynamic + 122;
-        value_id = on_off(REXCVAR_GET(ge_center_dot));
+        value_id = OnOffText(base, REXCVAR_GET(ge_center_dot));
       } else if (pos == kCameraBobRow) {
         label_id = kTxtFirstDynamic + 124;
-        value_id = on_off(GetB("ge_view_bob"));
+        value_id = OnOffText(base, GetB("ge_view_bob"));
+      } else if (pos == kWeaponSwayRow) {
+        label_id = kTxtFirstDynamic + 125;
+        value_id = OnOffText(base, GetB("ge_gun_sway"));
       } else if (pos == kSetupRow) {
         label_id = kTxtFirstDynamic + 123;
       } else {
@@ -1599,22 +1634,43 @@ void ge_other_rows_draw() {
   *ctx = saved;
 }
 
-// A row was chosen (r11 = the game's hovered row): over our rows the row is
-// the one under the crosshair. Show Crosshair and Camera Bob toggle here; the
-// game's rows are passed on as their own row numbers.
-void ge_other_row_select(PPCRegister& r11) {
-  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+// Update (sub_820F1DA8 at 0x820F1E3C), once the game has worked out which row
+// the crosshair is on (it does while select is up) and before it reads select:
+// a volume bar is dragged while select is held over row 0 or 1. Other Settings
+// has no bars, so the hovered row is ours (or none); Audio Settings has only
+// the bars, so rows 2-7 are never hovered. On the PREVIOUS tab the game keeps
+// the last row it hovered (lit up); both pages hover nothing there instead.
+// (While select is held the game works out neither, so a bar being dragged
+// keeps its row.)
+void ge_other_hover() {
+  if (g_page != Page::None) return;
+  uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
+  const int32_t hover = static_cast<int32_t>(LD32(base, kOtherHover));
+  if (g_other_mode == OtherMode::Audio) {
+    if ((hover != 0 && hover != 1) || LD32(base, kPrevTab) != 0) ST32(base, kOtherHover, 0xFFFFFFFFu);
+    return;
+  }
   const int ours = OtherHoverRow(base);
-  if (ours < 0 && r11.s32 >= 2) {  // below or between our rows: nothing
+  ST32(base, kOtherHover, ours >= 0 ? static_cast<uint32_t>(ours) : 0xFFFFFFFFu);
+}
+
+// A row was chosen (r11 = the hovered row): on Other Settings the row is the
+// one under the crosshair. Show Crosshair, Camera Bob and Weapon Sway toggle
+// here; the game's rows are passed on as their own row numbers.
+void ge_other_row_select(PPCRegister& r11) {
+  if (g_other_mode == OtherMode::Audio) {
+    if (r11.s32 != 0 && r11.s32 != 1) r11.u64 = 0xFFFFFFFFu;  // only the volume bars
+    return;
+  }
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  const int pos = OtherHoverRow(base);
+  if (pos < 0) {  // off the rows (never the volume bars): nothing
     r11.u64 = 0xFFFFFFFFu;
     return;
   }
-  const int pos = ours >= 0 ? ours : r11.s32;
-  if (pos == kCenterDotRow || pos == kCameraBobRow) {
-    if (pos == kCenterDotRow)
-      SetS("ge_center_dot", REXCVAR_GET(ge_center_dot) ? "false" : "true");
-    else
-      SetS("ge_view_bob", GetB("ge_view_bob") ? "false" : "true");
+  if (pos == kCenterDotRow || pos == kCameraBobRow || pos == kWeaponSwayRow) {
+    const char* cvar = pos == kCenterDotRow ? "ge_center_dot" : pos == kCameraBobRow ? "ge_view_bob" : "ge_gun_sway";
+    SetS(cvar, GetB(cvar) ? "false" : "true");
     const PPCContext saved = *ctx;
     {
       GuestFrame frame(*ctx);
@@ -1627,9 +1683,86 @@ void ge_other_row_select(PPCRegister& r11) {
     ge::PersistSettings();
     ge::RunSetupAgain();
     r11.u64 = 0xFFFFFFFFu;
-  } else if (pos >= 2) {
+  } else {
     r11.u64 = static_cast<uint32_t>(OtherGameRow(pos));
   }
+}
+
+// --- Gamepad Settings (the game's own page, menu 34): Vibration -------------
+// The page (draw sub_820FDEB8, update sub_820F15B8) lists five rows (Control
+// Style, Look Up/Down, Autoaim, Aim Control, Look Ahead) from a table at
+// 0x8272C368 under the controller picture: label x, value x, first y and row
+// spacing at 0x8272C3D0.., hovered row at 0x8272C3CC (the last row also takes
+// everything below the list). Vibration (ge_pad_vibration, every controller's
+// rumble, ge_hooks.cpp) is a sixth row after Look Ahead: drawn after the
+// game's rows, hovered below Look Ahead and toggled by select, with the game's
+// own ON / OFF texts, highlight and option sound. The rows are drawn a little
+// closer together to make room (PrepareHelpTable).
+namespace {
+constexpr uint32_t kPadHover = 0x8272C3CC;
+constexpr uint32_t kPadPos = 0x8272C3D0;  // label x, value x, first y, row spacing
+constexpr int kPadVibrationRow = 5;
+
+float PadRowY(uint8_t* base, int row) { return LDF32(base, kPadPos + 8) + LDF32(base, kPadPos + 12) * row; }
+
+// As the game's own option change on this page (sound 18).
+void PlayOptionSound(PPCContext& ctx, uint8_t* base) {
+  ctx.r3.u64 = LD32(base, kSoundArg3);
+  ctx.r4.u64 = 18;
+  ctx.r5.u64 = 0;
+  ctx.r6.u64 = LD32(base, kSoundArg6);
+  ctx.r7.u64 = 0x820061A4;
+  ctx.r8.u64 = 0;
+  sub_82144920(ctx, base);
+}
+}  // namespace
+
+// Draw, after the game's five rows (0x820FE120, before the controller picture).
+void ge_pad_settings_draw() {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  if (!EnsureGuestBlocks(base)) return;
+  const PPCContext saved = *ctx;
+  {
+    GuestFrame frame(*ctx);
+    const uint32_t sp = frame.sp;
+    SetCustomText(base, kTxtFirstDynamic + 126, "Vibration:");
+    const float y = PadRowY(base, kPadVibrationRow);
+    const float label_x = LDF32(base, kPadPos), value_x = LDF32(base, kPadPos + 4);
+    const uint32_t label = LookupText(*ctx, base, kTxtFirstDynamic + 126);
+    if (static_cast<int32_t>(LD32(base, kPadHover)) == kPadVibrationRow) {
+      int w = 0, h = 0;
+      MeasureText(*ctx, base, sp, label, w, h);
+      const float pad = LDF32(base, kHighlightPad);
+      DrawBox(*ctx, base, 50, label_x - pad, y - pad, label_x - pad + w + 4, y - pad + h + 4);
+    }
+    DrawText(*ctx, base, sp, label, label_x, y, 255);
+    DrawText(*ctx, base, sp, LookupText(*ctx, base, OnOffText(base, GetB("ge_pad_vibration"))), value_x, y, 255);
+  }
+  *ctx = saved;
+}
+
+// Update (0x820F1680), once the game has worked out the hovered row (r3 = select
+// held: then it keeps last frame's): below Look Ahead is Vibration.
+void ge_pad_settings_hover(PPCRegister& r3) {
+  if (r3.u32 != 0) return;
+  uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
+  if (LD32(base, kPrevTab) != 0 || static_cast<int32_t>(LD32(base, kPadHover)) != kPadVibrationRow - 1) return;
+  if (LDF32(base, kCursorY) > PadRowY(base, kPadVibrationRow)) ST32(base, kPadHover, kPadVibrationRow);
+}
+
+// Update, select on a row (0x820F16D8, r11 = the hovered row): Vibration
+// toggles here; r11 = -1 then leaves the game nothing to do.
+void ge_pad_settings_select(PPCRegister& r11) {
+  if (r11.s32 != kPadVibrationRow) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  SetS("ge_pad_vibration", GetB("ge_pad_vibration") ? "false" : "true");
+  const PPCContext saved = *ctx;
+  {
+    GuestFrame frame(*ctx);
+    PlayOptionSound(*ctx, base);
+  }
+  *ctx = saved;
+  r11.u64 = 0xFFFFFFFFu;
 }
 
 // --- Watch Options tab: Show Crosshair -------------------------------------

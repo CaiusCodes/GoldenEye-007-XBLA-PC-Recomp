@@ -2108,7 +2108,7 @@ REXCVAR_DEFINE_DOUBLE(ge_menu_sensitivity, 1.0, "Input",
                       "Mouse sensitivity in menus").range(0.05, 20.0);
 REXCVAR_DEFINE_DOUBLE(ge_aim_turn_distance, 0.4, "Input",
                       "Crosshair travel in aim-mode before the camera turns [0-1]").range(0.0, 1.0);
-// Weapon Sway (Keyboard & Mouse and Gamepad Look pages). On (the game's own
+// Weapon Sway (Other Settings, one row for mouse and controller). On (the game's own
 // feel): turning drifts the gun AND the aim point shots go to, so a fixed
 // centre crosshair is not where shots land while turning. Off (issue #26): both
 // stay centred when not aiming (mouse: ge_mouse_camera; controller:
@@ -2134,7 +2134,7 @@ static void ge_mouse_turn_add(uint32_t player, float yaw_deg, float pitch_deg) {
   g_mouse_turn_yaw += yaw_deg;
   g_mouse_turn_pitch += pitch_deg;
 }
-// Vibration (Gamepad Look page). The game sends every pad's motor speeds each
+// Vibration (the game's Gamepad Settings page). The game sends every pad's motor speeds each
 // frame through one XInputSetState wrapper (sub_824082F8, called from the pad
 // loop in sub_823B2548), so zeroing the speeds just before its
 // XamInputSetState call stops rumble for every pad and every input driver
