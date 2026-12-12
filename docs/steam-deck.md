@@ -12,7 +12,7 @@ The Steam Deck uses the [Linux release](https://github.com/CaiusCodes/GoldenEye-
 
 - The game runs at 60 FPS. On a Steam Deck OLED (90 Hz screen), set the refresh rate to 60 Hz under **Performance** in the Quick Access menu for the smoothest motion. Keep **Help & Options → Video Settings → Frame Rate (Experimental)** at 60 on the Deck: in busy levels its processor has room for only some of the extra pictures.
 - The first time each level loads, its shaders are prepared on your Deck, which takes a few seconds. They're kept for next time.
-- To update, extract the new Linux release over your GoldenEye 007 folder in desktop mode. Your imported game, saves and settings are kept, and the Steam shortcut keeps working.
+- To update, choose **Help & Options → Check for Updates** in the game, or extract the new Linux release over your GoldenEye 007 folder in desktop mode. Your imported game, saves and settings are kept, and the Steam shortcut keeps working.
 - Saves and settings are in `resources/userdata`, logs in `resources/runtime/logs`.
 
 Something not working? See [Troubleshooting](troubleshooting.md).

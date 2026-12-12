@@ -34,8 +34,8 @@ FIRST-TIME SETUP
    automatically.
 2. Run "GoldenEye 007.sh" (double-click it, or from a terminal:
    ./"GoldenEye 007.sh"). The setup window opens. If your package was not
-   found, drop it onto the window or choose Browse Package. You can also name
-   it yourself:
+   found, drop it (or the folder you extracted it to) onto the window or
+   choose Browse Package. You can also name it yourself:
      ./"GoldenEye 007.sh" --package /path/to/30BA92710985645EF623D4A6BA9E8EFFAEC62617
 3. The import takes a minute. Tick the extras you want (start in fullscreen,
    GoldenEye 007 in your desktop's application menu, 100% game completion)

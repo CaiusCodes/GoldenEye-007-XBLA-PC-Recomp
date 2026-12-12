@@ -35,10 +35,11 @@ FIRST-TIME SETUP
    called "Game Package" next to it, and it is found automatically.
 2. Open "GoldenEye 007.exe". The first time, the setup window opens.
 3. If your package was found it is checked and imported straight away.
-   Otherwise drag the package (the 30BA9271... file) or the folder holding it
-   onto the window, or click "Browse package". Setup checks it first and
-   tells you if it is the wrong file or an unsupported version; the import
-   starts as soon as it is accepted. You can cancel it at any time.
+   Otherwise drag the package (the 30BA9271... file), the folder holding it
+   or the folder you extracted it to onto the window, or click
+   "Browse package". Setup checks it first and tells you if it is the
+   wrong file or an unsupported version; the import starts as soon as it
+   is accepted. You can cancel it at any time.
 4. Tick any extras you want (all optional, all off unless ticked):
      Start in fullscreen, Create desktop shortcut, 100% game completion,
      Keep saves and settings in another folder ("Choose folder" picks it;

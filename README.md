@@ -38,7 +38,8 @@ Free and open-source.
 - **Keyboard and mouse:** rebindable keys, adjustable sensitivity and mouse control
 - **Controller support:** Xbox controllers and the Steam Deck with the original console controls
 - **Modern Stick Look:** an optional linear right-stick camera with adjustable speed, response curve and deadzones
-- **100% completion:** optional on Windows, unlocks every mission, difficulty, 007 mode and all cheats
+- **Vibration and volume:** turn controller rumble off for every controller (Help & Options → Gamepad Settings → Vibration), and set music and sound effects volume on their own Audio Settings page
+- **100% completion:** optional in setup, unlocks every mission, difficulty, 007 mode and all cheats
 - **Portable installation:** saves and settings stay in the game folder, or in a folder of your choice on Windows
 
 ### Multiplayer
@@ -49,7 +50,7 @@ Free and open-source.
 
 ### Fixes
 
-- **Missions and levels:** progression fixes including Cradle and Runway, and restored geometry and effects
+- **Missions and levels:** progression fixes including Cradle and Runway, restored geometry and effects, and graphics fixes in levels such as Aztec, Bunker 1 and Train
 - **Characters and weapons:** improved NPC behaviour, guard bodies, bullet holes and weapon effects
 - **Multiplayer:** collision fixes in Bunker and Frigate and corrected shotgun damage and character selection
 - **Audio and menus:** music, sound effect and menu fixes
@@ -71,7 +72,7 @@ Free and open-source.
 
 1. Download the latest release for [Windows](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Windows-x64.zip) or [Linux](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Linux-x64.tar.gz) ([release notes](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest)) and extract the **GoldenEye 007** folder anywhere you can write to (not Program Files).
 2. Run `GoldenEye 007.exe` on Windows or `GoldenEye 007.sh` on Linux.
-3. Select your Xbox 360 GoldenEye 007 package (the file named `30BA9271...`). A package placed in the GoldenEye 007 folder is found automatically.
+3. Select your Xbox 360 GoldenEye 007 package (the file named `30BA9271...`), or the folder you extracted it to. A package placed in the GoldenEye 007 folder is found automatically.
 4. Choose your options and click **Play**.
 
 The first launch imports the game from your package and only happens once. Setup can also import an older install with a separate Setup and `Game` folder.
@@ -79,6 +80,8 @@ The first launch imports the game from your package and only happens once. Setup
 **To reopen setup:** choose **Help & Options → Other Settings → Run Setup Again**. You can also hold **Shift** while launching `GoldenEye 007.exe` on Windows, or run `./"GoldenEye 007.sh" --setup` from a terminal on Linux.
 
 Playing on a Steam Deck? See [Steam Deck setup](docs/steam-deck.md).
+
+Using [RecompLauncher](https://github.com/elripalda/RecompLauncher)? Its Easy Setup takes the same package file (it has no file type, so it isn't an .iso) or the folder you extracted it to, and RecompLauncher keeps the game up to date for you.
 
 ### System Requirements
 
@@ -119,7 +122,7 @@ Play LAN matches on your home network, or online through a virtual LAN such as R
 
 ## Updates
 
-**Help & Options → Check for Updates** installs a new version in a click, on Windows and on Linux (Linux needs Python 3 for this; from a terminal, `./"GoldenEye 007.sh" --update` does the same). You can also extract the new download over your GoldenEye 007 folder. Either way your imported game, saves and settings are kept.
+**Help & Options → Check for Updates** installs a new version in a click, on Windows and on Linux (Linux needs Python 3 for this; from a terminal, `./"GoldenEye 007.sh" --update` does the same). You can also extract the new download over your GoldenEye 007 folder. Either way your imported game, saves and settings are kept. If you play through RecompLauncher, update there instead: the in-game check is turned off under it.
 
 ## Known Limitations
 
@@ -142,6 +145,8 @@ Stuttering, graphics problems or LAN trouble? See [Troubleshooting](docs/trouble
 **Windows:** you'll need Visual Studio 2022 or newer with the C++ workload, LLVM/Clang, CMake, Ninja, Python 3 and your own package. Build with the `win-amd64-release` preset, then run `Make Release.bat` for the release ZIP.
 
 **Linux:** you'll need clang 20 or newer, CMake, Ninja, Python 3, `patchelf` and a Vulkan driver. Build with the `linux-amd64-release` preset, then run `tools/make_linux_release.sh` for the release archive.
+
+**macOS (community build):** you'll need an Apple Silicon Mac with the Xcode Command Line Tools, CMake, Ninja, Python 3 and the Vulkan SDK. Build with the `mac-arm64-release` preset, then run `tools/make_macos_release.sh` to package your own build. There is no official macOS download.
 
 Step-by-step instructions are in [docs/BUILDING.md](docs/BUILDING.md).
 
