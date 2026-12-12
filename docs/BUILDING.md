@@ -50,3 +50,23 @@ To run a development build directly, link the extracted game data beside it:
 ```bash
 ln -sfn ../../../game "out/build/linux-amd64-release/assets"
 ```
+
+## macOS
+
+You'll need an Apple Silicon Mac (M1 or newer) with the Xcode Command Line Tools, CMake, Ninja, Python 3 and the Vulkan SDK 1.4.363.1 or newer, and your own package. The build is arm64 only; Intel Macs are not supported.
+
+```bash
+python3 tools/extract_stfs.py <your package> game
+cmake --preset mac-arm64-release
+cmake --build --preset mac-arm64-release --target ge_codegen
+cmake --preset mac-arm64-release
+cmake --build --preset mac-arm64-release
+VULKAN_SDK=~/VulkanSDK/1.4.363.1 tools/make_macos_release.sh   # out/release/GoldenEye-007-macOS-arm64.zip
+```
+
+`tools/make_macos_release.sh` stages the release in `out/release`: the game, its libraries, the Vulkan runtime, the macOS launcher script (`packaging/macos/GoldenEye 007.sh`), the README and `recomplauncher.json`, and zips it as `GoldenEye-007-macOS-arm64.zip` (plus a versioned copy). The script replaces the MoltenVK the build stages — the one ReXGlue builds from source renders wrong on Apple Silicon (black setup window, solid-brown menu) — with the Vulkan SDK's, strips the build machine's paths from the game binary, and audits the result before packaging: every library search path must be relative and no file may contain the builder's home folder.
+
+The zip is unsigned, so on first launch macOS Gatekeeper blocks each library once; allow them in System Settings → Privacy & Security, or clear the quarantine in one go with `xattr -dr com.apple.quarantine "GoldenEye 007"`. A signed release needs a Developer ID certificate and notarization, which the script does not do.
+
+To install from RecompLauncher, extract the zip anywhere you can write to and adopt the `GoldenEye 007` folder (Settings → Bring your games → Choose a folder…), or install it from a GitHub release that carries the macOS zip. The first launch imports the game from your package and only happens once.
+
