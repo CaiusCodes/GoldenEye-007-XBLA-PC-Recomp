@@ -4330,8 +4330,265 @@ bool ge_aztec_set_texture(uint8_t* base, PPCRegister& r5) {
   return true;
 }
 
+// Aztec, remastered graphics: the two stone doors (new\prop\dooraztec) only
+// have their N64 stone block (64x64, the same as with classic graphics), which
+// stands out bright grey against the dark, blue-grey tunnel walls. With
+// remastered graphics they are given a copy of the walls' own stone texture,
+// made once from the game's texture: the walls map it about 3x larger than the
+// door does, so the copy is a part of it enlarged 3x (mirror addressing keeps
+// the repeats seamless), with its leaves turned to stone (the walls show only
+// the dark branches), tinted to the walls' colour under the level's lighting
+// and about 5% lighter than them, so the doors look like the wall but can still
+// be spotted. (The tint was measured on screen against the tunnel walls by the
+// second door; the first door's corridor is darker.) j's choice, 2026-12-12.
+REXCVAR_DEFINE_BOOL(ge_aztec_stone_doors, true, "Video",
+                    "Aztec: the stone doors look like the tunnel walls with remastered graphics");
+namespace {
+// Block index of block (x, y) in a tiled texture (Xenos 2D tiling).
+uint32_t aztec_tiled(uint32_t x, uint32_t y, uint32_t pitch_blocks, uint32_t log_bpp) {
+  const uint32_t aligned = (pitch_blocks + 31) & ~31u;
+  const uint32_t macro = ((x >> 5) + (y >> 5) * (aligned >> 5)) << (log_bpp + 7);
+  const uint32_t micro = ((x & 7) + ((y & 6) << 2)) << log_bpp;
+  const uint32_t off = macro + ((micro & ~15u) << 1) + (micro & 15) + ((y & 8) << (3 + log_bpp)) + ((y & 1) << 4);
+  return (((off & ~511u) << 3) + ((off & 448) << 2) + (off & 63) + ((y & 16) << 7) +
+          (((((y & 8) >> 2) + (x >> 3)) & 3) << 6)) >>
+         log_bpp;
+}
+struct AztecRgb {
+  uint8_t r, g, b;
+};
+AztecRgb aztec_565(uint16_t c) {
+  return {uint8_t((c >> 11) * 255 / 31), uint8_t(((c >> 5) & 63) * 255 / 63), uint8_t((c & 31) * 255 / 31)};
+}
+uint16_t aztec_to565(const AztecRgb& p) {
+  return uint16_t((std::min(31, (p.r * 31 + 127) / 255) << 11) | (std::min(63, (p.g * 63 + 127) / 255) << 5) |
+                  std::min(31, (p.b * 31 + 127) / 255));
+}
+// A tiled, 8-in-16 DXT1 level (whole blocks) to RGB.
+void aztec_decode_dxt1(const uint8_t* src, uint32_t w, uint32_t h, std::vector<AztecRgb>& out) {
+  out.assign(size_t(w) * h, {});
+  const uint32_t bw = w / 4;
+  for (uint32_t by = 0; by < h / 4; ++by) {
+    for (uint32_t bx = 0; bx < bw; ++bx) {
+      const uint8_t* s = src + size_t(aztec_tiled(bx, by, bw, 3)) * 8;
+      uint8_t blk[8];
+      for (int j = 0; j < 8; ++j) blk[j] = s[j ^ 1];
+      const uint16_t c0 = uint16_t(blk[0] | blk[1] << 8), c1 = uint16_t(blk[2] | blk[3] << 8);
+      const uint32_t bits = uint32_t(blk[4] | blk[5] << 8 | blk[6] << 16 | uint32_t(blk[7]) << 24);
+      AztecRgb pal[4] = {aztec_565(c0), aztec_565(c1)};
+      if (c0 > c1) {
+        pal[2] = {uint8_t((2 * pal[0].r + pal[1].r) / 3), uint8_t((2 * pal[0].g + pal[1].g) / 3),
+                  uint8_t((2 * pal[0].b + pal[1].b) / 3)};
+        pal[3] = {uint8_t((pal[0].r + 2 * pal[1].r) / 3), uint8_t((pal[0].g + 2 * pal[1].g) / 3),
+                  uint8_t((pal[0].b + 2 * pal[1].b) / 3)};
+      } else {
+        pal[2] = {uint8_t((pal[0].r + pal[1].r) / 2), uint8_t((pal[0].g + pal[1].g) / 2),
+                  uint8_t((pal[0].b + pal[1].b) / 2)};
+        pal[3] = {0, 0, 0};
+      }
+      for (uint32_t j = 0; j < 16; ++j) out[size_t(by * 4 + j / 4) * w + bx * 4 + j % 4] = pal[(bits >> (2 * j)) & 3];
+    }
+  }
+}
+// One DXT1 block (range fit between the darkest and brightest texel), 8-in-16.
+void aztec_encode_block(const AztecRgb (&px)[16], uint8_t* dst) {
+  int hi = 0, lo = 0, hi_l = -1, lo_l = 1 << 30;
+  for (int j = 0; j < 16; ++j) {
+    const int l = px[j].r * 3 + px[j].g * 6 + px[j].b;
+    if (l > hi_l) hi_l = l, hi = j;
+    if (l < lo_l) lo_l = l, lo = j;
+  }
+  uint16_t c0 = aztec_to565(px[hi]), c1 = aztec_to565(px[lo]);
+  uint32_t bits = 0;
+  if (c0 != c1) {
+    if (c0 < c1) std::swap(c0, c1);
+    const AztecRgb p0 = aztec_565(c0), p1 = aztec_565(c1);
+    const AztecRgb pal[4] = {p0, p1,
+                             {uint8_t((2 * p0.r + p1.r) / 3), uint8_t((2 * p0.g + p1.g) / 3), uint8_t((2 * p0.b + p1.b) / 3)},
+                             {uint8_t((p0.r + 2 * p1.r) / 3), uint8_t((p0.g + 2 * p1.g) / 3), uint8_t((p0.b + 2 * p1.b) / 3)}};
+    for (int j = 0; j < 16; ++j) {
+      int best = 0, best_d = 1 << 30;
+      for (int i = 0; i < 4; ++i) {
+        const int dr = px[j].r - pal[i].r, dg = px[j].g - pal[i].g, db = px[j].b - pal[i].b;
+        const int d = dr * dr + dg * dg + db * db;
+        if (d < best_d) best_d = d, best = i;
+      }
+      bits |= uint32_t(best) << (2 * j);
+    }
+  }
+  const uint8_t blk[8] = {uint8_t(c0), uint8_t(c0 >> 8), uint8_t(c1), uint8_t(c1 >> 8),
+                          uint8_t(bits), uint8_t(bits >> 8), uint8_t(bits >> 16), uint8_t(bits >> 24)};
+  for (int j = 0; j < 8; ++j) dst[j] = blk[j ^ 1];
+}
+// A level into tiled DXT1 blocks at block offset (ox, oy) of a pitch_blocks-wide tile area.
+void aztec_put_level(const std::vector<AztecRgb>& img, uint32_t w, uint32_t h, uint8_t* dst, uint32_t pitch_blocks,
+                     uint32_t ox, uint32_t oy) {
+  for (uint32_t by = 0; by < std::max(1u, h / 4); ++by) {
+    for (uint32_t bx = 0; bx < std::max(1u, w / 4); ++bx) {
+      AztecRgb px[16];
+      for (uint32_t j = 0; j < 16; ++j)
+        px[j] = img[size_t(std::min(h - 1, by * 4 + j / 4)) * w + std::min(w - 1, bx * 4 + j % 4)];
+      aztec_encode_block(px, dst + size_t(aztec_tiled(bx + ox, by + oy, pitch_blocks, 3)) * 8);
+    }
+  }
+}
+// Bicubic (a = -0.5) resize of one axis, edges clamped to the source (as Pillow's).
+void aztec_resize_axis(const std::vector<AztecRgb>& src, uint32_t sw, uint32_t sh, uint32_t dn, bool horizontal,
+                       std::vector<AztecRgb>& dst) {
+  const uint32_t sn = horizontal ? sw : sh;
+  const double scale = double(sn) / dn;
+  const auto cubic = [](double x) {
+    constexpr double a = -0.5;
+    x = std::fabs(x);
+    if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+    if (x < 2.0) return (((x - 5.0) * x + 8.0) * x - 4.0) * a;
+    return 0.0;
+  };
+  const uint32_t dw = horizontal ? dn : sw, dh = horizontal ? sh : dn;
+  dst.assign(size_t(dw) * dh, {});
+  for (uint32_t i = 0; i < dn; ++i) {
+    const double center = (i + 0.5) * scale;
+    const int lo = std::max(0, int(center - 2.0 + 0.5)), hi = std::min(int(sn), int(center + 2.0 + 0.5));
+    double w[8] = {}, sum = 0.0;
+    for (int k = lo; k < hi && k - lo < 8; ++k) sum += w[k - lo] = cubic(k - center + 0.5);
+    for (uint32_t o = 0; o < (horizontal ? sh : sw); ++o) {
+      double r = 0, g = 0, b = 0;
+      for (int k = lo; k < hi && k - lo < 8; ++k) {
+        const AztecRgb& p = horizontal ? src[size_t(o) * sw + k] : src[size_t(k) * sw + o];
+        r += p.r * w[k - lo];
+        g += p.g * w[k - lo];
+        b += p.b * w[k - lo];
+      }
+      const auto px = [&](double v) { return uint8_t(std::clamp(std::lround(v / sum), 0L, 255L)); };
+      (horizontal ? dst[size_t(o) * dw + i] : dst[size_t(i) * dw + o]) = {px(r), px(g), px(b)};
+    }
+  }
+}
+// The doors' texture: a new texture object in guest memory, made from the wall's.
+uint32_t ge_aztec_build_door_texture(uint8_t* base, uint32_t wall) {
+  constexpr uint32_t kSize = 512, kCrop = 170, kCropX = 330, kCropY = 140;
+  constexpr float kTint[3] = {0.219f, 0.268f, 0.290f};  // walls' colour x 1.05 on screen (measured)
+  const auto t0 = std::chrono::steady_clock::now();
+  const GeTexInfo wt = ge_tex_info(base, wall);
+  auto* memory = rex::system::kernel_state()->memory();
+  const uint32_t data = memory->SystemHeapAlloc(0x30000, 0x1000, rex::memory::kSystemHeapPhysical);
+  const uint32_t obj = memory->SystemHeapAlloc(0x80);
+  if (!wt.data || data < 0xE0000000u || !obj) {
+    REXKRNL_WARN("GEAZTECDOOR no memory for the doors' texture ({:08X} {:08X})", data, obj);
+    return 0;
+  }
+  std::vector<AztecRgb> full, crop(size_t(kCrop) * kCrop), wide, img;
+  aztec_decode_dxt1(base + wt.data, kSize, kSize, full);
+  double full_mean[3] = {};
+  for (const AztecRgb& p : full) full_mean[0] += p.r, full_mean[1] += p.g, full_mean[2] += p.b;
+  for (uint32_t y = 0; y < kCrop; ++y)
+    for (uint32_t x = 0; x < kCrop; ++x) crop[size_t(y) * kCrop + x] = full[size_t(kCropY + y) * kSize + kCropX + x];
+  aztec_resize_axis(crop, kCrop, kCrop, kSize, true, wide);
+  aztec_resize_axis(wide, kSize, kCrop, kSize, false, img);
+  // Leaves to stone of the same brightness (the stone colour: the median of unleafy texels).
+  std::vector<int> sr, sg, sb;
+  for (uint32_t y = 0; y < kSize; y += 8) {
+    for (uint32_t x = 0; x < kSize; x += 8) {
+      const AztecRgb& p = img[size_t(y) * kSize + x];
+      if (p.g <= std::max(p.r, p.b)) sr.push_back(p.r), sg.push_back(p.g), sb.push_back(p.b);
+    }
+  }
+  const auto median = [](std::vector<int>& v) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 128.0 : v.size() % 2 ? double(v[v.size() / 2]) : (v[v.size() / 2 - 1] + v[v.size() / 2]) / 2.0;
+  };
+  const double stone[3] = {median(sr), median(sg), median(sb)};
+  const double stone_l = (stone[0] * 3 + stone[1] * 6 + stone[2]) / 10;
+  double part_mean[3] = {};
+  for (AztecRgb& p : img) {
+    const int mx = std::max({p.r, p.g, p.b}), mn = std::min({p.r, p.g, p.b});
+    const double w = std::max(std::clamp((p.g - std::max(p.r, p.b)) / 12.0, 0.0, 1.0), std::clamp((mx - mn - 34) / 16.0, 0.0, 1.0));
+    if (w > 0) {
+      const double l = (p.r * 3 + p.g * 6 + p.b) / 10.0 / stone_l;
+      const auto mix = [&](uint8_t c, double s) { return uint8_t(std::lround(c * (1 - w) + std::min(255.0, s * l) * w)); };
+      p = {mix(p.r, stone[0]), mix(p.g, stone[1]), mix(p.b, stone[2])};
+    }
+    part_mean[0] += p.r, part_mean[1] += p.g, part_mean[2] += p.b;
+  }
+  // The tint, on the whole texture's average colour (the enlarged part's average differs).
+  float gain[3];
+  for (int c = 0; c < 3; ++c) gain[c] = float(kTint[c] * full_mean[c] / std::max(1.0, part_mean[c]));
+  for (AztecRgb& p : img)
+    p = {uint8_t(std::min(255L, std::lround(p.r * gain[0]))), uint8_t(std::min(255L, std::lround(p.g * gain[1]))),
+         uint8_t(std::min(255L, std::lround(p.b * gain[2])))};
+  // Base level, then the mips as the wall's are stored: levels 1-4 each in their own
+  // 32x32-block tiles (4 KB aligned) from the mip address, levels 5-9 packed in one tile.
+  uint8_t* raw = base + data + ge::E0HostOffset();
+  aztec_put_level(img, kSize, kSize, raw, kSize / 4, 0, 0);
+  uint8_t* level = raw + 0x20000;
+  for (uint32_t l = 1, w = kSize / 2; w >= 1; ++l, w /= 2) {
+    std::vector<AztecRgb> half(size_t(w) * w);
+    const uint32_t pw = w * 2;
+    for (uint32_t y = 0; y < w; ++y) {
+      for (uint32_t x = 0; x < w; ++x) {
+        const AztecRgb* q[4] = {&img[size_t(2 * y) * pw + 2 * x], &img[size_t(2 * y) * pw + 2 * x + 1],
+                                &img[size_t(2 * y + 1) * pw + 2 * x], &img[size_t(2 * y + 1) * pw + 2 * x + 1]};
+        half[size_t(y) * w + x] = {uint8_t((q[0]->r + q[1]->r + q[2]->r + q[3]->r + 2) / 4),
+                                   uint8_t((q[0]->g + q[1]->g + q[2]->g + q[3]->g + 2) / 4),
+                                   uint8_t((q[0]->b + q[1]->b + q[2]->b + q[3]->b + 2) / 4)};
+      }
+    }
+    img.swap(half);
+    const uint32_t blocks_w = std::max(1u, w / 4);
+    if (l < 5) {
+      aztec_put_level(img, w, w, level, blocks_w, 0, 0);
+      level += size_t((blocks_w + 31) & ~31u) * ((blocks_w + 31) & ~31u) * 8;
+    } else {  // the packed tail (square texture: 16 >> n along x, then 16 >> (n - 2) along y)
+      const uint32_t n = l - 5;
+      const uint32_t ox = n < 3 ? (16u >> n) / 4 : 0, oy = n < 3 ? 0 : (16u >> (n - 2)) / 4;
+      aztec_put_level(img, w, w, level, 4, ox, oy);
+    }
+  }
+  // The object: the wall's, pointing at the new levels, mirrored addressing.
+  for (uint32_t i = 0; i < 64; i += 4) ST32(base, obj + i, LD32(base, wall + i));
+  ST32(base, obj + 28, LD32(base, wall + 28) | (1u << 10) | (1u << 13));
+  ST32(base, obj + 32, data | (LD32(base, wall + 32) & 0xFFFu));
+  ST32(base, obj + 48, (data + 0x20000) | (LD32(base, wall + 48) & 0xFFFu));
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  REXKRNL_INFO("GEAZTECDOOR doors' texture {:08X} (data {:08X}) from wall {:08X} in {:.1f} ms", obj, data, wall, ms);
+  return obj;
+}
+}  // namespace
+bool ge_aztec_door_set_texture(uint8_t* base, PPCRegister& r5) {
+  constexpr uint32_t kDoorN64 = 0x8C86A9C3u;  // 64x64 N64 stone block (the door models)
+  constexpr uint32_t kWall = 0x8363515Fu;     // 512x512 remastered stone wall with ivy
+  enum : uint8_t { kOther, kDoor };
+  static std::unordered_map<uint32_t, uint8_t> kinds;  // object -> kind
+  static uint32_t stage_seen = 0, door_texture = 0;    // (built once, kept for later visits)
+  static bool build_failed = false;
+  const uint32_t tex = r5.u32;
+  const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
+  if (stage != stage_seen) {  // a new level: its textures are new objects
+    stage_seen = stage;
+    kinds.clear();
+  }
+  if (stage != GE_STAGE_AZTEC || !REXCVAR_GET(ge_aztec_stone_doors)) return false;
+  auto it = kinds.find(tex);
+  if (it == kinds.end()) {
+    const GeTexInfo t = ge_tex_info(base, tex);
+    uint8_t kind = kOther;
+    if (t.fmt == 18 && t.data && t.width == 64 && t.height == 64 && ge_tex_hash(base, t) == kDoorN64) {
+      kind = kDoor;
+    } else if (!door_texture && !build_failed && t.fmt == 18 && t.data && t.width == 512 && t.height == 512 &&
+               ge_tex_hash(base, t) == kWall) {
+      door_texture = ge_aztec_build_door_texture(base, tex);
+      build_failed = !door_texture;
+    }
+    it = kinds.emplace(tex, kind).first;
+  }
+  if (it->second != kDoor || !door_texture || base[0x82F0DF11u] != 0) return false;  // classic graphics: the N64 look
+  r5.u64 = door_texture;
+  return true;
+}
+
 void ge_jungle_set_texture(PPCRegister& r5) {
   if (r5.u32 && ge_egypt_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
+  if (r5.u32 && ge_aztec_door_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   if (r5.u32 && ge_aztec_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   // The level's checker objects (it has two) and the leaf each one becomes.
   struct Swap { uint32_t missing, leaf; };
