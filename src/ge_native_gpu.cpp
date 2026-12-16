@@ -382,7 +382,7 @@ constexpr uint32_t kDevVtxCntl = 10688;     // PA_SU_VTX_CNTL (0x2302): bit 0 = 
 
 // --- native device ----------------------------------------------------------
 
-constexpr uint32_t kTextureSlots = 1024;
+constexpr uint32_t kTextureSlots = 128;
 constexpr uint32_t kSamplerSlots = 64;  // sampler descriptors (set 3); 0 = the default sampler
 constexpr uint32_t kFrames = 3;  // frames in flight: a GPU clock stall doesn't block the game thread
 constexpr uint64_t kUploadSize = 288ull << 20;  // system memory; a level load fills most of a 96 MB third
