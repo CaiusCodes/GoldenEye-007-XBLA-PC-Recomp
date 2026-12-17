@@ -1225,11 +1225,71 @@ void ge_fix_shuttle_tank(uint8_t* base) {
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   }
 }
+// Control (stage 0x17), classic graphics (#49): beside the end lift's doors two
+// wall pieces of original\background\control\default.bin (8 vertices at file
+// offset 0xA4FF0, 24 bytes each: float3 position, normal, s/t, colour A R G B)
+// have a black vertex colour, so their texture is shaded to black: a black
+// panel behind the call buttons. The rest of that recess is 0x32 grey and the
+// N64 lift room has no black vertices; they get the recess's grey. (The
+// remastered background has the same positions with its own colour and other
+// bytes, so it never matches.)
+constexpr uint8_t kControlLiftWall[8][20] = {
+    {0x44, 0xB6, 0x16, 0x2C, 0x00, 0x00, 0x00, 0x00, 0xC5, 0x18, 0xF8, 0x1A, 0x00, 0x00, 0x01, 0xFE, 0x00, 0x00, 0x01, 0x77},
+    {0x44, 0xB6, 0x16, 0x2C, 0x35, 0x90, 0xC5, 0x78, 0xC5, 0x1B, 0x6E, 0x06, 0x00, 0x00, 0x01, 0xFE, 0x01, 0x00, 0x01, 0x77},
+    {0x44, 0xB6, 0x13, 0xC4, 0x42, 0x90, 0x5B, 0x61, 0xC5, 0x1B, 0x6E, 0x06, 0x00, 0x00, 0x01, 0xFE, 0x01, 0x00, 0xFF, 0x89},
+    {0x44, 0xB6, 0x13, 0xC4, 0x42, 0x90, 0x5B, 0x61, 0xC5, 0x18, 0xF8, 0x1A, 0x00, 0x00, 0x01, 0xFE, 0x00, 0x00, 0xFF, 0x89},
+    {0x44, 0xB6, 0x16, 0x2C, 0x43, 0x09, 0xCB, 0x98, 0xC5, 0x18, 0xF8, 0x1A, 0x00, 0x00, 0x02, 0x02, 0x01, 0x1F, 0xFF, 0xE1},
+    {0x44, 0xB6, 0x16, 0x2C, 0x43, 0x09, 0xCB, 0x98, 0xC5, 0x1B, 0x6E, 0x06, 0x00, 0x00, 0x02, 0x02, 0x01, 0x1F, 0xFF, 0xE1},
+    {0x44, 0xB6, 0x13, 0xC4, 0x42, 0xAA, 0x9A, 0x8A, 0xC5, 0x1B, 0x6E, 0x06, 0x00, 0x00, 0x02, 0x02, 0xFF, 0xE1, 0x00, 0x59},
+    {0x44, 0xB6, 0x16, 0x2C, 0x42, 0xAA, 0x9A, 0x8A, 0xC5, 0x18, 0xF8, 0x1A, 0x00, 0x00, 0x02, 0x02, 0x01, 0x1F, 0x00, 0x59},
+};
+constexpr uint8_t kControlLiftBlack[4] = {0xFF, 0x00, 0x00, 0x00};
+constexpr uint8_t kControlLiftGrey[4] = {0xFF, 0x32, 0x32, 0x32};
+
+bool ge_is_control_lift_wall(const uint8_t* q) {
+  for (int v = 0; v < 8; ++v) {
+    if (std::memcmp(q + 24 * v, kControlLiftWall[v], 20) != 0 ||
+        std::memcmp(q + 24 * v + 20, kControlLiftBlack, 4) != 0) return false;
+  }
+  return true;
+}
+
+int ge_patch_control_lift_in(uint8_t* base, uint32_t lo, uint32_t size) {
+  int patched = 0;
+  ge_for_each_readable(base + lo, base + lo + size, [&](uint8_t* p, uint8_t* const region_end) {
+    for (uint8_t* q = p; q + 8 * 24 <= region_end; q += 4) {
+      if (q[0] != 0x44 || q[1] != 0xB6 || q[2] != 0x16 || q[3] != 0x2C || !ge_is_control_lift_wall(q)) continue;
+      for (int v = 0; v < 8; ++v) std::memcpy(q + 24 * v + 20, kControlLiftGrey, 4);
+      ++patched;
+    }
+  });
+  return patched;
+}
+
+void ge_fix_control_lift(uint8_t* base) {
+  static uint32_t last_stage = 0;
+  static int calls = 0;
+  const uint32_t stage = LD32(base, 0x82423E00u);
+  if (stage != last_stage) {
+    last_stage = stage;
+    calls = 0;
+  }
+  if (stage != 0x17u) return;
+  // Every 2 s while the level loads, then every 10 s: a restart of the same
+  // mission reloads the background without changing the stage.
+  if (calls++ >= 5 && calls % 5 != 0) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  const int n = ge_patch_control_lift_in(base, 0xA0000000u, 0x20000000u);
+  if (n) {
+    REXKRNL_INFO("GECONTROLLIFT recoloured {} classic lift wall(s) (#49, search {:.0f} ms)", n,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  }
+}
 }  // namespace
 
 // Started from the per-frame input hook, alongside the mouse thread. Also runs
-// the Train gangway fix (#42), the Bunker 1 helipad ring fix (#41) and the
-// Aztec shuttle tank fix (#44).
+// the Train gangway fix (#42), the Bunker 1 helipad ring fix (#41), the
+// Aztec shuttle tank fix (#44) and the Control lift wall fix (#49).
 void ge_start_dam_spike_fix_once(uint8_t* base) {
   static std::atomic<bool> started{false};
   bool expected = false;
@@ -1241,6 +1301,7 @@ void ge_start_dam_spike_fix_once(uint8_t* base) {
       ge_fix_train_gangway(base);
       ge_fix_bunker_ring(base);
       ge_fix_shuttle_tank(base);
+      ge_fix_control_lift(base);
     }
   }).detach();
 }
