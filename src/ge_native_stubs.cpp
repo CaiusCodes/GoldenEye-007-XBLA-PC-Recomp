@@ -143,6 +143,8 @@ double NativeDisplayRefreshHz() {
     return double(mode->refresh_rate_numerator) / double(mode->refresh_rate_denominator);
   return mode->refresh_rate;
 }
+// No native texture cache to refresh (the classic renderer sees guest writes itself).
+void NativeRefreshTextures(uint32_t, uint32_t) {}
 #endif
 
 }  // namespace ge

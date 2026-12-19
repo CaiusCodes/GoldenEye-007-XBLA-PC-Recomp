@@ -4126,6 +4126,39 @@ void bind_target() {
   g.bound_scene = false;
 }
 
+// Texture bytes a fix rewrote in guest memory after the level loaded
+// (ge::NativeRefreshTextures, from ge_hooks.cpp's level fixes): level textures
+// are cached for the whole stage without looking at their bytes again, so the
+// cached copies over that physical range [lo, hi) are dropped and upload again.
+std::mutex g_refresh_mutex;
+uint32_t g_refresh_lo = 0, g_refresh_hi = 0;  // hi 0: nothing asked
+
+void refresh_patched_textures() {
+  uint32_t lo, hi;
+  {
+    std::lock_guard<std::mutex> lock(g_refresh_mutex);
+    lo = g_refresh_lo;
+    hi = g_refresh_hi;
+    g_refresh_hi = 0;
+  }
+  if (!hi) return;
+  size_t n = 0;
+  for (auto it = g.textures_by_fetch.begin(); it != g.textures_by_fetch.end();) {
+    ResolvedTexture& t = it->second;
+    // Every guest view of physical memory (0xA0, 0xC0, 0xE0) keeps the physical
+    // address in its low 29 bits; the 0xE0000000 view can sit a page off it.
+    const uint32_t p = t.addr & 0x1FFFFFFFu;
+    if (t.addr && !t.icon && p < hi + 0x1000u && p + t.span + 0x1000u > lo) {
+      if (t.texture) g.retired_textures.push_back({g.frames, std::move(t.texture), t.slot});
+      it = g.textures_by_fetch.erase(it);  // (one on the worker is dropped with its job)
+      ++n;
+    } else {
+      ++it;
+    }
+  }
+  REXKRNL_INFO("GENATIVE {} cached texture(s) over rewritten memory {:08X}-{:08X} upload again", n, lo, hi);
+}
+
 void begin_frame() {
   if (g.recording) return;
   prebuild_check_stage();
@@ -4205,6 +4238,7 @@ void begin_frame() {
     g.index_cache.clear();
     if (geometry) REXKRNL_INFO("GENATIVE stage {}: {} cached geometry buffers released", stage, geometry);
   }
+  refresh_patched_textures();
   if (g_interp.on) {
     g_interp.cur.clear();
     g_interp.next_pending = false;
@@ -7294,6 +7328,18 @@ bool NativeDeviceLost() { return false; }
 uint64_t NativePicturesShown() { return g_pictures_new.load(std::memory_order_relaxed); }  // (repeats left out)
 bool NativeFrameRateOn() { return g_interp.on; }
 double NativeDisplayRefreshHz() { return display_refresh_hz(); }
+// A level fix rewrote texture bytes at guest physical [lo, hi): the native
+// renderer's cached copies there upload again at its next frame (any thread).
+void NativeRefreshTextures(uint32_t phys_lo, uint32_t phys_hi) {
+  std::lock_guard<std::mutex> lock(g_refresh_mutex);
+  if (g_refresh_hi) {
+    g_refresh_lo = std::min(g_refresh_lo, phys_lo);
+    g_refresh_hi = std::max(g_refresh_hi, phys_hi);
+  } else {
+    g_refresh_lo = phys_lo;
+    g_refresh_hi = phys_hi;
+  }
+}
 }  // namespace ge
 #define NATIVE_ON() ge::NativeRendererActive()
 

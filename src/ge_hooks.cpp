@@ -292,6 +292,7 @@ void RestartSelf();
 void NativeReportDeviceLost();  // ge_native_gpu.cpp
 bool NativeDeviceLost();
 void NativeEnableDred();
+void NativeRefreshTextures(uint32_t phys_lo, uint32_t phys_hi);  // ge_native_gpu.cpp
 namespace {
 // The device loss is seen by the presenter's hook and, when drawing faults on
 // the lost device, by the crash filter: the first one restarts the game.
@@ -1269,24 +1270,60 @@ constexpr uint8_t kControlLiftPanelNew[4][24] = {
 constexpr uint8_t kControlLiftPanelTop[4] = {0x42, 0xAF, 0xDA, 0x60};     // 87.93 (big-endian float)
 constexpr uint8_t kControlLiftPanelBottom[4] = {0x42, 0x8B, 0x1B, 0x8C};  // 69.55
 
-// Returns the classic walls recoloured and adds the remastered panels moved to *panels.
-int ge_patch_control_lift_in(uint8_t* base, uint32_t lo, uint32_t size, int* panels) {
-  int patched = 0;
+// Issue #48: the remastered floor of Trevelyan's storage room (512x512 BC1
+// normal map, tiled, 16-bit swapped) stores its flat areas as one block
+// repeated 14641 times: endpoints (132,126,255) / (123,130,255) with indices
+// that alternate the 1/3 and 2/3 mixes, (129,127) and (126,128), in a fixed
+// 4x4 clover. The floor's shiny highlight turns that tiny tilt into a visible
+// dotted pattern when looking almost straight down. All sixteen texels get the
+// 1/3 mix, the one most of them already had (the tile edges are other blocks).
+constexpr uint8_t kControlFloorDither[8] = {0x83, 0xFF, 0x7C, 0x1F, 0xEE, 0xAA, 0xAE, 0xBA};
+constexpr uint8_t kControlFloorFlat[8] = {0x83, 0xFF, 0x7C, 0x1F, 0xAA, 0xAA, 0xAA, 0xAA};
+
+struct GeControlPatch {
+  int walls = 0, panels = 0, floor_blocks = 0;
+  uint32_t floor_lo = 0xFFFFFFFFu, floor_hi = 0;  // guest addresses of the floor blocks rewritten
+};
+
+// The lift's classic walls recoloured, its remastered panel moved, the storage floor's dither smoothed.
+void ge_patch_control_in(uint8_t* base, uint32_t lo, uint32_t size, GeControlPatch& r) {
+  const uint8_t* checked_page = nullptr;
+  bool floor_page = false;
   ge_for_each_readable(base + lo, base + lo + size, [&](uint8_t* p, uint8_t* const region_end) {
     for (uint8_t* q = p; q + 8 * 24 <= region_end; q += 4) {
+      if (q[0] == 0x83) {
+        // A floor block (8-byte aligned) in a 4 KB page that holds at least 16 of them (or ones
+        // done already): the texture itself, blocks beside the tile edges included.
+        if (q[1] != 0xFF || ((q - base) & 7) != 0 || std::memcmp(q, kControlFloorDither, 8) != 0) continue;
+        uint8_t* const page = base + ((q - base) & ~ptrdiff_t(0xFFF));
+        if (page != checked_page) {
+          checked_page = page;
+          int n = 0;
+          for (uint8_t* b = std::max(page, p); b + 8 <= std::min(page + 0x1000, region_end); b += 8)
+            n += std::memcmp(b, kControlFloorDither, 8) == 0 || std::memcmp(b, kControlFloorFlat, 8) == 0;
+          floor_page = n >= 16;
+        }
+        if (floor_page) {
+          std::memcpy(q + 4, kControlFloorFlat + 4, 4);
+          const uint32_t a = static_cast<uint32_t>(q - base);
+          r.floor_lo = std::min(r.floor_lo, a);
+          r.floor_hi = std::max(r.floor_hi, a + 8);
+          ++r.floor_blocks;
+        }
+        continue;
+      }
       if (q[0] != 0x44 || q[1] != 0xB6) continue;
       if (q[2] == 0x16 && q[3] == 0x2C && ge_is_control_lift_wall(q)) {
         for (int v = 0; v < 8; ++v) std::memcpy(q + 24 * v + 20, kControlLiftGrey, 4);
-        ++patched;
+        ++r.walls;
       } else if (q[2] == 0x13 && q[3] == 0xC4 && std::memcmp(q, kControlLiftPanelNew, sizeof(kControlLiftPanelNew)) == 0) {
         for (int v = 0; v < 4; ++v) {
           std::memcpy(q + 24 * v + 4, (v == 0 || v == 3) ? kControlLiftPanelTop : kControlLiftPanelBottom, 4);
         }
-        ++*panels;
+        ++r.panels;
       }
     }
   });
-  return patched;
 }
 
 void ge_fix_control_lift(uint8_t* base) {
@@ -1302,18 +1339,22 @@ void ge_fix_control_lift(uint8_t* base) {
   // mission reloads the background without changing the stage.
   if (calls++ >= 5 && calls % 5 != 0) return;
   const auto t0 = std::chrono::steady_clock::now();
-  int panels = 0;
-  const int n = ge_patch_control_lift_in(base, 0xA0000000u, 0x20000000u, &panels);
-  if (n || panels) {
-    REXKRNL_INFO("GECONTROLLIFT recoloured {} classic lift wall(s), lowered {} remastered lift panel(s) (#49, search {:.0f} ms)",
-                 n, panels, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  GeControlPatch r;
+  ge_patch_control_in(base, 0xA0000000u, 0x20000000u, r);
+  // The native renderer keeps level textures for the whole stage: have it upload the floor again.
+  if (r.floor_blocks) ge::NativeRefreshTextures(r.floor_lo & 0x1FFFFFFFu, ((r.floor_hi - 1) & 0x1FFFFFFFu) + 1);
+  if (r.walls || r.panels || r.floor_blocks) {
+    REXKRNL_INFO("GECONTROLLIFT recoloured {} classic lift wall(s), lowered {} remastered lift panel(s) (#49), "
+                 "smoothed {} storage floor normal-map block(s) (#48, search {:.0f} ms)",
+                 r.walls, r.panels, r.floor_blocks,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   }
 }
 }  // namespace
 
 // Started from the per-frame input hook, alongside the mouse thread. Also runs
 // the Train gangway fix (#42), the Bunker 1 helipad ring fix (#41), the
-// Aztec shuttle tank fix (#44) and the Control lift wall fix (#49).
+// Aztec shuttle tank fix (#44) and the Control lift and floor fixes (#49, #48).
 void ge_start_dam_spike_fix_once(uint8_t* base) {
   static std::atomic<bool> started{false};
   bool expected = false;
