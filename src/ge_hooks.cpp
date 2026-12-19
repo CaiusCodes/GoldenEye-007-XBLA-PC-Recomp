@@ -1254,13 +1254,36 @@ bool ge_is_control_lift_wall(const uint8_t* q) {
   return true;
 }
 
-int ge_patch_control_lift_in(uint8_t* base, uint32_t lo, uint32_t size) {
+// The call-button panel beside that lift is one textured quad on the wall.
+// Classic (file 0xBD22C) puts it on the hazard stripe like the N64 (y 69.55 to
+// 87.93); the remastered background (new\background\control\default.bin,
+// 0xBDCF8) has the same quad 16.18 units higher (85.73 to 104.10), so it
+// jumped when graphics were toggled. The remastered quad gets the classic
+// heights; it draws cleanly over the stripe there.
+constexpr uint8_t kControlLiftPanelNew[4][24] = {
+    {0x44, 0xB6, 0x13, 0xC4, 0x42, 0xD0, 0x33, 0x9A, 0xC5, 0x1A, 0x9C, 0x0C, 0x00, 0x00, 0x02, 0x01, 0x00, 0x01, 0x00, 0x01, 0xFF, 0x32, 0x32, 0x32},
+    {0x44, 0xB6, 0x13, 0xC4, 0x42, 0xAB, 0x74, 0xC6, 0xC5, 0x1A, 0x9C, 0x0C, 0x00, 0x00, 0x02, 0x01, 0x00, 0x01, 0x01, 0x73, 0xFF, 0x32, 0x32, 0x32},
+    {0x44, 0xB6, 0x13, 0xC4, 0x42, 0xAB, 0x74, 0xC6, 0xC5, 0x19, 0xCA, 0x13, 0x00, 0x00, 0x02, 0x01, 0x00, 0xFE, 0x01, 0x73, 0xFF, 0x32, 0x32, 0x32},
+    {0x44, 0xB6, 0x13, 0xC4, 0x42, 0xD0, 0x33, 0x9A, 0xC5, 0x19, 0xCA, 0x13, 0x00, 0x00, 0x02, 0x01, 0x00, 0xFE, 0x00, 0x01, 0xFF, 0x32, 0x32, 0x32},
+};
+constexpr uint8_t kControlLiftPanelTop[4] = {0x42, 0xAF, 0xDA, 0x60};     // 87.93 (big-endian float)
+constexpr uint8_t kControlLiftPanelBottom[4] = {0x42, 0x8B, 0x1B, 0x8C};  // 69.55
+
+// Returns the classic walls recoloured and adds the remastered panels moved to *panels.
+int ge_patch_control_lift_in(uint8_t* base, uint32_t lo, uint32_t size, int* panels) {
   int patched = 0;
   ge_for_each_readable(base + lo, base + lo + size, [&](uint8_t* p, uint8_t* const region_end) {
     for (uint8_t* q = p; q + 8 * 24 <= region_end; q += 4) {
-      if (q[0] != 0x44 || q[1] != 0xB6 || q[2] != 0x16 || q[3] != 0x2C || !ge_is_control_lift_wall(q)) continue;
-      for (int v = 0; v < 8; ++v) std::memcpy(q + 24 * v + 20, kControlLiftGrey, 4);
-      ++patched;
+      if (q[0] != 0x44 || q[1] != 0xB6) continue;
+      if (q[2] == 0x16 && q[3] == 0x2C && ge_is_control_lift_wall(q)) {
+        for (int v = 0; v < 8; ++v) std::memcpy(q + 24 * v + 20, kControlLiftGrey, 4);
+        ++patched;
+      } else if (q[2] == 0x13 && q[3] == 0xC4 && std::memcmp(q, kControlLiftPanelNew, sizeof(kControlLiftPanelNew)) == 0) {
+        for (int v = 0; v < 4; ++v) {
+          std::memcpy(q + 24 * v + 4, (v == 0 || v == 3) ? kControlLiftPanelTop : kControlLiftPanelBottom, 4);
+        }
+        ++*panels;
+      }
     }
   });
   return patched;
@@ -1279,10 +1302,11 @@ void ge_fix_control_lift(uint8_t* base) {
   // mission reloads the background without changing the stage.
   if (calls++ >= 5 && calls % 5 != 0) return;
   const auto t0 = std::chrono::steady_clock::now();
-  const int n = ge_patch_control_lift_in(base, 0xA0000000u, 0x20000000u);
-  if (n) {
-    REXKRNL_INFO("GECONTROLLIFT recoloured {} classic lift wall(s) (#49, search {:.0f} ms)", n,
-                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  int panels = 0;
+  const int n = ge_patch_control_lift_in(base, 0xA0000000u, 0x20000000u, &panels);
+  if (n || panels) {
+    REXKRNL_INFO("GECONTROLLIFT recoloured {} classic lift wall(s), lowered {} remastered lift panel(s) (#49, search {:.0f} ms)",
+                 n, panels, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   }
 }
 }  // namespace
