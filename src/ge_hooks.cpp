@@ -76,6 +76,7 @@ HWND g_game_hwnd_for_resize();
 namespace ge { void ApplyPlayerName(const std::string& requested); }
 namespace ge { void PersistSettings(); }  // ge_native_menu.cpp: save ge.toml
 namespace ge { bool NativeRendererActive(); }  // ge_native_menu.cpp: fixed for the run
+namespace ge { void NativeRefreshTextures(uint32_t phys_lo, uint32_t phys_hi); }  // ge_native_gpu.cpp / ge_native_stubs.cpp
 namespace ge { void TestEnterText(const std::string& text); }  // ge_native_menu.cpp
 namespace ge { void TestToggleReady(); void LobbyPollTick(uint8_t* base, uint32_t menu); }  // ge_native_menu.cpp
 namespace { void ge_rename_tick(PPCContext& ctx, uint8_t* base); }  // below: a new player name
@@ -292,7 +293,6 @@ void RestartSelf();
 void NativeReportDeviceLost();  // ge_native_gpu.cpp
 bool NativeDeviceLost();
 void NativeEnableDred();
-void NativeRefreshTextures(uint32_t phys_lo, uint32_t phys_hi);  // ge_native_gpu.cpp
 namespace {
 // The device loss is seen by the presenter's hook and, when drawing faults on
 // the lost device, by the crash filter: the first one restarts the game.
