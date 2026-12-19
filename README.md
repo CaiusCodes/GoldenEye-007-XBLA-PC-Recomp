@@ -26,7 +26,7 @@ Free and open-source.
 
 - **Native renderer:** Plume on DirectX 12 (Vulkan on Linux), with fallbacks to Vulkan and the classic renderer.
 - **Classic and enhanced graphics:** switch between the original N64 look and the remaster at any time with F or RB
-- **Widescreen and ultrawide support:** 4:3, 16:9 or 21:9
+- **Widescreen and ultrawide support:** 4:3, 16:9, 21:9 or 32:9
 - **Render scaling:** 1x, 1.5x, 2x or 3x the original 720p, up to 4K, with AMD FSR upscaling
 - **Image quality:** 2x or 4x MSAA, FXAA and up to 16x anisotropic filtering
 - **Display options:** fullscreen or windowed, V-Sync and FPS counter

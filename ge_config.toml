@@ -1014,3 +1014,28 @@ address = 0x820EBA88
 name = "ge_match_handicap_factor"
 registers = ["f1"]
 after_instruction = true
+# 32:9 (Screen Ratio, ge_screen_ratio_tick in ge_hooks.cpp): the game's 21:9
+# mode with its 21:9 numbers made 32:9 (ge_wide_*): the picture's shape
+# (sub_820C32B8's 21/9), the pause watch's own perspective (sub_820C4A68), how
+# far a gamepad moves the crosshair while aiming (sub_820B99E8), and the width
+# of the health and armour bars' fixed 4:3 view (sub_820B3338).
+[[midasm_hook]]
+address = 0x820C330C
+name = "ge_wide_aspect"
+registers = ["f1"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820C4C48
+name = "ge_wide_watch_aspect"
+registers = ["f2"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820BBBFC
+name = "ge_wide_aim_reach"
+registers = ["f0"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B33B0
+name = "ge_wide_health_bars"
+registers = ["f3", "f4"]
+after_instruction = false

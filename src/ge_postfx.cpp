@@ -307,17 +307,19 @@ void BackdropBars::OnDraw(ImGuiIO& io) {
     if (ax > 0.0f && ay > 0.0f) shown = ax / ay;
   }
   // The desk fills the bars only where the menus are narrower than the game's
-  // own picture: Screen Ratio 21:9, whose menus stay 16:9. With 4:3 or 16:9 on
-  // a wider screen the game itself has black bars, so the menus keep them too,
-  // and the desk inside the picture is laid out for the picture's shape (as on
-  // a screen of that shape), not cropped from a window-wide desk.
+  // own picture: Screen Ratio 21:9 or 32:9, whose menus stay 16:9. With 4:3 or
+  // 16:9 on a wider screen the game itself has black bars, so the menus keep
+  // them too, and the desk inside the picture is laid out for the picture's
+  // shape (as on a screen of that shape), not cropped from a window-wide desk.
   const std::string ratio = rex::cvar::GetFlagByName("ge_screen_ratio");
   const float game_shape = ratio == "4:3"    ? 4.0f / 3.0f
                            : ratio == "16:9" ? 16.0f / 9.0f
                            : ratio == "21:9" ? 21.0f / 9.0f
+                           : ratio == "32:9" ? 32.0f / 9.0f
                            : window < 1.55f  ? 4.0f / 3.0f  // auto: the window's shape
-                           : window >= 2.2f  ? 21.0f / 9.0f
-                                             : 16.0f / 9.0f;
+                           : window < 2.2f   ? 16.0f / 9.0f
+                           : window < 2.9f   ? 21.0f / 9.0f
+                                             : 32.0f / 9.0f;
   const bool desk_bars = game_shape > shown + 0.01f && std::fabs(window - shown) >= 0.01f;
   // The shape the renderers lay the desk out for (ge_backdrop_window_aspect).
   const float desk_shape = desk_bars ? window : shown;

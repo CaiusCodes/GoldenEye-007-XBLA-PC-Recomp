@@ -4760,11 +4760,58 @@ void ge_jungle_set_texture(PPCRegister& r5) {
 // 16:9, 13 = 21:9, neither = 4:3. ge_screen_ratio (PC Settings > Video) picks
 // it; on Auto it follows the window's shape: a window close to 4:3 gets 4:3,
 // one about as wide as 21:9 (fullscreen on an ultrawide screen, or a window
-// stretched that far) gets 21:9, anything else 16:9. The game shapes its 16:9
-// frame for the chosen TV, so the frame is presented at that shape too (4:3
-// and 21:9; 16:9 is the frame's own), with bars where the window differs.
+// stretched that far) gets 21:9, one about as wide as 32:9 (a super-ultrawide
+// screen) gets 32:9, anything else 16:9. The game shapes its 16:9 frame for the
+// chosen TV, so the frame is presented at that shape too (4:3, 21:9 and 32:9;
+// 16:9 is the frame's own), with bars where the window differs.
+//
+// 32:9 is the game's own 21:9 mode made wider: the game keeps option 13 and
+// takes its 21:9 code paths, and four hooks swap the one shape-specific
+// number each of those paths uses (see ge_wide_*). The game asks for the
+// picture's shape through one getter (sub_820C32B8: 4/3, 16/9 or 21/9), and the
+// view, HUD and split-screen layouts all follow that number.
 REXCVAR_DEFINE_STRING(ge_screen_ratio, "auto", "Video",
-                      "Screen ratio: auto (follow the window's shape), 4:3, 16:9 or 21:9");
+                      "Screen ratio: auto (follow the window's shape), 4:3, 16:9, 21:9 or 32:9");
+// The screen ratio is 32:9 in a mission (the game's 21:9 mode widened).
+std::atomic<bool> g_ratio_32x9{false};
+// Window shape -> ratio for Auto: 0 4:3, 1 16:9, 2 21:9, 3 32:9. 2.9 sits
+// between 21:9 screens (2.33 to 2.39) and 32:9 ones (3.56).
+int ge_ratio_for_window(float aspect) {
+  return aspect < 1.55f ? 0 : aspect < 2.2f ? 1 : aspect < 2.9f ? 2 : 3;
+}
+
+// The picture's shape, sub_820C32B8: its 21:9 return (lfs f1 at 0x820C330C)
+// becomes 32/9.
+void ge_wide_aspect(PPCRegister& f1) {
+  if (g_ratio_32x9.load(std::memory_order_relaxed)) f1.f64 = static_cast<double>(32.0f / 9.0f);
+}
+// The pause watch's own perspective (sub_820C4A68 picks 4/3, 16/9 or 21/9
+// inline; its 21:9 load is at 0x820C4C48).
+void ge_wide_watch_aspect(PPCRegister& f2) {
+  if (g_ratio_32x9.load(std::memory_order_relaxed)) f2.f64 = static_cast<double>(32.0f / 9.0f);
+}
+// Aiming with a gamepad (sub_820B99E8 -> sub_820A4828): the stick moves the
+// crosshair across a part of the screen's width, 0.75 of it in 16:9 and 0.8333
+// in 21:9 (lfs f0 at 0x820BBBFC). 32:9 keeps 21:9's reach in degrees (the same
+// part of the view as 21:9), not in screen widths, so aiming feels the same
+// and the crosshair does not wander off to the edges of a very wide screen.
+void ge_wide_aim_reach(PPCRegister& f0) {
+  if (g_ratio_32x9.load(std::memory_order_relaxed))
+    f0.f64 = static_cast<double>(static_cast<float>(f0.f64 * (21.0 / 32.0)));
+}
+
+// The health and armour bars shown when Bond is hit (sub_820B3338) are drawn
+// in a fixed 1600x1200 view (left -800, right 800 in f3/f4 for sub_8238B608),
+// whatever the screen's shape, so the game's wide modes stretch them with the
+// picture: at 21:9 they are 1.3x as wide as at 16:9, and at 32:9 they would be
+// 2x. 32:9 widens that view by 32/21, so the bars keep their 21:9 size and
+// place (the same distance from the middle as on a 21:9 screen).
+void ge_wide_health_bars(PPCRegister& f3, PPCRegister& f4) {
+  if (!g_ratio_32x9.load(std::memory_order_relaxed)) return;
+  f3.f64 = static_cast<double>(static_cast<float>(f3.f64 * (32.0 / 21.0)));
+  f4.f64 = static_cast<double>(static_cast<float>(f4.f64 * (32.0 / 21.0)));
+}
+
 void ge_screen_ratio_tick(uint8_t* base) {
   static int countdown = 0;
   static int shown = -1;
@@ -4791,17 +4838,21 @@ void ge_screen_ratio_tick(uint8_t* base) {
   RECT rc;
   if (!hwnd || !GetClientRect(hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return;
   const float aspect = static_cast<float>(rc.right) / static_cast<float>(rc.bottom);
-  int ratio = aspect < 1.55f ? 0 : aspect >= 2.2f ? 2 : 1;  // 0 4:3, 1 16:9, 2 21:9
+  int ratio = ge_ratio_for_window(aspect);  // 0 4:3, 1 16:9, 2 21:9, 3 32:9
   const std::string chosen = REXCVAR_GET(ge_screen_ratio);
   if (chosen == "4:3") ratio = 0;
   else if (chosen == "16:9") ratio = 1;
   else if (chosen == "21:9") ratio = 2;
+  else if (chosen == "32:9") ratio = 3;
   // The game's own 21:9 front-end squeezes the menus into part of the frame
   // and leaves the rest black, so the menus stay 16:9 (with side bars on an
-  // ultrawide window); missions use 21:9.
-  if (ratio == 2 && LD32(base, GE_CURRENT_STAGE) == GE_TITLE_STAGE) ratio = 1;
+  // ultrawide window); missions use 21:9 or 32:9.
+  if (ratio >= 2 && LD32(base, GE_CURRENT_STAGE) == GE_TITLE_STAGE) ratio = 1;
   const uint32_t word = LD32(base, profile + 0x298u);
-  const uint32_t want = (word & ~0x3000u) | (ratio == 2 ? 0x2000u : ratio == 1 ? 0x1000u : 0u);
+  const uint32_t want = (word & ~0x3000u) | (ratio >= 2 ? 0x2000u : ratio == 1 ? 0x1000u : 0u);
+  // The 32:9 numbers go in with the option bit, so the game never sees 21:9
+  // with 32:9 numbers or the other way round.
+  g_ratio_32x9.store(ratio == 3, std::memory_order_relaxed);
   if (want != word) ST32(base, profile + 0x298u, want);
   if (ratio == shown) return;
   shown = ratio;
@@ -4809,9 +4860,9 @@ void ge_screen_ratio_tick(uint8_t* base) {
     applied_at = polls;
     REXKRNL_INFO("GEBOOTCOVER first ratio at poll {}", polls);
   }
-  static const char* const kX[] = {"4", "0", "21"};
-  static const char* const kY[] = {"3", "0", "9"};
-  static const char* const kName[] = {"4:3", "16:9", "21:9"};
+  static const char* const kX[] = {"4", "0", "21", "32"};
+  static const char* const kY[] = {"3", "0", "9", "9"};
+  static const char* const kName[] = {"4:3", "16:9", "21:9", "32:9"};
   rex::cvar::SetFlagByName("present_aspect_x", kX[ratio]);
   rex::cvar::SetFlagByName("present_aspect_y", kY[ratio]);
   REXKRNL_INFO("GERATIO window {}x{} -> screen ratio {}", rc.right, rc.bottom, kName[ratio]);
@@ -5110,6 +5161,7 @@ bool g_test_menu_xy = false;  // test pipe: "MENUXY=x,y" places the menu crossha
 float g_test_menu_x = 0.f, g_test_menu_y = 0.f;
 bool g_test_kill_other = false;
 bool g_test_die = false;  // test pipe: "DIE" kills this PC's player (ge_view_turn_begin)
+int g_test_hurt = 0;  // test pipe: "HURT=n" hits this PC's player for n/100 (ge_view_turn_begin)
 int g_test_fire = 0;  // test pipe: "FIRE=n" pulls the right trigger n times (12 polls each)
 int g_test_mouse_dx = 0, g_test_mouse_dy = 0, g_test_mouse_polls = 0;  // test pipe: "MOUSE=dx,dy,polls"
 
@@ -5246,6 +5298,10 @@ void ge_script_read_new_lines() {
         }
         if (word == "DIE") {  // test: this PC's player dies at its next view turn
           g_test_die = true;
+          continue;
+        }
+        if (word.rfind("HURT=", 0) == 0) {  // test: a hit of n/100 on this PC's player (damage HUD)
+          g_test_hurt = std::atoi(word.c_str() + 5);
           continue;
         }
         if (word == "KILLOTHER") {  // test: the other PC's player dies here (as a kill would)
@@ -7324,6 +7380,17 @@ void ge_view_turn_begin() {
     STF32(base, player + 488u, 0.f);
     const PPCContext saved = *ctx;
     sub_820BEBD0(*ctx, base);
+    *ctx = saved;
+  }
+  if (g_test_hurt > 0 && player != 0 && static_cast<int32_t>(LD32(base, player + 8528u)) == 0 &&
+      LD32(base, player + 480u) == 0) {  // test only: a hit from in front, as a guard's
+    const PPCContext saved = *ctx;
+    ctx->f1.f64 = g_test_hurt / 100.0;
+    ctx->f2.f64 = 0.0;
+    ctx->r5.s64 = -1;
+    ctx->r6.s64 = 0;
+    g_test_hurt = 0;
+    sub_820BF428(*ctx, base);
     *ctx = saved;
   }
   if (g_test_kill_other && ge::g_hidden_view && LD32(base, player + 480u) == 0) {

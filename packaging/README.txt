@@ -97,8 +97,8 @@ Help & Options on the main menu holds the PC settings:
                      look up/down with the move stick keep the original
                      controls.
   Video Settings    windowed or fullscreen, window size (up to 3840x2160),
-                     screen ratio (4:3, 16:9 or 21:9; the window sizes
-                     offered follow it), V-Sync, render scale (1x =
+                     screen ratio (4:3, 16:9, 21:9 or 32:9; the window
+                     sizes offered follow it), V-Sync, render scale (1x =
                      1280x720 by default; 1.5x (new renderer), 2x and 3x
                      look sharper, need a stronger graphics card and
                      restart the game), upscaling (FSR or off), texture

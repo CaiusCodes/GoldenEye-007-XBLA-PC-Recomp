@@ -252,11 +252,12 @@ struct WindowSize {
 constexpr WindowSize kWindowSizes[] = {
     {1024, 768, "4:3"},   {1440, 1080, "4:3"},  {1280, 720, "16:9"},
     {1600, 900, "16:9"},  {1920, 1080, "16:9"}, {2560, 1440, "16:9"},
-    {3840, 2160, "16:9"}, {2560, 1080, "21:9"}, {3440, 1440, "21:9"}};
+    {3840, 2160, "16:9"}, {2560, 1080, "21:9"}, {3440, 1440, "21:9"},
+    {3840, 1080, "32:9"}, {5120, 1440, "32:9"}};
 // The Screen Ratio in use: the chosen one, or for "auto" (the default, and
 // older ge.toml files) the shape of the window, or of the screen in
 // fullscreen, by the same rule as ge_screen_ratio_tick. The Video page offers
-// only 4:3, 16:9 and 21:9, starting from this one.
+// only 4:3, 16:9, 21:9 and 32:9, starting from this one.
 std::string EffectiveScreenRatio() {
   const std::string chosen = GetS("ge_screen_ratio");
   if (chosen != "auto") return chosen;
@@ -282,7 +283,7 @@ std::string EffectiveScreenRatio() {
   }
   if (w <= 0 || h <= 0) return "16:9";
   const float aspect = static_cast<float>(w) / static_cast<float>(h);
-  return aspect < 1.55f ? "4:3" : aspect >= 2.2f ? "21:9" : "16:9";
+  return aspect < 1.55f ? "4:3" : aspect < 2.2f ? "16:9" : aspect < 2.9f ? "21:9" : "32:9";
 }
 
 // Every size of the shape, whether or not it fits on this screen: a size bigger
@@ -786,7 +787,7 @@ std::vector<Row> BuildPage(Page page) {
             }
             return GetS("ge_window_width") + "x" + GetS("ge_window_height");
           });
-      // The game's TV shape (ge_hooks.cpp): 4:3, 16:9 or 21:9 (an "auto"
+      // The game's TV shape (ge_hooks.cpp): 4:3, 16:9, 21:9 or 32:9 (an "auto"
       // setting shows as the shape it follows). Choosing a shape in a window
       // also moves the window to the nearest size of that shape, so the picture
       // fills it (fullscreen keeps the screen's shape, with bars where the two
@@ -794,12 +795,12 @@ std::vector<Row> BuildPage(Page page) {
       AddAction(
           rows, "Screen Ratio:",
           [] {
-            static const char* const kOrder[] = {"4:3", "16:9", "21:9"};
+            static const char* const kOrder[] = {"4:3", "16:9", "21:9", "32:9"};
             const std::string cur = EffectiveScreenRatio();
             int i = 0;
-            for (int k = 0; k < 3; ++k)
+            for (int k = 0; k < 4; ++k)
               if (cur == kOrder[k]) i = k;
-            const std::string next = kOrder[(i + 1) % 3];
+            const std::string next = kOrder[(i + 1) % 4];
             SetS("ge_screen_ratio", next);
             if (GetB("fullscreen")) return;
             const int w = std::atoi(GetS("ge_window_width").c_str());
