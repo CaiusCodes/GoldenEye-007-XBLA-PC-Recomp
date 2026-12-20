@@ -4790,6 +4790,44 @@ void ge_wide_aspect(PPCRegister& f1) {
 void ge_wide_watch_aspect(PPCRegister& f2) {
   if (g_ratio_32x9.load(std::memory_order_relaxed)) f2.f64 = static_cast<double>(32.0f / 9.0f);
 }
+// The pause watch at 32:9. Raising the watch brings Bond's arm up at the
+// game's 60 degree view, then zooms in on the face. The arm model stops just
+// past the elbow: 21:9 is wide enough to leave that end off the left of the
+// picture, 32:9 is not. The game draws the hands in a second pass with their
+// own projection (sub_8209EC28's second view loop sets it from the view's FOV
+// at bondview+4728 through sub_8210E310, the call at 0x8209EEA4), so at 32:9
+// that pass alone gets a narrower FOV while the arm is up: the arm looks held
+// closer to the eye and reaches a little further across the 32:9 picture than
+// it does across a 21:9 one, while the level keeps the full 32:9 view (no zoom). The
+// view stays centred on the watch, so the watch keeps its place. Once the
+// zoom is narrower than that (about 39 degrees) nothing changes, so the open
+// watch is the game's own. Eased in and out over about an eighth of a second
+// as the arm comes up (states 3-7, 12; 1, 2 and 8 move the gun).
+void ge_wide_watch_hands(PPCRegister& f1) {
+  using clock = std::chrono::steady_clock;
+  static double blend = 0.0;
+  static clock::time_point last{};
+  const clock::time_point now = clock::now();
+  const double dt = last.time_since_epoch().count() == 0
+                        ? 0.0
+                        : std::min(0.1, std::chrono::duration<double>(now - last).count());
+  last = now;
+  uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
+  const uint32_t player = LD32(base, 0x82F1FAACu);
+  const uint32_t cam = LD32(base, 0x8272D54Cu);
+  const uint32_t st = player ? LD32(base, player + 0x2E8u) : 0u;
+  const bool arm_up = (st >= 3 && st <= 7) || st == 12;
+  blend = arm_up ? std::min(1.0, blend + dt / 0.125) : std::max(0.0, blend - dt / 0.125);
+  if (blend <= 0.0 || !cam || !g_ratio_32x9.load(std::memory_order_relaxed)) return;
+  const double aspect = LDF32(base, cam + 12u);  // this view's shape (split-screen views are not 32:9)
+  if (!(aspect > 2.4)) return;
+  constexpr double kHalf = 3.14159265358979323846 / 360.0;
+  const double max_across = std::tan(60.0 * kHalf) * 2.15;  // a little narrower than 21:9 (2.33): 21:9 itself only just hides the end
+  const double across = std::tan(f1.f64 * kHalf) * aspect;
+  if (across <= max_across) return;
+  const double want = across + (max_across - across) * blend;
+  f1.f64 = static_cast<double>(static_cast<float>(std::atan(want / aspect) / kHalf));
+}
 // Aiming with a gamepad (sub_820B99E8 -> sub_820A4828): the stick moves the
 // crosshair across a part of the screen's width, 0.75 of it in 16:9 and 0.8333
 // in 21:9 (lfs f0 at 0x820BBBFC). 32:9 keeps 21:9's reach in degrees (the same

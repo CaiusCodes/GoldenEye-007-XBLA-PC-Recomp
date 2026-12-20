@@ -1031,6 +1031,11 @@ name = "ge_wide_aspect"
 registers = ["f1"]
 after_instruction = true
 [[midasm_hook]]
+address = 0x8209EEA4
+name = "ge_wide_watch_hands"
+registers = ["f1"]
+after_instruction = false
+[[midasm_hook]]
 address = 0x820C4C48
 name = "ge_wide_watch_aspect"
 registers = ["f2"]
