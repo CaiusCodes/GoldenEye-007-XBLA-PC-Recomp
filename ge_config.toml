@@ -250,6 +250,12 @@ address = 0x820F1FC0
 name = "ge_other_row_select"
 registers = ["r11"]
 after_instruction = true
+# Other Settings: the game's own toggle rows play the menu sound (199) like the rows we add.
+[[midasm_hook]]
+address = 0x820F2288
+name = "ge_other_option_sound"
+registers = ["r4"]
+after_instruction = false
 # Audio Settings / Other Settings share this page: the hovered row once the game
 # has worked it out (Other Settings has no volume bars to drag, Audio Settings
 # no rows below them).

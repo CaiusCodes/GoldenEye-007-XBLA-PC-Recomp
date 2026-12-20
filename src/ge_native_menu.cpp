@@ -1689,6 +1689,14 @@ void ge_other_row_select(PPCRegister& r11) {
   }
 }
 
+// The page's sound once a row is chosen (0x820F2288, bl sub_82144920 with the
+// id in r4): the game's own toggle rows play its option click (18), the rows
+// added here the menu sound (199). On Other Settings they all play 199, so the
+// list sounds the same all the way down; Audio Settings' volume bars keep 18.
+void ge_other_option_sound(PPCRegister& r4) {
+  if (g_other_mode == OtherMode::Settings && r4.u32 == 18u) r4.u64 = 199;
+}
+
 // --- Gamepad Settings (the game's own page, menu 34): Vibration -------------
 // The page (draw sub_820FDEB8, update sub_820F15B8) lists five rows (Control
 // Style, Look Up/Down, Autoaim, Aim Control, Look Ahead) from a table at
@@ -2831,6 +2839,33 @@ void DrawSmallText(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t str, fl
   }
 }
 
+// Multiplayer menus: the LAN pages (27 Multiplayer Modes -> 28 Create or Join
+// -> 30 the games found -> 29 Create LAN Game, with its option lists in 20) and
+// the step from Multiplayer Modes into the local lobby (15) change page without
+// a sound, while the local lobby plays its menu sound (199) both ways and the
+// game's back steps out of them do too. A page change among these with no sound
+// from the game in the last quarter second gets that sound.
+std::atomic<uint32_t> g_sounds_played{0};
+void MultiplayerMenuSoundTick(uint8_t* base, uint32_t menu) {
+  static uint32_t last_menu = 0xFFFFFFFFu;
+  static uint32_t last_sounds = 0;
+  static int quiet_polls = 0;
+  const uint32_t sounds = g_sounds_played.load(std::memory_order_relaxed);
+  quiet_polls = sounds != last_sounds ? 0 : quiet_polls + 1;
+  last_sounds = sounds;
+  auto mp_page = [](uint32_t m) { return m == 15u || m == 20u || (m >= 27u && m <= 30u); };
+  const bool silent_change = menu != last_menu && mp_page(menu) && mp_page(last_menu) && quiet_polls >= 15;
+  last_menu = menu;
+  if (!silent_change || LD32(base, 0x82423E00u) != 90u) return;  // front end only
+  PPCContext* ctx; uint8_t* b; getcb(ctx, b); (void)b;
+  const PPCContext saved = *ctx;
+  {
+    GuestFrame frame(*ctx);
+    PlaySelectSound(*ctx, base);
+  }
+  *ctx = saved;
+}
+
 void ToggleClientReady(PPCContext& ctx, uint8_t* base) {
   g_client_ready = !g_client_ready;
   PlaySelectSound(ctx, base);
@@ -2843,6 +2878,7 @@ namespace ge {
 void MatchOptionsTableTick(uint8_t* base);  // below
 void LobbyPollTick(uint8_t* base, uint32_t menu) {
   MatchOptionsTableTick(base);
+  MultiplayerMenuSoundTick(base, menu);
   if (menu == 31u || menu == 37u) return;
   g_client_ready = false;
   g_countdown_ms = 0;
@@ -3102,4 +3138,11 @@ void ge_match_handicap_factor(PPCRegister& f1) {
   const bool allowed = (base[kMatchFlags] & kHandicapsAllowed) != 0;
   if (!allowed) f1.f64 = 1.0;
   REXKRNL_INFO("GEMATCH player damage factor {:.3f} (handicaps {})", f1.f64, allowed ? "allowed" : "off");
+}
+
+// Every sound the game starts (sub_82144920) is counted for
+// MultiplayerMenuSoundTick.
+extern "C" REX_FUNC(sub_82144920) {
+  g_sounds_played.fetch_add(1, std::memory_order_relaxed);
+  __imp__sub_82144920(ctx, base);
 }
