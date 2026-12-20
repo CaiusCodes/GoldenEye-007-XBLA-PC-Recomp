@@ -73,9 +73,10 @@ same time:
   Tab               Objectives / scores
   Arrow keys        D-pad
 
-In the menus the mouse moves the game's crosshair, E selects (the A button)
-and Esc or right click goes back. Keys can be changed in Help & Options > Keyboard & Mouse, or on the
-watch's Keyboard Controls page during a mission.
+In the menus the mouse moves the game's crosshair anywhere in the window,
+E selects (the A button) and Esc or right click goes back. Keys can be
+changed in Help & Options > Keyboard & Mouse, or on the watch's Keyboard
+Controls page during a mission.
 
 SETTINGS
 --------
@@ -116,8 +117,10 @@ Help & Options on the main menu holds the PC settings:
   Audio Settings     music volume and sound effects volume
   Online Settings    LAN Address (which network LAN play uses), this PC's
                      address and the player name (see MULTIPLAYER)
-  Other Settings     the game's own options, Camera Bob (turn off the head
-                     bob while walking), Weapon Sway and Run Setup Again.
+  Other Settings     the game's own options, Show Crosshair (a small dot at
+                     the centre of the screen when not aiming), Camera Bob
+                     (turn off the head bob while walking), Weapon Sway and
+                     Run Setup Again.
                      Weapon Sway on (the original feel) lets the gun drift
                      as you turn, and shots go where it points, not always
                      to the centre of the screen; off keeps both centred

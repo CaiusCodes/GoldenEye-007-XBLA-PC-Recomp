@@ -26,7 +26,7 @@ Free and open-source.
 
 - **Native renderer:** Plume on DirectX 12 (Vulkan on Linux), with fallbacks to Vulkan and the classic renderer.
 - **Classic and enhanced graphics:** switch between the original N64 look and the remaster at any time with F or RB
-- **Widescreen and ultrawide support:** 4:3, 16:9, 21:9 or 32:9
+- **Widescreen and ultrawide support:** 4:3, 16:9, 21:9 or 32:9, filling the whole width of super-ultrawide screens such as 5120x1440
 - **Render scaling:** 1x, 1.5x, 2x or 3x the original 720p, up to 4K, with AMD FSR upscaling
 - **Image quality:** 2x or 4x MSAA, FXAA and up to 16x anisotropic filtering
 - **Display options:** fullscreen or windowed, V-Sync and FPS counter
@@ -50,7 +50,7 @@ Free and open-source.
 
 ### Fixes
 
-- **Missions and levels:** progression fixes including Cradle and Runway, restored geometry and effects, and graphics fixes in levels such as Aztec, Bunker 1 and Train
+- **Missions and levels:** progression fixes including Cradle and Runway, restored geometry and effects, and graphics fixes in levels such as Aztec, Bunker 1, Control and Train
 - **Characters and weapons:** improved NPC behaviour, guard bodies, bullet holes and weapon effects
 - **Multiplayer:** collision fixes in Bunker and Frigate and corrected shotgun damage and character selection
 - **Audio and menus:** music, sound effect and menu fixes
