@@ -1509,8 +1509,8 @@ bool ge_other_update(PPCRegister& r25) {
 // The game draws rows 0-1 (Music and Sound Effects volume bars) and rows 2-7 in
 // a loop (sub_820FE1B8 from 0x820FE53C): y = 122 + 23 * row, label/value texts
 // from the row table. Help & Options opens this page twice:
-//   - Audio Settings: the game's own volume bars and nothing else (rows 2-7 are
-//     not drawn, and their hover and select are dropped).
+//   - Audio Settings: the game's own volume bars and, on Linux, an output
+//     selector below them.
 //   - Other Settings: the volume bars are not drawn (ge_other_draw) and the rows
 //     below them move up into their place, at the game's own row spacing:
 //     Show Crosshair (ge_center_dot, a white dot at the centre of the screen
@@ -1562,6 +1562,16 @@ int OtherHoverRow(uint8_t* base) {
   return -1;
 }
 
+#if defined(__linux__)
+float AudioOutputRowY(uint8_t* base) {
+  return LDF32(base, kOtherPos + 16) + 4.0f * LDF32(base, kOtherPos + 12);
+}
+bool AudioOutputHovered(uint8_t* base) {
+  return LD32(base, kPrevTab) == 0 &&
+         InRowBand(LDF32(base, kCursorY), AudioOutputRowY(base), LDF32(base, kOtherPos + 12));
+}
+#endif
+
 // The game's value for its row 2..6 (the getters its own draw calls).
 uint32_t OtherRowValue(PPCContext& ctx, uint8_t* base, int row) {
   ctx.r3.u64 = LD32(base, 0x82F61070u);
@@ -1586,7 +1596,10 @@ uint32_t OnOffText(uint8_t* base, bool on) { return LD32(base, kOtherText + 2 * 
 // Draws the Other Settings rows (from ge_other_draw), and stands in for the
 // game's loop over rows 2-7 (0x820FE53C), which Audio Settings does not show.
 void ge_other_rows_draw() {
-  if (g_page != Page::None || g_other_mode == OtherMode::Audio) return;
+  if (g_page != Page::None) return;
+#if !defined(__linux__)
+  if (g_other_mode == OtherMode::Audio) return;
+#endif
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   if (!EnsureGuestBlocks(base)) return;
   const PPCContext saved = *ctx;
@@ -1595,6 +1608,26 @@ void ge_other_rows_draw() {
     const uint32_t sp = frame.sp;
     const float label_x = LDF32(base, kOtherPos);
     const float value_x = LDF32(base, kOtherPos + 4);
+#if defined(__linux__)
+    if (g_other_mode == OtherMode::Audio) {
+      SetCustomText(base, kTxtFirstDynamic + 127, "Output:");
+      SetCustomText(base, kTxtFirstDynamic + 128,
+                    GetB("audio_pulse_crossover") ? "Stereo (Requires Restart)" :
+                    GetB("audio_force_stereo") ? "Stereo (Direct)" : "System Default");
+      const float y = AudioOutputRowY(base);
+      const uint32_t label = LookupText(*ctx, base, kTxtFirstDynamic + 127);
+      if (AudioOutputHovered(base)) {
+        int w = 0, h = 0;
+        MeasureText(*ctx, base, sp, label, w, h);
+        const float pad = LDF32(base, kHighlightPad);
+        DrawBox(*ctx, base, 50, label_x - pad, y - pad, label_x - pad + w + 4, y - pad + h + 4);
+      }
+      DrawText(*ctx, base, sp, label, label_x, y, 255);
+      DrawText(*ctx, base, sp, LookupText(*ctx, base, kTxtFirstDynamic + 128), value_x, y, 255);
+      *ctx = saved;
+      return;
+    }
+#endif
     SetCustomText(base, kTxtFirstDynamic + 122, "Show Crosshair:");
     SetCustomText(base, kTxtFirstDynamic + 123, "Run Setup Again");
     SetCustomText(base, kTxtFirstDynamic + 124, "Camera Bob:");
@@ -1638,8 +1671,8 @@ void ge_other_rows_draw() {
 // Update (sub_820F1DA8 at 0x820F1E3C), once the game has worked out which row
 // the crosshair is on (it does while select is up) and before it reads select:
 // a volume bar is dragged while select is held over row 0 or 1. Other Settings
-// has no bars, so the hovered row is ours (or none); Audio Settings has only
-// the bars, so rows 2-7 are never hovered. On the PREVIOUS tab the game keeps
+// has no bars, so the hovered row is ours (or none); Audio Settings keeps the
+// bars and the Linux output selector. On the PREVIOUS tab the game keeps
 // the last row it hovered (lit up); both pages hover nothing there instead.
 // (While select is held the game works out neither, so a bar being dragged
 // keeps its row.)
@@ -1648,6 +1681,12 @@ void ge_other_hover() {
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
   const int32_t hover = static_cast<int32_t>(LD32(base, kOtherHover));
   if (g_other_mode == OtherMode::Audio) {
+#if defined(__linux__)
+    if (AudioOutputHovered(base)) {
+      ST32(base, kOtherHover, 2);
+      return;
+    }
+#endif
     if ((hover != 0 && hover != 1) || LD32(base, kPrevTab) != 0) ST32(base, kOtherHover, 0xFFFFFFFFu);
     return;
   }
@@ -1660,6 +1699,25 @@ void ge_other_hover() {
 // here; the game's rows are passed on as their own row numbers.
 void ge_other_row_select(PPCRegister& r11) {
   if (g_other_mode == OtherMode::Audio) {
+#if defined(__linux__)
+    if (r11.s32 == 2) {
+      if (rex::cvar::SetFlagByName("audio_pulse_crossover",
+                                   GetB("audio_pulse_crossover") ? "false" : "true")) {
+        ge::PersistSettings();
+        PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+        const PPCContext saved = *ctx;
+        {
+          GuestFrame frame(*ctx);
+          PlaySelectSound(*ctx, base);
+        }
+        *ctx = saved;
+      } else {
+        REXLOG_ERROR("Could not change audio output mode");
+      }
+      r11.u64 = 0xFFFFFFFFu;
+      return;
+    }
+#endif
     if (r11.s32 != 0 && r11.s32 != 1) r11.u64 = 0xFFFFFFFFu;  // only the volume bars
     return;
   }

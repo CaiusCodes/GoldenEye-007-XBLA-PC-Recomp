@@ -6,6 +6,9 @@ gpu_plugin = "xenos"
 # Set to true and restart to request stereo output instead of surround.
 # The stereo downmix omits the original LFE channel.
 audio_force_stereo = false
+# Linux: use stereo through PulseAudio for a configured system crossover.
+# This option requires restarting the game.
+audio_pulse_crossover = false
 # Full game, not the Xbox LIVE Arcade trial.
 license_mask = 1
 # Online play needs a GoldenEye Recomp server; set it up in Help & Options >

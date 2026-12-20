@@ -48,6 +48,12 @@ it. This requests stereo output; the audio backend may still choose another
 device format. The downmix combines the front, center and rear channels and
 omits the original LFE channel, so some effects may sound different.
 
+On Linux, if the crossover is configured in `pipewire-pulse.conf.d`, select
+**Stereo (Requires Restart)** under Help & Options → Audio Settings → Output and restart
+the game. This uses a stereo stream through the PulseAudio compatibility
+backend, allowing its existing crossover settings to apply. Alternatively, set
+`audio_pulse_crossover = true` in `ge.toml`. This does not configure a crossover.
+
 ## Linux build problems
 
 The Windows release also runs under Proton, if the Linux version gives you trouble on your system. When reporting a Linux problem, mention your distribution and graphics card.

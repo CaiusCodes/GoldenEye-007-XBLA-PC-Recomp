@@ -238,7 +238,7 @@ after_instruction = false
 # Other Settings: the rows below the volume bars are drawn by ge_other_rows_draw
 # (Screen Ratio hidden, it is set from the window shape; Show Crosshair, Camera Bob
 # and Weapon Sway added) and a chosen row is remapped by ge_other_row_select
-# (ge_native_menu.cpp). On Audio Settings (the same page) only the volume bars show.
+# (ge_native_menu.cpp). Audio Settings also shows the Linux audio output selector.
 [[midasm_hook]]
 address = 0x820FE53C
 name = "ge_other_rows_draw"
@@ -257,8 +257,8 @@ name = "ge_other_option_sound"
 registers = ["r4"]
 after_instruction = false
 # Audio Settings / Other Settings share this page: the hovered row once the game
-# has worked it out (Other Settings has no volume bars to drag, Audio Settings
-# no rows below them).
+# has worked it out (Other Settings has no volume bars to drag; Audio Settings
+# has a Linux-only output row below them).
 [[midasm_hook]]
 address = 0x820F1E3C
 name = "ge_other_hover"

@@ -939,12 +939,15 @@ diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver
 index 20a2cd8..c7e914f 100644
 --- a/src/audio/sdl/sdl_audio_driver.cpp
 +++ b/src/audio/sdl/sdl_audio_driver.cpp
-@@ -26,6 +26,17 @@
+@@ -26,6 +26,20 @@
  
  REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
  
 +REXCVAR_DEFINE_BOOL(audio_force_stereo, false, "Audio",
 +                    "Request stereo output instead of surround sound")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++REXCVAR_DEFINE_BOOL(audio_pulse_crossover, false, "Audio",
++                    "Use stereo and PulseAudio for a system crossover on Linux")
 +    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 +
 +// Master output gain applied to every mixed frame just before it reaches the
@@ -957,18 +960,33 @@ index 20a2cd8..c7e914f 100644
  namespace rex::audio::sdl {
  
  SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
-@@ -53,8 +64,8 @@ bool SDLAudioDriver::Initialize() {
+@@ -42,5 +56,12 @@ bool SDLAudioDriver::Initialize() {
+   // Set app name for audio device identification
+   SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "rexglue");
+-
++#if defined(__linux__)
++  if (REXCVAR_GET(audio_pulse_crossover) &&
++      !SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "pulseaudio", SDL_HINT_OVERRIDE)) {
++    REXAPU_ERROR("Could not select the PulseAudio audio driver");
++    return false;
++  }
++#endif
++
+   if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+     REXAPU_ERROR("SDL_InitSubSystem(SDL_INIT_AUDIO) failed: {}", SDL_GetError());
+@@ -53,8 +74,9 @@ bool SDLAudioDriver::Initialize() {
    SDL_AudioSpec obtained_spec = {};
    desired_spec.freq = frame_frequency_;
    desired_spec.format = SDL_AUDIO_F32LE;
 -  desired_spec.channels = frame_channels_;
 -  sdl_device_channels_ = frame_channels_;
-+  desired_spec.channels = REXCVAR_GET(audio_force_stereo) ? 2 : frame_channels_;
++  desired_spec.channels = (REXCVAR_GET(audio_force_stereo) || REXCVAR_GET(audio_pulse_crossover))
++                              ? 2 : frame_channels_;
 +  sdl_device_channels_ = desired_spec.channels;
    sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
                                            SDLCallback, this);
    if (!sdl_stream_) {
-@@ -80,6 +91,6 @@ bool SDLAudioDriver::Initialize() {
+@@ -80,6 +103,6 @@ bool SDLAudioDriver::Initialize() {
    // A 1-channel device gets the stereo fold too, then SDL collapses to mono.
    // Handing it a 6ch stream instead would use SDL's own downmix.
 -  if (obtained_spec.channels <= 2) {
@@ -976,15 +994,15 @@ index 20a2cd8..c7e914f 100644
      SDL_DestroyAudioStream(sdl_stream_);
      sdl_stream_ = nullptr;
      desired_spec.channels = 2;
-@@ -103,3 +114,7 @@ bool SDLAudioDriver::Initialize() {
-+  if (REXCVAR_GET(audio_force_stereo) && obtained_spec.channels != 2) {
+@@ -103,3 +126,7 @@ bool SDLAudioDriver::Initialize() {
++  if ((REXCVAR_GET(audio_force_stereo) || REXCVAR_GET(audio_pulse_crossover)) && obtained_spec.channels != 2) {
 +    REXAPU_WARN("Stereo was requested, but the audio endpoint uses {} channels; SDL will convert",
 +                obtained_spec.channels);
 +  }
    // The endpoint layout decides which mix the callback runs, and it is the
    // first thing worth knowing when a report says the balance is wrong on one
    // speaker setup and right on another.
-@@ -211,6 +226,15 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -211,6 +238,15 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
              assert_unhandled_case(driver->sdl_device_channels_);
              break;
          }
