@@ -40,6 +40,14 @@ Do the same with `npc_path_log = true` instead, and attach the log.
 
 See [Multiplayer setup](multiplayer.md).
 
+## Stereo audio output
+
+If your speaker setup needs a stereo stream for system-side upmixing, add
+`audio_force_stereo = true` to `ge.toml` while the game is closed and restart
+it. This requests stereo output; the audio backend may still choose another
+device format. The downmix combines the front, center and rear channels and
+omits the original LFE channel, so some effects may sound different.
+
 ## Linux build problems
 
 The Windows release also runs under Proton, if the Linux version gives you trouble on your system. When reporting a Linux problem, mention your distribution and graphics card.

@@ -3,6 +3,9 @@
 # Help & Options menu, which saves them here. Edit it while the game is closed.
 fullscreen = false
 gpu_plugin = "xenos"
+# Set to true and restart to request stereo output instead of surround.
+# The stereo downmix omits the original LFE channel.
+audio_force_stereo = false
 # Full game, not the Xbox LIVE Arcade trial.
 license_mask = 1
 # Online play needs a GoldenEye Recomp server; set it up in Help & Options >
