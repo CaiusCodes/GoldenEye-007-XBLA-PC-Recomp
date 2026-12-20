@@ -5102,6 +5102,30 @@ void ge_watch_fit_draw_matrix(PPCRegister& r3) {
   }
 }
 
+// The front-end menu crosshair in window pixels, for the overlay: on a window
+// wider than 16:9 the front end is a 16:9 picture on our desk backdrop, and the
+// game only draws the crosshair inside its picture, so the overlay draws the
+// part that lies on the desk beside it (ge_postfx.cpp). The mouse may take the
+// crosshair anywhere in the window (ge_menu_cursor_limits).
+namespace ge {
+bool MenuCrosshairInWindow(float w, float h, float& x, float& y, float& unit_px) {
+  auto* ks = rex::system::kernel_state();
+  if (!ks || !ks->memory()) return false;
+  uint8_t* base = ks->memory()->virtual_membase();
+  if (LD32(base, GE_CURRENT_STAGE) != GE_TITLE_STAGE) return false;
+  const RECT rc{0, 0, static_cast<LONG>(w), static_cast<LONG>(h)};
+  const PictureRect box = ge_menu_rect(rc);
+  if (box.w < 1.f || box.h < 1.f) return false;
+  // The game draws the crosshair's centre 6 units up and left of its position
+  // (measured: 1280x360 window, crosshair at 470,60 -> centre at 906,59).
+  constexpr float kCentreShift = 6.f;
+  x = box.x + (LDF32(base, GE_MENU_XY) - kCentreShift) / 440.f * box.w;
+  y = box.y + (LDF32(base, GE_MENU_XY + 4) - kCentreShift) / 330.f * box.h;
+  unit_px = box.h / 330.f;
+  return true;
+}
+}  // namespace ge
+
 // Other Settings rows: see ge_other_rows_draw / ge_other_row_select in
 // ge_native_menu.cpp (Screen Ratio hidden, Show Crosshair added).
 

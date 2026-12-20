@@ -218,6 +218,7 @@ void GuestFrameTimes(double window_ms, std::vector<double>& out);  // ge_hooks.c
 uint64_t NativePicturesShown();  // ge_native_gpu.cpp: new pictures sent to the screen so far (repeats left out)
 bool NativeFrameRateOn();        // ge_native_gpu.cpp: Frame Rate above 60 now
 bool CenterDotVisible();  // ge_hooks.cpp: Show Crosshair is on and Bond is in control
+bool MenuCrosshairInWindow(float w, float h, float& x, float& y, float& unit_px);  // ge_hooks.cpp
 
 namespace {
 // "STARTING MATCH" across the middle of the screen while a multiplayer match
@@ -404,15 +405,41 @@ void BackdropBars::OnDraw(ImGuiIO& io) {
       if (x1 - x0 < 1.0f || y1 - y0 < 1.0f) return;
       dl->AddImage(tex, ImVec2(x0, y0), ImVec2(x1, y1), uv(x0, y0), uv(x1, y1));
     };
+    // The menu crosshair where it lies on the desk: the game draws it only
+    // inside its own picture, and the mouse may take it anywhere in the
+    // window. Drawn like the game's (a red ring crossed by four ticks; sizes
+    // in menu units, measured from the game's at 1280x360), clipped to the
+    // bars so the two halves meet at the picture's edge.
+    float cx = 0.0f, cy = 0.0f, u = 0.0f;
+    const bool crosshair = MenuCrosshairInWindow(W, H, cx, cy, u);
+    auto draw_crosshair = [&](float x0, float y0, float x1, float y1) {
+      if (!crosshair || x1 - x0 < 1.0f || y1 - y0 < 1.0f) return;
+      if (cx + 16.0f * u < x0 || cx - 16.0f * u > x1 || cy + 16.0f * u < y0 || cy - 16.0f * u > y1) return;
+      const ImU32 red = IM_COL32(190, 1, 1, 255);
+      const ImVec2 c(cx + 0.5f, cy + 0.5f);
+      const float reach = 14.7f * u, gap = 3.2f * u;
+      dl->PushClipRect(ImVec2(x0, y0), ImVec2(x1, y1), false);
+      dl->AddCircle(c, 9.6f * u, red, 48, std::max(1.0f, 1.4f * u));
+      const float th = std::max(1.0f, 1.8f * u), tv = std::max(1.0f, 1.0f * u);
+      dl->AddLine(ImVec2(c.x - reach, c.y), ImVec2(c.x - gap, c.y), red, th);
+      dl->AddLine(ImVec2(c.x + gap, c.y), ImVec2(c.x + reach, c.y), red, th);
+      dl->AddLine(ImVec2(c.x, c.y - reach), ImVec2(c.x, c.y - gap), red, tv);
+      dl->AddLine(ImVec2(c.x, c.y + gap), ImVec2(c.x, c.y + reach), red, tv);
+      dl->PopClipRect();
+    };
     // One pixel of overlap hides any rounding seam against the picture.
     if (window > shown) {
       const float bar_w = std::floor((W - H * shown) * 0.5f) + 1.0f;
       bar(0.0f, 0.0f, bar_w, H);
       bar(W - bar_w, 0.0f, W, H);
+      draw_crosshair(0.0f, 0.0f, bar_w, H);
+      draw_crosshair(W - bar_w, 0.0f, W, H);
     } else {
       const float bar_h = std::floor((H - W / shown) * 0.5f) + 1.0f;
       bar(0.0f, 0.0f, W, bar_h);
       bar(0.0f, H - bar_h, W, H);
+      draw_crosshair(0.0f, 0.0f, W, bar_h);
+      draw_crosshair(0.0f, H - bar_h, W, H);
     }
   }
   ImGui::End();
