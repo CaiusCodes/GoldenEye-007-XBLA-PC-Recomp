@@ -1510,8 +1510,11 @@ bool ge_other_update(PPCRegister& r25) {
 // The game draws rows 0-1 (Music and Sound Effects volume bars) and rows 2-7 in
 // a loop (sub_820FE1B8 from 0x820FE53C): y = 122 + 23 * row, label/value texts
 // from the row table. Help & Options opens this page twice:
-//   - Audio Settings: the game's own volume bars and nothing else (rows 2-7 are
-//     not drawn, and their hover and select are dropped).
+//   - Audio Settings: the game's own volume bars, then three rows of ours below
+//     them (the game's rows 2-7 are not drawn, and their hover and select are
+//     dropped): Speakers (audio_speakers: Surround / Stereo / Mono), Bass in
+//     Stereo (audio_stereo_bass) and Mute When Unfocused (audio_mute_unfocused),
+//     all in the SDK's SDL audio driver and all live.
 //   - Other Settings: the volume bars are not drawn (ge_other_draw) and the rows
 //     below them move up into their place, at the game's own row spacing:
 //     Show Crosshair (ge_center_dot, a white dot at the centre of the screen
@@ -1582,15 +1585,69 @@ uint32_t OtherRowValue(PPCContext& ctx, uint8_t* base, int row) {
 
 // The game's ON / OFF texts (its own toggle rows').
 uint32_t OnOffText(uint8_t* base, bool on) { return LD32(base, kOtherText + 2 * 16 + 4 + (on ? 4 : 0)); }
+
+// Audio Settings: our rows under the volume bars (each bar is a label line and
+// a bar line, so the first free row is 4 rows below Music Volume's label).
+constexpr int kAudioRowCount = 3;  // Speakers, Bass in Stereo, Mute When Unfocused
+float AudioRowY(uint8_t* base, int i) {
+  return LDF32(base, kOtherPos + 16) + LDF32(base, kOtherPos + 12) * static_cast<float>(4 + i);
+}
+// The audio row under the crosshair (0..2), or -1.
+int AudioHoverRow(uint8_t* base) {
+  if (LD32(base, kPrevTab) != 0) return -1;
+  const float step = LDF32(base, kOtherPos + 12);
+  const float cy = LDF32(base, kCursorY);
+  for (int i = 0; i < kAudioRowCount; ++i) {
+    if (InRowBand(cy, AudioRowY(base, i), step)) return i;
+  }
+  return -1;
+}
+int SpeakersValue() { return std::clamp(std::atoi(GetS("audio_speakers").c_str()), 0, 2); }
+
+void DrawAudioRows(PPCContext& ctx, uint8_t* base, uint32_t sp) {
+  const float label_x = LDF32(base, kOtherPos);
+  const float value_x = LDF32(base, kOtherPos + 4);
+  static const char* const kSpeakers[] = {"Surround", "Stereo", "Mono"};
+  SetCustomText(base, kTxtFirstDynamic + 127, "Speakers:");
+  SetCustomText(base, kTxtFirstDynamic + 128, kSpeakers[SpeakersValue()]);
+  SetCustomText(base, kTxtFirstDynamic + 129, "Bass in Stereo:");
+  SetCustomText(base, kTxtFirstDynamic + 130, "Mute When Unfocused:");
+  const int hover_now = AudioHoverRow(base);
+  for (int i = 0; i < kAudioRowCount; ++i) {
+    const float y = AudioRowY(base, i);
+    const uint32_t label_id = kTxtFirstDynamic + (i == 0 ? 127 : i == 1 ? 129 : 130);
+    const uint32_t value_id = i == 0   ? kTxtFirstDynamic + 128
+                              : i == 1 ? OnOffText(base, GetB("audio_stereo_bass"))
+                                       : OnOffText(base, GetB("audio_mute_unfocused"));
+    const uint32_t label = LookupText(ctx, base, label_id);
+    if (i == hover_now) {
+      int w = 0, h = 0;
+      MeasureText(ctx, base, sp, label, w, h);
+      const float pad = LDF32(base, kHighlightPad);
+      DrawBox(ctx, base, 50, label_x - pad, y - pad, label_x - pad + w + 4, y - pad + h + 4);
+    }
+    DrawText(ctx, base, sp, label, label_x, y, 255);
+    DrawText(ctx, base, sp, LookupText(ctx, base, value_id), value_x, y, 255);
+  }
+}
 }  // namespace
 
 // Draws the Other Settings rows (from ge_other_draw), and stands in for the
-// game's loop over rows 2-7 (0x820FE53C), which Audio Settings does not show.
+// game's loop over rows 2-7 (0x820FE53C): Audio Settings shows our audio rows
+// there instead.
 void ge_other_rows_draw() {
-  if (g_page != Page::None || g_other_mode == OtherMode::Audio) return;
+  if (g_page != Page::None) return;
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   if (!EnsureGuestBlocks(base)) return;
   const PPCContext saved = *ctx;
+  if (g_other_mode == OtherMode::Audio) {
+    {
+      GuestFrame frame(*ctx);
+      DrawAudioRows(*ctx, base, frame.sp);
+    }
+    *ctx = saved;
+    return;
+  }
   {
     GuestFrame frame(*ctx);
     const uint32_t sp = frame.sp;
@@ -1639,8 +1696,9 @@ void ge_other_rows_draw() {
 // Update (sub_820F1DA8 at 0x820F1E3C), once the game has worked out which row
 // the crosshair is on (it does while select is up) and before it reads select:
 // a volume bar is dragged while select is held over row 0 or 1. Other Settings
-// has no bars, so the hovered row is ours (or none); Audio Settings has only
-// the bars, so rows 2-7 are never hovered. On the PREVIOUS tab the game keeps
+// has no bars, so the hovered row is ours (or none); on Audio Settings the
+// game's rows 2-7 are never hovered, and our audio rows below the bars are
+// hovered as rows 2-4. On the PREVIOUS tab the game keeps
 // the last row it hovered (lit up); both pages hover nothing there instead.
 // (While select is held the game works out neither, so a bar being dragged
 // keeps its row.)
@@ -1649,7 +1707,12 @@ void ge_other_hover() {
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
   const int32_t hover = static_cast<int32_t>(LD32(base, kOtherHover));
   if (g_other_mode == OtherMode::Audio) {
-    if ((hover != 0 && hover != 1) || LD32(base, kPrevTab) != 0) ST32(base, kOtherHover, 0xFFFFFFFFu);
+    const int audio = AudioHoverRow(base);
+    if (audio >= 0) {
+      ST32(base, kOtherHover, static_cast<uint32_t>(2 + audio));
+    } else if ((hover != 0 && hover != 1) || LD32(base, kPrevTab) != 0) {
+      ST32(base, kOtherHover, 0xFFFFFFFFu);
+    }
     return;
   }
   const int ours = OtherHoverRow(base);
@@ -1661,7 +1724,24 @@ void ge_other_hover() {
 // here; the game's rows are passed on as their own row numbers.
 void ge_other_row_select(PPCRegister& r11) {
   if (g_other_mode == OtherMode::Audio) {
-    if (r11.s32 != 0 && r11.s32 != 1) r11.u64 = 0xFFFFFFFFu;  // only the volume bars
+    if (r11.s32 == 0 || r11.s32 == 1) return;  // the volume bars: the game's
+    PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+    const int audio = AudioHoverRow(base);
+    if (audio == 0) {
+      SetS("audio_speakers", std::to_string((SpeakersValue() + 1) % 3));
+    } else if (audio > 0) {
+      const char* cvar = audio == 1 ? "audio_stereo_bass" : "audio_mute_unfocused";
+      SetS(cvar, GetB(cvar) ? "false" : "true");
+    }
+    if (audio >= 0) {
+      const PPCContext saved = *ctx;
+      {
+        GuestFrame frame(*ctx);
+        PlaySelectSound(*ctx, base);
+      }
+      *ctx = saved;
+    }
+    r11.u64 = 0xFFFFFFFFu;  // nothing for the game to do
     return;
   }
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);

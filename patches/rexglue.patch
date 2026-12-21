@@ -129,6 +129,58 @@ index 41e6dce..70c1913 100644
          # runtime links (fmt, spdlog, SDL3, ...) is static. Target names
          # differ between an in-tree build and an installed SDK import.
          foreach(_rexglue_runtime_lib rex::runtime rexruntime rex::TracyClient TracyClient)
+diff --git a/include/rex/audio/downmix.h b/include/rex/audio/downmix.h
+index e91cc1e..d338488 100644
+--- a/include/rex/audio/downmix.h
++++ b/include/rex/audio/downmix.h
+@@ -62,4 +62,10 @@ SurroundMix GetSurroundMix();
+ void SetOutputGain(float linear);
+ float GetOutputGain();
+ 
++/// Whether the game window has the keyboard focus. The host sets it (from a
++/// thread of its own; true until it does) and the output stage silences
++/// itself while it is false and audio_mute_unfocused is on.
++void SetOutputFocused(bool focused);
++bool GetOutputFocused();
++
+ }  // namespace rex::audio
+diff --git a/include/rex/audio/flags.h b/include/rex/audio/flags.h
+index c2f70ba..075bce0 100644
+--- a/include/rex/audio/flags.h
++++ b/include/rex/audio/flags.h
+@@ -14,4 +14,7 @@
+ #include <rex/cvar.h>
+ 
+ REXCVAR_DECLARE(bool, audio_mute);
++REXCVAR_DECLARE(int32_t, audio_speakers);
++REXCVAR_DECLARE(bool, audio_stereo_bass);
++REXCVAR_DECLARE(bool, audio_mute_unfocused);
+ REXCVAR_DECLARE(bool, ffmpeg_verbose);
+diff --git a/include/rex/audio/sdl/sdl_audio_driver.h b/include/rex/audio/sdl/sdl_audio_driver.h
+index f8949ca..a8b2c21 100644
+--- a/include/rex/audio/sdl/sdl_audio_driver.h
++++ b/include/rex/audio/sdl/sdl_audio_driver.h
+@@ -35,11 +35,20 @@ class SDLAudioDriver : public AudioDriver {
+   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
+                           int total_amount);
+ 
++  // Speakers (audio_speakers): 0 = Surround, 1 = Stereo, 2 = Mono.
++  bool InitBackend(int speakers);
++  bool OpenStream(int speakers);
++  void CloseStream();
++  void Reopen(int speakers);
++
+   rex::thread::Semaphore* semaphore_ = nullptr;
+ 
+   SDL_AudioStream* sdl_stream_ = nullptr;
+   bool sdl_initialized_ = false;
+   uint8_t sdl_device_channels_ = 0;
++  int speakers_ = -1;          // the Speakers setting the stream was opened for
++  bool backend_pulse_ = false; // Linux: SDL's audio runs on its PulseAudio driver
++  bool unfocused_muted_ = false;  // Mute When Unfocused is silencing the output (callback only)
+ 
+   static const uint32_t frame_frequency_ = 48000;
+   static const uint32_t frame_channels_ = 6;
 diff --git a/include/rex/chrono/clock.h b/include/rex/chrono/clock.h
 index c19caea..4e3f876 100644
 --- a/include/rex/chrono/clock.h
@@ -935,14 +987,61 @@ index 0be31c4..2833e57 100644
  {% endif %}{% endfor %}}
  
  {% if is_dll %}
+diff --git a/src/audio/downmix.cpp b/src/audio/downmix.cpp
+index 6d88b68..9ed648c 100644
+--- a/src/audio/downmix.cpp
++++ b/src/audio/downmix.cpp
+@@ -8,6 +8,7 @@
+  * @license     BSD 3-Clause License
+  *              See LICENSE file in the project root for full license text.
+  */
++#include <atomic>
+ #include <mutex>
+ 
+ #include <rex/audio/downmix.h>
+@@ -22,6 +23,7 @@ std::mutex g_mutex;
+ StereoFold g_fold = {};
+ SurroundMix g_mix = {};
+ float g_gain = 1.0f;
++std::atomic<bool> g_focused{true};
+ 
+ }  // namespace
+ 
+@@ -55,4 +57,8 @@ float GetOutputGain() {
+   return g_gain;
+ }
+ 
++void SetOutputFocused(bool focused) { g_focused.store(focused, std::memory_order_relaxed); }
++
++bool GetOutputFocused() { return g_focused.load(std::memory_order_relaxed); }
++
+ }  // namespace rex::audio
 diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
-index 20a2cd8..c7e914f 100644
+index 20a2cd8..31a0180 100644
 --- a/src/audio/sdl/sdl_audio_driver.cpp
 +++ b/src/audio/sdl/sdl_audio_driver.cpp
-@@ -26,6 +26,13 @@
+@@ -26,6 +26,31 @@
  
  REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
  
++// Speakers: what the output stream is opened as. 0 = Surround (the game's 5.1
++// mix on a surround endpoint, folded to stereo on a stereo one), 1 = Stereo
++// (always a stereo stream with the stereo fold; on Linux through SDL's
++// PulseAudio driver first, so a PipeWire pulse crossover/upmix applies to it),
++// 2 = Mono (the stereo fold averaged to one channel). Live: the stream is
++// reopened on the next audio frame after a change.
++REXCVAR_DEFINE_INT32(audio_speakers, 0, "Audio",
++                     "Speakers: 0 = surround, 1 = stereo, 2 = mono")
++    .range(0, 2);
++// Folds the LFE (bass) channel into stereo and mono output, which the default
++// stereo fold leaves out. Live.
++REXCVAR_DEFINE_BOOL(audio_stereo_bass, false, "Audio",
++                    "Keep the bass (LFE) channel in stereo and mono output");
++// Silence while the game window is not focused (the host reports focus through
++// rex::audio::SetOutputFocused). Live.
++REXCVAR_DEFINE_BOOL(audio_mute_unfocused, false, "Audio",
++                    "Silence the game while its window is not focused");
++
 +// Master output gain applied to every mixed frame just before it reaches the
 +// device. 1.0 = unity (no cost -- the scaling loop is skipped). Hot-reloadable
 +// so the in-game volume slider takes effect immediately.
@@ -953,7 +1052,256 @@ index 20a2cd8..c7e914f 100644
  namespace rex::audio::sdl {
  
  SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
-@@ -211,6 +218,15 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -36,25 +61,62 @@ SDLAudioDriver::~SDLAudioDriver() {
+   assert_true(frames_unused_.empty());
+ }
+ 
+-bool SDLAudioDriver::Initialize() {
+-  // Set audio category for proper OS audio handling
+-  SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
+-
+-  // Set app name for audio device identification
+-  SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "rexglue");
++namespace {
++const char* SpeakersName(int speakers) {
++  return speakers == 1 ? "Stereo" : speakers == 2 ? "Mono" : "Surround";
++}
++int SpeakersSetting() { return std::clamp<int>(REXCVAR_GET(audio_speakers), 0, 2); }
++// Bass in Stereo: LFE at -6 dB, and the fold's scale lowered by the same amount
++// of headroom so a full-scale LFE does not push the sum into the clamp.
++constexpr float kBassLfe = 0.5f;
++}  // namespace
+ 
++// Starts SDL's audio subsystem. On Linux, Stereo and Mono ask for SDL's
++// PulseAudio driver first (PipeWire's pulse server applies a configured
++// crossover or upmix to pulse streams); if that driver is missing, SDL's own
++// choice is used instead so the game never ends up silent.
++bool SDLAudioDriver::InitBackend(int speakers) {
++  backend_pulse_ = false;
++#if defined(__linux__)
++  if (speakers != 0) {
++    SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "pulseaudio", SDL_HINT_OVERRIDE);
++    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) {
++      sdl_initialized_ = true;
++      backend_pulse_ = true;
++      return true;
++    }
++    REXAPU_WARN("audio: PulseAudio driver not available ({}); using SDL's default driver",
++                SDL_GetError());
++    SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
++  }
++#else
++  (void)speakers;
++#endif
+   if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+     REXAPU_ERROR("SDL_InitSubSystem(SDL_INIT_AUDIO) failed: {}", SDL_GetError());
+     return false;
+   }
+   sdl_initialized_ = true;
++  return true;
++}
+ 
++void SDLAudioDriver::CloseStream() {
++  if (sdl_stream_) {
++    SDL_DestroyAudioStream(sdl_stream_);
++    sdl_stream_ = nullptr;
++  }
++}
++
++// Opens the device stream for a Speakers setting. Surround is the original
++// behaviour exactly: a 6ch stream, reopened as stereo (the stereo fold) when
++// the endpoint has two channels or fewer.
++bool SDLAudioDriver::OpenStream(int speakers) {
+   SDL_AudioSpec desired_spec = {};
+   SDL_AudioSpec obtained_spec = {};
+   desired_spec.freq = frame_frequency_;
+   desired_spec.format = SDL_AUDIO_F32LE;
+-  desired_spec.channels = frame_channels_;
+-  sdl_device_channels_ = frame_channels_;
++  desired_spec.channels = speakers == 1 ? 2 : speakers == 2 ? 1 : frame_channels_;
++  sdl_device_channels_ = static_cast<uint8_t>(desired_spec.channels);
+   sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
+                                           SDLCallback, this);
+   if (!sdl_stream_) {
+@@ -65,6 +127,7 @@ bool SDLAudioDriver::Initialize() {
+   SDL_AudioDeviceID sdl_device = SDL_GetAudioStreamDevice(sdl_stream_);
+   if (!sdl_device) {
+     REXAPU_ERROR("SDL_GetAudioStreamDevice() failed: {}", SDL_GetError());
++    CloseStream();
+     return false;
+   }
+ 
+@@ -75,9 +138,8 @@ bool SDLAudioDriver::Initialize() {
+ 
+   // A 1-channel device gets the stereo fold too, then SDL collapses to mono.
+   // Handing it a 6ch stream instead would use SDL's own downmix.
+-  if (obtained_spec.channels <= 2) {
+-    SDL_DestroyAudioStream(sdl_stream_);
+-    sdl_stream_ = nullptr;
++  if (speakers == 0 && obtained_spec.channels <= 2) {
++    CloseStream();
+     desired_spec.channels = 2;
+     sdl_device_channels_ = 2;
+     sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
+@@ -89,6 +151,7 @@ bool SDLAudioDriver::Initialize() {
+     sdl_device = SDL_GetAudioStreamDevice(sdl_stream_);
+     if (!sdl_device) {
+       REXAPU_ERROR("SDL_GetAudioStreamDevice() failed after stereo fallback: {}", SDL_GetError());
++      CloseStream();
+       return false;
+     }
+   }
+@@ -97,18 +160,92 @@ bool SDLAudioDriver::Initialize() {
+   // first thing worth knowing when a report says the balance is wrong on one
+   // speaker setup and right on another.
+   const char* device_name = SDL_GetAudioDeviceName(sdl_device);
++  const char* driver_name = SDL_GetCurrentAudioDriver();
+   REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch",
+               device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
+               static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_));
++  REXAPU_INFO("audio: speakers {}, SDL driver {}", SpeakersName(speakers),
++              driver_name ? driver_name : "?");
+ 
+   if (!SDL_ResumeAudioDevice(sdl_device)) {
+     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
++    CloseStream();
+     return false;
+   }
+-
++  speakers_ = speakers;
+   return true;
+ }
+ 
++bool SDLAudioDriver::Initialize() {
++  // Set audio category for proper OS audio handling
++  SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
++
++  // Set app name for audio device identification
++  SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "rexglue");
++
++  const int speakers = SpeakersSetting();
++  if (!InitBackend(speakers)) return false;
++  if (OpenStream(speakers)) return true;
++  if (backend_pulse_) {
++    // PulseAudio driver up but no stream: SDL's default driver instead.
++    REXAPU_WARN("audio: no stream through PulseAudio; retrying with SDL's default driver");
++    SDL_QuitSubSystem(SDL_INIT_AUDIO);
++    sdl_initialized_ = false;
++    SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
++    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
++      REXAPU_ERROR("SDL_InitSubSystem(SDL_INIT_AUDIO) failed: {}", SDL_GetError());
++      return false;
++    }
++    sdl_initialized_ = true;
++    backend_pulse_ = false;
++    return OpenStream(speakers);
++  }
++  return false;
++}
++
++// A Speakers change while the game runs (from SubmitFrame, on the audio
++// worker; frames_mutex_ is not held, so a callback in flight can finish while
++// the old stream is destroyed). Queued frames are kept and played by the new
++// stream. On Linux the subsystem restarts when the driver has to change.
++void SDLAudioDriver::Reopen(int speakers) {
++  const int previous = speakers_;
++  REXAPU_INFO("audio: speakers {} -> {}", SpeakersName(previous), SpeakersName(speakers));
++  CloseStream();
++#if defined(__linux__)
++  const bool want_pulse = speakers != 0;
++  if (want_pulse != backend_pulse_) {
++    if (sdl_initialized_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
++    sdl_initialized_ = false;
++    SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
++    if (!InitBackend(speakers)) {
++      speakers_ = speakers;  // nothing to play to; don't retry every frame
++      return;
++    }
++  }
++#endif
++  if (OpenStream(speakers)) return;
++#if defined(__linux__)
++  if (backend_pulse_) {
++    REXAPU_WARN("audio: no stream through PulseAudio; retrying with SDL's default driver");
++    SDL_QuitSubSystem(SDL_INIT_AUDIO);
++    sdl_initialized_ = false;
++    SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
++    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) {
++      sdl_initialized_ = true;
++      backend_pulse_ = false;
++      if (OpenStream(speakers)) return;
++    }
++  }
++#endif
++  // The new layout could not be opened: back to the one that worked.
++  if (previous >= 0 && previous != speakers && sdl_initialized_ && OpenStream(previous)) {
++    speakers_ = speakers;  // keep the setting; don't retry every frame
++    return;
++  }
++  speakers_ = speakers;
++  REXAPU_ERROR("audio: could not open an output stream");
++}
++
+ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+   const auto input_frame = memory_->TranslateVirtual<float*>(frame_ptr);
+   float* output_frame;
+@@ -124,6 +261,9 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+ 
+   std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
+ 
++  const int speakers = SpeakersSetting();
++  if (speakers != speakers_ && sdl_initialized_) Reopen(speakers);
++
+   static uint32_t sdl_submit_count = 0;
+   if (sdl_submit_count < 10) {
+     REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
+@@ -169,13 +309,24 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+   const int sample_count =
+       static_cast<int>(channel_samples_ * std::max<uint8_t>(driver->sdl_device_channels_, 1));
+   const int len = static_cast<int>(sizeof(float) * sample_count);
+-  float* data = SDL_stack_alloc(float, sample_count);
++  // Mono is folded to stereo first, then averaged in place.
++  float* data = SDL_stack_alloc(float, std::max<int>(sample_count, channel_samples_ * 2));
+   if (!data) {
+     REXAPU_ERROR("SDLAudioDriver::SDLCallback failed to allocate {} samples", sample_count);
+     return;
+   }
+   // Snapshot once. A change mid-callback would split the frame across two mixes.
+-  const StereoFold fold = GetStereoFold();
++  StereoFold fold = GetStereoFold();
++  if (REXCVAR_GET(audio_stereo_bass) && fold.lfe == 0.0f && fold.scale > 0.0f) {
++    fold.lfe = kBassLfe;
++    fold.scale = 1.0f / (1.0f / fold.scale + kBassLfe);
++  }
++  const bool unfocused_mute = REXCVAR_GET(audio_mute_unfocused) && !GetOutputFocused();
++  if (unfocused_mute != driver->unfocused_muted_) {
++    driver->unfocused_muted_ = unfocused_mute;
++    REXAPU_INFO("audio: {}", unfocused_mute ? "muted while the window is not focused" : "unmuted");
++  }
++  const bool silent = REXCVAR_GET(audio_mute) || unfocused_mute;
+   const SurroundMix mix = GetSurroundMix();
+   const float gain = GetOutputGain();
+   while (additional_amount > 0) {
+@@ -195,10 +346,17 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+     } else {
+       auto buffer = driver->frames_queued_.front();
+       driver->frames_queued_.pop();
+-      if (REXCVAR_GET(audio_mute)) {
++      if (silent) {
+         std::memset(data, 0, len);
+       } else {
+         switch (driver->sdl_device_channels_) {
++          case 1:
++            conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_, fold,
++                                                            gain);
++            for (uint32_t i = 0; i < channel_samples_; ++i) {
++              data[i] = 0.5f * (data[i * 2] + data[i * 2 + 1]);
++            }
++            break;
+           case 2:
+             conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_, fold,
+                                                             gain);
+@@ -211,6 +369,15 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
              assert_unhandled_case(driver->sdl_device_channels_);
              break;
          }

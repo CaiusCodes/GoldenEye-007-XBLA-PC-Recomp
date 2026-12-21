@@ -27,6 +27,7 @@
 #include "ge_init.h"   // PPCRegister/PPCContext + generated function decls
 #include "ge_gpu_detect.h"  // DisplayRefreshHz
 #include <rex/cvar.h>  // REXCVAR_* (mouse-look settings)
+#include <rex/audio/downmix.h>  // SetOutputFocused (Mute When Unfocused)
 #include <rex/logging/api.h>  // FlushLogging (crash / closing lines)
 #include <rex/kernel/xam/ge_online_control.h>  // GeNetworkGameActive
 #include <rex/ui/keybinds.h>     // ParseVirtualKey (keyboard rebinding)
@@ -2594,6 +2595,7 @@ LRESULT CALLBACK GeRawWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return 0;
   }
   if (msg == WM_TIMER) {
+    rex::audio::SetOutputFocused(ge_game_has_focus());  // Mute When Unfocused
     ge_update_mouse_capture();
     return 0;
   }
@@ -2711,6 +2713,7 @@ void ge_mouse_thread() {
   SDL_AddEventWatch(ge_mouse_event_watch, nullptr);
   REXKRNL_INFO("GEMOUSE thread up: SDL event watch");
   for (;;) {  // ~60Hz capture-state poll, like the Windows timer
+    rex::audio::SetOutputFocused(ge_game_has_focus());  // Mute When Unfocused
     ge_update_mouse_capture();
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
   }
