@@ -46,6 +46,7 @@ set(GE_SOURCES
     src/ge_hit_fixes.cpp
     src/ge_bullet_holes.cpp
     src/ge_cradle_heli.cpp
+    src/ge_cloud_colour.cpp
     src/ge_setup.cpp
 )
 # The native renderer (Plume, XenosRecomp, Microsoft's shader compiler), the
