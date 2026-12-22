@@ -201,6 +201,9 @@ REXCVAR_DEFINE_BOOL(gpu_native_async_textures, true, "GPU",
                     "Native renderer: prepare new textures past ~1 ms a frame on a worker thread (in level)");
 REXCVAR_DEFINE_BOOL(gpu_native_pace, true, "GPU",
                     "Native renderer: present each frame at a fixed moment after the frame's usual arrival");
+REXCVAR_DEFINE_BOOL(gpu_native_present_direct, true, "GPU",
+                    "Native renderer: the presenter shows each frame the moment it is handed over; off = its "
+                    "own pacing thread times it a second time (as up to v0.9.8e)");
 REXCVAR_DEFINE_INT32(gpu_native_pace_margin_us, 2000, "GPU",
                      "Native renderer: how long after a frame's usual arrival it is presented (paced presents)");
 REXCVAR_DEFINE_INT32(gpu_native_frame_stats, 0, "GPU",
@@ -1180,7 +1183,7 @@ bool present_via_thread() {
   o.ring = 3;
   o.next %= 3;
   o.next_list %= 3;
-  if (o.presenter) o.presenter->SetGuestOutputUnpaced(false);
+  if (o.presenter) o.presenter->SetGuestOutputUnpaced(REXCVAR_GET(gpu_native_present_direct));
   REXKRNL_INFO("GENATIVE frame rate back to the game's own: pictures presented as before");
   return false;
 }
@@ -6998,7 +7001,19 @@ void present_frame() {
         note_picture(pic.repeat);
       }
     } else if (g.out.vk) {
-      present_to_presenter_vk(vk_frame);  // (reports the vblank itself, once handed over)
+      // Frame Rate 60. The frame is timed once (gpu_native_present_direct, #52), not again by the
+      // presenter's pacing thread: that one looks for a frame at fixed moments, so a frame a little late
+      // for its moment was missed (the old picture stayed for two refreshes and a frame was dropped,
+      // though the game ran at a steady 60). The hand-off's worker waits for the GPU, then shows the
+      // frame kVkDirectLeadMs after its paced moment; one that is later than that is shown at once.
+      if (REXCVAR_GET(gpu_native_present_direct)) {
+        constexpr double kVkDirectLeadMs = 9.0;  // (GPU work ends up to ~5 ms after the paced moment)
+        if (g.out.presenter) g.out.presenter->SetGuestOutputUnpaced(true);
+        present_to_presenter_vk(vk_frame, nullptr, moment + kVkDirectLeadMs);
+      } else {
+        if (g.out.presenter) g.out.presenter->SetGuestOutputUnpaced(false);
+        present_to_presenter_vk(vk_frame);  // (reports the vblank itself, once handed over)
+      }
 #if GE_NATIVE_D3D12
     } else if (via_thread) {
       // On the present thread, each picture at its time (interp_schedule). The presenter shows each at
@@ -7018,14 +7033,18 @@ void present_frame() {
       }
       g.out.next = (last_k + 1) % g.out.count;
     } else if (g.out.presenter) {
+      // Frame Rate 60: pace_present has waited for this frame's moment, so the presenter shows it now
+      // (gpu_native_present_direct, #52: see the Vulkan path above).
+      const bool direct = REXCVAR_GET(gpu_native_present_direct);
+      g.out.presenter->SetGuestOutputUnpaced(direct);
       present_to_presenter(g.out.next);
       g.out.next = (g.out.next + 1) % g.out.ring;  // (3, as before Frame Smoothing)
-      // The presenter shows a refreshed frame on its pacing thread at "guest
+      // Not direct: the presenter shows a refreshed frame on its pacing thread at "guest
       // vblank + present_pacing_offset_us"; without the Xenos vsync worker
       // nothing reported vblanks, so frames only reached the screen when
       // something else repainted the window (the black main menu). This frame
       // is already paced: report a vblank that puts its moment just after now.
-      report_frame_to_presenter(g.out.presenter, std::chrono::steady_clock::now(), 2000);
+      if (!direct) report_frame_to_presenter(g.out.presenter, std::chrono::steady_clock::now(), 2000);
 #endif
     } else {
       g.swapchain->present(index, &signal, 1);
@@ -7050,7 +7069,7 @@ void present_frame() {
     // shows each picture at once while it's on (the worker waits for its time).
     if (g.out.vk && rec != g_interp.on) {
       if (!ge::native_vk::SetFrames(rec ? 12 : 3)) rec = false;
-      if (g.out.presenter) g.out.presenter->SetGuestOutputUnpaced(rec);
+      if (g.out.presenter) g.out.presenter->SetGuestOutputUnpaced(rec || REXCVAR_GET(gpu_native_present_direct));
     }
     if (rec && !g_interp.on) {
       g_interp.prev_ok = false;  // (the last frame's draws weren't kept)

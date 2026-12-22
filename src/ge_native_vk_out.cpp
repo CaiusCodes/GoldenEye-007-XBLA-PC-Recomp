@@ -12,6 +12,9 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -404,6 +407,40 @@ std::deque<Job> g_jobs;
 uint64_t g_queued = 0, g_done = 0;  // hand-offs given / finished
 bool g_worker_started = false;
 
+// performance_diagnostics (vblank_timing_log): how evenly the worker hands frames to the presenter,
+// every 10 seconds (at Frame Rate 60 the presenter shows each right then; the Direct3D 12 presenter
+// has the same line of its own, "ge present").
+void note_handoff() {
+  using Clock = std::chrono::steady_clock;
+  static Clock::time_point start{}, last{};
+  static double sum = 0, sq = 0, most = 0;
+  static uint32_t n = 0, poll = 0;
+  static bool on = false;
+  if ((poll++ & 0x3F) == 0) on = rex::cvar::GetFlagByName("vblank_timing_log") == "true";
+  if (!on) {
+    last = {};
+    return;
+  }
+  const Clock::time_point now = Clock::now();
+  if (last == Clock::time_point{}) {
+    start = last = now;
+    return;
+  }
+  const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+  last = now;
+  ++n;
+  sum += ms;
+  sq += ms * ms;
+  most = std::max(most, ms);
+  if (now - start < std::chrono::seconds(10)) return;
+  const double mean = sum / n;
+  REXLOG_INFO("ge present: {} presents ({:.1f}/s), interval mean {:.3f} ms sd {:.3f} max {:.3f}, Vulkan hand-off", n,
+              1000.0 / mean, mean, std::sqrt(std::max(0.0, sq / n - mean * mean)), most);
+  start = now;
+  n = 0;
+  sum = sq = most = 0;
+}
+
 void worker() {
   for (;;) {
     Job job;
@@ -417,6 +454,7 @@ void worker() {
     Present(job.k, job.constants.data(), job.backdrop_kind, job.ramp.empty() ? nullptr : job.ramp.data(),
             job.ramp_version);
     if (job.after) job.after();
+    note_handoff();
     {
       std::lock_guard lock(g_jobs_lock);
       ++g_done;
