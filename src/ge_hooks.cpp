@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <chrono>
 #include <cstdint>
@@ -44,6 +45,7 @@
 #include <cstdlib>
 #include "ge_win32_compat.h"  // <windows.h>, or its SDL3 stand-in elsewhere
 #include "ge_guest_memory.h"  // E0HostOffset
+#include "ge_paths.h"         // DataRoot
 #if defined(_WIN32)
 #include <shellapi.h>  // ShellExecuteW (WIN32_LEAN_AND_MEAN excludes it)
 #include <winevt.h>    // EvtQuery: Windows' crash records, copied into the log
@@ -4396,6 +4398,79 @@ bool ge_egypt_set_texture(uint8_t* base, PPCRegister& r5) {
   return true;
 }
 
+// Egyptian's palm trees, remastered graphics: Rare's background has the leaves'
+// texture but not the trunk's, only a stand-in: a 16x16 magenta checker, plain
+// 32-bit colour this time. It shows as a purple top above the temple's walls. The
+// multiplayer Temple has the same palm (Palm_Tall) with its bark, 256x512 and
+// 32-bit too. That picture is read from the player's own copy of Temple's file
+// and given to Egyptian's trunks. The file stores it as the GPU wants it, so it
+// is only copied. Classic mode has no palms.
+REXCVAR_DEFINE_BOOL(ge_egypt_palm_trunks, true, "Video",
+                    "Egyptian: draw the palm trunks the game left untextured with the multiplayer Temple's bark");
+namespace {
+uint32_t ge_egypt_build_trunk_texture(uint8_t* base, uint32_t placeholder) {
+  constexpr long kFileOffset = 0x2164C8;     // the bark in new\background\multitemple\default.bin
+  constexpr uint32_t kBytes = 256 * 512 * 4;  // no smaller levels, as in Temple
+  constexpr uint32_t kHash = 0x46D9A7A9u;    // ge_tex_hash of it
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<uint8_t> bark(kBytes);
+  const auto path = ge::DataRoot() / "assets" / "files" / "new" / "background" / "multitemple" / "default.bin";
+  std::ifstream file(path, std::ios::binary);
+  file.seekg(kFileOffset);
+  file.read(reinterpret_cast<char*>(bark.data()), std::streamsize(kBytes));
+  uint32_t hash = 0x811C9DC5u;
+  for (uint32_t i = 0; i < 256; ++i) hash = (hash ^ bark[i]) * 0x01000193u;
+  if (!file || hash != kHash) {
+    REXKRNL_WARN("GEPALM no bark in the multiplayer Temple's file (hash {:08X})", hash);
+    return 0;
+  }
+  auto* memory = rex::system::kernel_state()->memory();
+  const uint32_t data = memory->SystemHeapAlloc(kBytes + 0x1000, 0x1000, rex::memory::kSystemHeapPhysical);
+  const uint32_t obj = memory->SystemHeapAlloc(0x80);
+  if (data < 0xE0000000u || !obj) {
+    REXKRNL_WARN("GEPALM no memory for the bark ({:08X} {:08X})", data, obj);
+    return 0;
+  }
+  std::memcpy(base + data + ge::E0HostOffset(), bark.data(), kBytes);
+  // The placeholder's object (same format, no smaller levels), with Temple's
+  // pitch (256 / 32, bits 22-30), the new address and the size.
+  for (uint32_t i = 0; i < 64; i += 4) ST32(base, obj + i, LD32(base, placeholder + i));
+  ST32(base, obj + 28, (LD32(base, placeholder + 28) & ~0x7FC00000u) | (8u << 22));
+  ST32(base, obj + 32, data | (LD32(base, placeholder + 32) & 0xFFFu));
+  ST32(base, obj + 36, (511u << 13) | 255u);
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  REXKRNL_INFO("GEPALM trunk texture {:08X} (data {:08X}) for {:08X} in {:.1f} ms", obj, data, placeholder, ms);
+  return obj;
+}
+}  // namespace
+bool ge_egypt_palm_set_texture(uint8_t* base, PPCRegister& r5) {
+  constexpr uint32_t kChecker = 0xA642DA85u;  // the stand-in
+  static std::unordered_map<uint32_t, bool> is_trunk;  // object -> is it the stand-in
+  static uint32_t stage_seen = 0, bark = 0;            // (built once, kept for later visits)
+  static bool build_failed = false;
+  const uint32_t tex = r5.u32;
+  const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
+  if (stage != stage_seen) {  // a new level: its textures are new objects
+    stage_seen = stage;
+    is_trunk.clear();
+  }
+  if (stage != 0x20u || build_failed || !REXCVAR_GET(ge_egypt_palm_trunks)) return false;
+  auto it = is_trunk.find(tex);
+  if (it == is_trunk.end()) {
+    const GeTexInfo t = ge_tex_info(base, tex);
+    const bool match = t.fmt == 6 && t.data && t.width == 16 && t.height == 16 && ge_tex_hash(base, t) == kChecker;
+    it = is_trunk.emplace(tex, match).first;
+  }
+  if (!it->second || base[0x82F0DF11u] != 0) return false;
+  if (!bark) {
+    bark = ge_egypt_build_trunk_texture(base, tex);
+    build_failed = !bark;
+    if (!bark) return false;
+  }
+  r5.u64 = bark;
+  return true;
+}
+
 // Aztec, remastered graphics (#44): Rare's unfinished background left five
 // materials without a texture, so the game binds its missing-texture checker
 // (magenta) for them: the hanging plants over the corridors after the drop
@@ -4718,6 +4793,7 @@ bool ge_aztec_door_set_texture(uint8_t* base, PPCRegister& r5) {
 
 void ge_jungle_set_texture(PPCRegister& r5) {
   if (r5.u32 && ge_egypt_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
+  if (r5.u32 && ge_egypt_palm_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   if (r5.u32 && ge_aztec_door_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   if (r5.u32 && ge_aztec_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   // The level's checker objects (it has two) and the leaf each one becomes.
