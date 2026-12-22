@@ -6896,8 +6896,8 @@ void ge_see_through_doors_tick(uint8_t* base) {
 // its alpha from the texture's blue channel. These foliage textures have almost
 // no blue, so the rings came out ~3% opaque and the olive clear colour showed
 // through as a flat wall (both renderers, both graphics modes; the N64 shows the
-// foliage). Draw those rings with the ground's opaque material 0x4703 and depth
-// write on. Only the credits background's own list is changed: its 0x4702 op is
+// foliage). Draw those rings with the ground's opaque material 0x4703, which
+// also writes depth. Only the credits background's own list is changed: its 0x4702 op is
 // found as the one 0x1BC bytes after the list's first op (state 0x148 = 0),
 // as in both endofgamejungle files. The list is read each frame, so the edit
 // applies at once. Searched in 16 MB slices after the stage loads.
@@ -6920,8 +6920,7 @@ int credits_backdrop_patch_range(uint8_t* base, uint8_t* from, uint8_t* to) {
         if (q[2] != 0x1A || q[1] != 0x08 || std::memcmp(q, kXlu, 16) != 0) continue;
         if (q - 0x1BC < lo || std::memcmp(q - 0x1BC, kFirst, 8) != 0) continue;
         const uint32_t at = static_cast<uint32_t>(q - base);
-        ST32(base, at + 4u, 0x4703u);   // opaque background material
-        ST32(base, at + 16u, 1u);       // depth write on
+        ST32(base, at + 4u, 0x4703u);  // opaque background material
         ++changed;
       }
     }
