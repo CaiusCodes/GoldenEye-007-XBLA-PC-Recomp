@@ -407,9 +407,133 @@ void ClassicHeadRigid(uint8_t* base, uint32_t res) {
 REXCVAR_DEFINE_BOOL(ge_classic_heads_rigid, true, "Gameplay",
                     "Classic graphics: guard heads move rigidly with the neck as on the N64, so hats stay on");
 
+// Jungle's plants (issue #53): leaves drawn over nearer leaves. The leaf cards
+// of these models are drawn blended (material 0x4702) with depth write off, so
+// inside a plant they show in the order they are stored, and whole plants in
+// the order of their distance along the view, which changes as the camera
+// turns: palm crowns showed through the canopy and vanished again. The N64
+// draws them the same way. For Classic, Rare moved five of the plants (palm,
+// palmtree, plant11, plant2, plant3) to the cut-out material 0x4B01 with an
+// alpha test, which writes depth; the other three and all eight Remastered ones
+// kept the blending. These get Rare's cut-out setting, in place: the material
+// and the three states after it (blend add, SRCALPHA / INVSRCALPHA, which the
+// new material doesn't use) become 0x4B01, alpha test on, reference 0x7F,
+// greater. The leaf textures are cut-outs, so only the edges change (a little
+// crisper). Lists don't reset their states, so after the plant the states are
+// put back as its blended leaves left them for whatever is drawn next.
+// jungle5tree is drawn solid already. The end credits' jungle scene is the only
+// other place with these plants.
+namespace {
+constexpr uint32_t kLeafBlended = 0x4702u, kLeafCutOut = 0x4B01u;
+// {op 0x0C (set state), state (D3DRS byte offset), value} three times, after
+// the material word: BLENDOP, SRCBLEND, DESTBLEND; ALPHATESTENABLE, ALPHAREF, ALPHAFUNC.
+constexpr uint32_t kLeafBlendStates[9] = {0x000C0C00u, 0x50u, 0u, 0x000C0C00u, 0x48u, 6u, 0x000C0C00u, 0x4Cu, 7u};
+constexpr uint32_t kLeafCutOutStates[9] = {0x000C0C00u, 0x60u, 1u, 0x000C0C00u, 0x64u, 0x7Fu, 0x000C0C00u, 0x68u, 4u};
+struct PlantLeaves {
+  uint32_t list = 0;   // the draw list they were found in
+  char path[48] = {};  // and its file (its start, which holds the model's name)
+  uint32_t at[4] = {};  // the leaves' material words
+  int count = 0;
+};
+std::unordered_map<uint32_t, PlantLeaves> g_plant_leaves;  // res -> leaves
+
+// The D3D device, and its shadows of RB_COLORCONTROL (alpha func in bits 0-2,
+// alpha test enable in bit 3) and of the alpha reference (a float, 0..1).
+constexpr uint32_t kD3DDevicePtr = 0x8309342Cu, kDevColorControl = 10556u, kDevAlphaRef = 10500u;
+bool g_leaves_drawn = false;  // the list being drawn has cut-out leaves
+uint32_t g_leaves_color_control = 0;  // the shadows before it
+float g_leaves_alpha_ref = 0.0f;
+
+bool IsJunglePlant(const char* path) {
+  static constexpr const char* kPlants[] = {"palm", "palmtree", "plant1", "plant11",
+                                            "plant2", "plant2b", "plant3", "jungle3tree"};
+  const char* name = std::strstr(path, "\\prop\\");
+  if (!name) return false;
+  name += 6;
+  for (const char* plant : kPlants) {
+    const size_t n = std::strlen(plant);
+    if (std::strncmp(name, plant, n) == 0 && name[n] == '\\') return true;
+  }
+  return false;
+}
+
+bool LeafWordsAre(uint8_t* base, uint32_t at, uint32_t material, const uint32_t (&states)[9]) {
+  if (LD32(base, at) != material) return false;
+  for (uint32_t i = 0; i < 9; ++i)
+    if (LD32(base, at + 4 + 4 * i) != states[i]) return false;
+  return true;
+}
+
+void PlantLeavesCutOut(uint8_t* base, uint32_t res, bool on) {
+  const uint32_t rg = LD32(base, res + 8u);
+  const uint32_t hdr = rg ? LD32(base, rg + 0xECu) : 0;
+  const uint32_t start = hdr ? LD32(base, hdr) : 0;
+  if (!start) return;
+  PlantLeaves& leaves = g_plant_leaves[res];
+  const char* path = reinterpret_cast<const char*>(base + res + 16u);
+  if (leaves.list != start || std::strncmp(leaves.path, path, sizeof(leaves.path)) != 0) {
+    // First draw of this file (or another file in a reused res).
+    leaves = PlantLeaves{};
+    leaves.list = start;
+    std::strncpy(leaves.path, path, sizeof(leaves.path));
+    if (!IsJunglePlant(path)) return;
+    const uint32_t end = LD32(base, hdr + 4u);
+    for (uint32_t p = start; p + 4 <= end && end - start < 0x10000u;) {
+      const uint32_t size = LD32(base, p) >> 16;
+      const uint8_t op = base[p + 2];
+      if (size < 4 || op == 0x1D) break;
+      // The material is op 0x1A's word, or the last of op 0x15's two.
+      const uint32_t material = (op == 0x1A && size == 8) || (op == 0x15 && size == 12) ? p + size - 4 : 0;
+      if (material && leaves.count < 4 && material + 40 <= end &&
+          LeafWordsAre(base, material, kLeafBlended, kLeafBlendStates))
+        leaves.at[leaves.count++] = material;
+      p += size;
+    }
+    if (leaves.count) REXKRNL_INFO("GELEAVES {}: leaves drawn {} (#53)", path, on ? "as cut-outs" : "blended");
+  }
+  for (int i = 0; i < leaves.count; ++i) {
+    const uint32_t at = leaves.at[i];
+    if (!LeafWordsAre(base, at, on ? kLeafBlended : kLeafCutOut, on ? kLeafBlendStates : kLeafCutOutStates))
+      continue;  // set already
+    ST32(base, at, on ? kLeafCutOut : kLeafBlended);
+    for (uint32_t k = 0; k < 9; ++k) ST32(base, at + 4 + 4 * k, on ? kLeafCutOutStates[k] : kLeafBlendStates[k]);
+  }
+  const uint32_t dev = on && leaves.count ? LD32(base, kD3DDevicePtr) : 0;
+  if (!dev) return;
+  g_leaves_drawn = true;
+  g_leaves_color_control = LD32(base, dev + kDevColorControl);
+  g_leaves_alpha_ref = LDF(base, dev + kDevAlphaRef);
+}
+
+// After the plant's list: the states its blended leaves left (alpha test off, its
+// function and reference untouched; blend add, SRCALPHA / INVSRCALPHA), through
+// the game's D3D state setters.
+void PlantLeavesDone(uint8_t* base) {
+  g_leaves_drawn = false;
+  const uint32_t dev = LD32(base, kD3DDevicePtr);
+  if (!dev) return;
+  PPCContext ctx = *rex::runtime::ThreadState::Get()->context();
+  auto set = [&](void (*setter)(PPCContext&, uint8_t*), uint32_t value) {
+    ctx.r3.u64 = dev;
+    ctx.r4.u64 = value;
+    setter(ctx, base);
+  };
+  set(sub_82192FB0, 0);                            // ALPHATESTENABLE
+  set(sub_82193478, g_leaves_color_control & 7u);  // ALPHAFUNC
+  set(sub_82193410, static_cast<uint32_t>(std::lround(g_leaves_alpha_ref * 255.0f)));  // ALPHAREF
+  set(sub_82193078, kLeafBlendStates[2]);          // BLENDOP
+  set(sub_82193108, kLeafBlendStates[5]);          // SRCBLEND
+  set(sub_82193198, kLeafBlendStates[8]);          // DESTBLEND
+}
+}  // namespace
+
+REXCVAR_DEFINE_BOOL(ge_fix_plant_leaves, true, "Gameplay",
+                    "Jungle: plant leaves are hidden by nearer leaves (the original game draws some over them)");
+
 void ge_door_draw_begin(PPCRegister& r31) {
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
   if (REXCVAR_GET(ge_classic_heads_rigid)) ClassicHeadRigid(base, r31.u32);
+  PlantLeavesCutOut(base, r31.u32, REXCVAR_GET(ge_fix_plant_leaves));
   if (g_broken_models.empty() || !g_drawing_model) return;
   const auto it = g_broken_models.find(g_drawing_model);
   if (it == g_broken_models.end()) return;
@@ -445,8 +569,10 @@ void ge_door_draw_begin(PPCRegister& r31) {
 }
 
 void ge_door_draw_end() {
-  if (!g_patched_at) return;
+  if (!g_patched_at && !g_leaves_drawn) return;
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
+  if (g_leaves_drawn) PlantLeavesDone(base);
+  if (!g_patched_at) return;
   std::memcpy(base + g_patched_at, g_patched_saved, 8);
   g_patched_at = 0;
 }
