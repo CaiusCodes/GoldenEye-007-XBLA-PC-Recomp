@@ -383,6 +383,7 @@ constexpr uint32_t kDevVtxCntl = 10688;     // PA_SU_VTX_CNTL (0x2302): bit 0 = 
 // --- native device ----------------------------------------------------------
 
 constexpr uint32_t kTextureSlots = 1024;
+constexpr uint32_t kVolumeSlots = 64;   // layered textures (set 1); 0 = 1x1x1 white
 constexpr uint32_t kSamplerSlots = 64;  // sampler descriptors (set 3); 0 = the default sampler
 constexpr uint32_t kFrames = 3;  // frames in flight: a GPU clock stall doesn't block the game thread
 constexpr uint64_t kUploadSize = 288ull << 20;  // system memory; a level load fills most of a 96 MB third
@@ -469,6 +470,15 @@ struct ResolvedTexture {
   uint64_t written_frame = 0;
 };
 
+// A layered guest texture (volume_slot): its own copy, for the shaders' 3D fetches.
+struct VolumeTexture {
+  std::unique_ptr<RenderTexture> texture;
+  uint32_t slot = 0;  // UINT32_MAX: can't be uploaded
+  uint32_t addr = 0, span = 0;
+  bool dynamic = false;  // outside the CAFF heap: re-hashed once a frame when used
+  uint64_t content = 0, checked_frame = 0;
+};
+
 // A piece of a pooled GPU buffer (vertex or index cache entries). Each committed
 // buffer costs 64 KB at least and ~0.5 ms to create: Dam's level load made 500
 // of them in one frame.
@@ -512,11 +522,11 @@ struct Native {
                          // wait blocks on an event: never wait without one, or twice)
   struct Retired { uint64_t frame; BufferPool* pool; GpuAlloc alloc; };
   std::vector<Retired> retired;  // returned to their pool 2 frames later
-  struct RetiredTexture { uint64_t frame; std::unique_ptr<RenderTexture> texture; uint32_t slot; };
+  struct RetiredTexture { uint64_t frame; std::unique_ptr<RenderTexture> texture; uint32_t slot; bool volume = false; };
   std::vector<RetiredTexture> retired_textures;  // re-uploaded dynamic textures: freed kFrames frames later
   struct RetiredSet { uint64_t frame; std::unique_ptr<RenderDescriptorSet> set; };
   std::vector<RetiredSet> retired_sets;  // replaced depth-copy sets: a frame in flight may still use them
-  std::vector<uint32_t> free_slots;
+  std::vector<uint32_t> free_slots, free_volume_slots;
   BufferPool vertex_pool, index_pool;
   std::unique_ptr<RenderCommandSemaphore> acquire;
   std::vector<std::unique_ptr<RenderCommandSemaphore>> release;
@@ -577,9 +587,10 @@ struct Native {
 
   std::unique_ptr<RenderPipelineLayout> layout;
   std::unique_ptr<RenderDescriptorSet> textures;
+  std::unique_ptr<RenderDescriptorSet> volumes;
   std::unique_ptr<RenderDescriptorSet> samplers;
   std::unique_ptr<RenderSampler> default_sampler;
-  std::unique_ptr<RenderTexture> white;
+  std::unique_ptr<RenderTexture> white, white_volume;
   std::unique_ptr<RenderBuffer> upload;
   // Shader constants: written to a per-slot upload range, copied in one go into
   // a GPU-local buffer by a short list submitted just before the frame's list
@@ -659,6 +670,7 @@ struct Native {
   std::unordered_map<uint64_t, PipeEntry> pipelines;
   std::unordered_map<uint32_t, ResolvedTexture> resolved;      // guest texture -> host copy
   std::unordered_map<uint64_t, ResolvedTexture> textures_by_fetch;  // fetch constant hash -> upload
+  std::unordered_map<uint64_t, VolumeTexture> volumes_by_fetch;     // the same for layered textures' 3D copies
   uint32_t textures_stage = 0;  // the stage textures_by_fetch was filled in (begin_frame)
   std::vector<std::unique_ptr<RenderSampler>> sampler_objects;
   std::unordered_map<uint64_t, uint32_t> sampler_slots;        // filter/clamp/mip key -> sampler slot
@@ -680,7 +692,7 @@ struct Native {
   };
   std::unordered_map<uint64_t, IndexCacheEntry> index_cache;
   uint32_t vcache_hits = 0, vcache_misses = 0, last_vcache_hits = 0, last_vcache_misses = 0;
-  uint32_t next_slot = 1;
+  uint32_t next_slot = 1, next_volume_slot = 1;
 
   bool failed = false;
   bool recording = false;
@@ -2456,8 +2468,13 @@ bool ensure_device() {
   tb.addTexture(0, kTextureSlots);
   tb.end(true, kTextureSlots);
   g.textures = tb.create(g.device.get());
+  RenderDescriptorSetBuilder vb;  // the Texture3D array
+  vb.begin();
+  vb.addTexture(0, kVolumeSlots);
+  vb.end(true, kVolumeSlots);
+  g.volumes = vb.create(g.device.get());
   lb.addDescriptorSet(tb);
-  lb.addDescriptorSet(tb);
+  lb.addDescriptorSet(vb);
   lb.addDescriptorSet(tb);
   RenderDescriptorSetBuilder sb;
   sb.begin();
@@ -2508,17 +2525,20 @@ bool ensure_device() {
                REXCVAR_GET(gpu_native_msaa));
   create_scene_targets();
 
-  // Slot 0 of the texture heap: 1x1 white, sampled by anything not yet supported.
+  // Slot 0 of the texture heaps: 1x1 white, sampled by anything not yet supported.
   g.white = g.device->createTexture(RenderTextureDesc::Texture2D(1, 1, 1, RenderFormat::R8G8B8A8_UNORM));
+  g.white_volume = g.device->createTexture(RenderTextureDesc::Texture3D(1, 1, 1, 1, RenderFormat::R8G8B8A8_UNORM));
   {
     const uint64_t off = upload_alloc(256, 512);
     std::memset(g.upload_ptr + off, 0xFF, 4);
     g.cmd->begin();
-    g.cmd->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(g.white.get(), RenderTextureLayout::COPY_DEST));
-    g.cmd->copyTextureRegion(
-        RenderTextureCopyLocation::Subresource(g.white.get()),
-        RenderTextureCopyLocation::PlacedFootprint(g.upload.get(), RenderFormat::R8G8B8A8_UNORM, 1, 1, 1, 64, off));
-    g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(g.white.get(), RenderTextureLayout::SHADER_READ));
+    for (RenderTexture* white : {g.white.get(), g.white_volume.get()}) {
+      g.cmd->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(white, RenderTextureLayout::COPY_DEST));
+      g.cmd->copyTextureRegion(
+          RenderTextureCopyLocation::Subresource(white),
+          RenderTextureCopyLocation::PlacedFootprint(g.upload.get(), RenderFormat::R8G8B8A8_UNORM, 1, 1, 1, 64, off));
+      g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(white, RenderTextureLayout::SHADER_READ));
+    }
     g.cmd->end();
     const RenderCommandList* l = g.cmd;
     g.queue->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, g.fence);
@@ -2526,6 +2546,8 @@ bool ensure_device() {
     g.upload_used = 0;
   }
   for (uint32_t i = 0; i < kTextureSlots; ++i) g.textures->setTexture(i, g.white.get(), RenderTextureLayout::SHADER_READ);
+  for (uint32_t i = 0; i < kVolumeSlots; ++i)
+    g.volumes->setTexture(i, g.white_volume.get(), RenderTextureLayout::SHADER_READ);
 
   if (g.swapchain)
     REXKRNL_INFO("GENATIVE {} device up, swap chain of its own {}x{}", g_vulkan ? "Vulkan" : "D3D12",
@@ -3776,6 +3798,83 @@ uint32_t texture_slot(uint32_t tex, bool may_commit = false) {
   return commit_texture(t, p);
 }
 
+// Layered textures (fetch dword 1 bit 10; layers - 1 in dword 2 bits 26-31, each
+// layer a 2D level on its own 4 KB pages), read by the shaders' 3D fetches from a
+// heap of their own. The Cradle helicopter's rotor blades are one: without it
+// they sampled a 2D texture there and drew nothing (issue #51). The layers go
+// into a 3D texture, base level only. Returns its slot, 0 = white.
+uint32_t volume_slot(uint32_t tex, bool may_commit = false) {
+  if (!tex) return 0;
+  const uint32_t f1 = g32(tex + 28 + 4);
+  if (!((f1 >> 10) & 1)) return 0;
+  uint32_t f[6];
+  for (int i = 0; i < 6; ++i) f[i] = g32(tex + 28 + i * 4);
+  if (((f[5] >> 9) & 3) != 1) return 0;
+  VolumeTexture& t = g.volumes_by_fetch[fnv1a(reinterpret_cast<const uint8_t*>(f), sizeof(f))];
+  if (t.slot == UINT32_MAX) return 0;
+  if (t.texture) {
+    if (!t.dynamic || !may_commit || t.checked_frame == g.frames + 1) return t.slot;
+    t.checked_frame = g.frames + 1;
+    uint64_t h = 0;
+    if (!hash_bytes_seh(t.addr, t.span, &h) || h == t.content) return t.slot;
+    g.retired_textures.push_back({g.frames, std::move(t.texture), t.slot, true});  // rewritten: upload again
+    t.slot = 0;
+  }
+  if (!may_commit) return 0;
+  const uint32_t fmt = f[1] & 0x3F, layers = (f[2] >> 26) + 1;
+  const bool tiled = (f[0] >> 31) & 1;
+  const uint32_t width = (f[2] & 0x1FFF) + 1, height = ((f[2] >> 13) & 0x1FFF) + 1;
+  const uint32_t pitch = std::max(((f[0] >> 22) & 0x1FF) * 32, width);
+  const uint32_t phys = f[1] & 0xFFFFF000u;
+  TexFormat tf;
+  t.slot = UINT32_MAX;  // unless the rest works out
+  if (!tex_format(fmt, tf) || width > 2048 || height > 2048) return 0;
+  const uint32_t pitch_blocks = (pitch + tf.block - 1) / tf.block, rows = (height + tf.block - 1) / tf.block;
+  const uint32_t layer_bytes =
+      (((pitch_blocks + 31) & ~31u) * ((rows + 31) & ~31u) * tf.bpb + 4095) & ~4095u;
+  t.span = layer_bytes * layers;
+  t.addr = phys >= 0xE0000000u ? gpu_view(phys) : cpu_view_of_physical(phys & 0x1FFFFFFFu, t.span);
+  if (!t.addr) return 0;
+  t.dynamic = phys < 0xE0000000u;
+  if (t.dynamic) hash_bytes_seh(t.addr, t.span, &t.content);
+  t.checked_frame = g.frames + 1;
+  uint32_t base[6];
+  std::memcpy(base, f, sizeof(f));
+  base[4] &= ~(0xFu << 6);  // no mips: a 3D texture's would mix the layers
+  std::vector<PreparedTexture> prepared(layers);
+  for (uint32_t l = 0; l < layers; ++l) {
+    prepare_rgba(base, t.addr + l * layer_bytes, tex + l * 0x10000000u, prepared[l]);
+    if (!prepared[l].ok) return 0;
+  }
+  uint32_t slot = 0;
+  if (!g.free_volume_slots.empty()) {
+    slot = g.free_volume_slots.back();
+    g.free_volume_slots.pop_back();
+  } else if (g.next_volume_slot < kVolumeSlots) {
+    slot = g.next_volume_slot++;
+  }
+  if (!slot) return 0;
+  const PreparedTexture::Level& lv = prepared[0].levels[0];
+  const uint64_t bytes = uint64_t(lv.row_pitch) * lv.rows;
+  ensure_room((bytes + 512) * layers);
+  t.texture = g.device->createTexture(RenderTextureDesc::Texture3D(width, height, layers, 1, prepared[0].format));
+  g.cmd->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(t.texture.get(), RenderTextureLayout::COPY_DEST));
+  for (uint32_t l = 0; l < layers; ++l) {
+    const uint64_t off = upload_alloc(bytes, 512);
+    if (off == UINT64_MAX) break;
+    std::memcpy(g.upload_ptr + off, prepared[l].data.data(), bytes);
+    g.cmd->copyTextureRegion(RenderTextureCopyLocation::Subresource(t.texture.get()),
+                             RenderTextureCopyLocation::PlacedFootprint(g.upload.get(), prepared[l].format, width, height,
+                                                                        1, lv.row_pitch / 4, off),
+                             0, 0, l);
+  }
+  g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(t.texture.get(), RenderTextureLayout::SHADER_READ));
+  t.slot = slot;
+  g.volumes->setTexture(slot, t.texture.get(), RenderTextureLayout::SHADER_READ);
+  REXKRNL_INFO("GENATIVE layered texture {:08X}: fmt {} {}x{}x{} -> volume slot {}", tex, fmt, width, height, layers, slot);
+  return slot;
+}
+
 // True while the texture's data is still being prepared on the worker: draws
 // using it wait (the object appears a frame or two later instead of white).
 bool texture_pending(uint32_t tex) {
@@ -4156,6 +4255,14 @@ void refresh_patched_textures() {
       ++it;
     }
   }
+  std::erase_if(g.volumes_by_fetch, [&](auto& e) {
+    VolumeTexture& t = e.second;
+    const uint32_t p = t.addr & 0x1FFFFFFFu;
+    if (!t.addr || p >= hi + 0x1000u || p + t.span + 0x1000u <= lo) return false;
+    if (t.texture) g.retired_textures.push_back({g.frames, std::move(t.texture), t.slot, true});
+    ++n;
+    return true;
+  });
   REXKRNL_INFO("GENATIVE {} cached texture(s) over rewritten memory {:08X}-{:08X} upload again", n, lo, hi);
 }
 
@@ -4229,6 +4336,9 @@ void begin_frame() {
       ++n;
     }
     g.textures_by_fetch.clear();  // (a texture still on the worker is dropped with its job)
+    for (auto& [key, t] : g.volumes_by_fetch)
+      if (t.texture) g.retired_textures.push_back({g.frames, std::move(t.texture), t.slot, true});
+    g.volumes_by_fetch.clear();
     if (n) REXKRNL_INFO("GENATIVE stage {}: {} textures from the last stage released", stage, n);
     // The last stage's converted geometry too (see the geometry budget in end_frame).
     const size_t geometry = g.vertex_cache.size() + g.index_cache.size();
@@ -4269,7 +4379,7 @@ void set_common_state(uint32_t dev) {
   if (!g.layout_bound) {
     g.cmd->setGraphicsPipelineLayout(g.layout.get());
     g.cmd->setGraphicsDescriptorSet(g.textures.get(), 0);
-    g.cmd->setGraphicsDescriptorSet(g.textures.get(), 1);
+    g.cmd->setGraphicsDescriptorSet(g.volumes.get(), 1);
     g.cmd->setGraphicsDescriptorSet(g.textures.get(), 2);
     g.cmd->setGraphicsDescriptorSet(g.samplers.get(), 3);
     g.layout_bound = true;
@@ -4327,6 +4437,7 @@ void set_common_state(uint32_t dev) {
   alignas(16) uint32_t sh[128] = {};
   for (uint32_t s = 0; s < 16; ++s) {
     sh[s] = texture_slot(g_textures[s]);       // Texture2D descriptor index
+    sh[16 + s] = volume_slot(g_textures[s]);   // Texture3D descriptor index
     sh[48 + s] = sampler_slot(dev, s, g_textures[s]);  // sampler descriptor index
   }
   // Alpha test: the translated pixel shaders clip(alpha - threshold); only
@@ -5194,7 +5305,10 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
   }
   // Textures first (their uploads may flush the ring), then room for this
   // draw's vertices, indices and constants in one go.
-  for (uint32_t s = 0; s < 16; ++s) texture_slot(g_textures[s], true);
+  for (uint32_t s = 0; s < 16; ++s) {
+    texture_slot(g_textures[s], true);
+    volume_slot(g_textures[s], true);
+  }
   for (uint32_t s = 0; s < 16; ++s)
     if (texture_pending(g_textures[s])) { ++g.skipped; ++g.skip_reason[6]; return; }
   ensure_room(uint64_t(host_stride) * vcount + uint64_t(icount) * 4 + 16384);
@@ -7003,7 +7117,7 @@ void present_frame() {
   // Buffers dropped two or more frames ago are no longer used by the GPU.
   std::erase_if(g.retired_textures, [](const auto& r) {
     if (r.frame + kFrames > g.frames) return false;
-    if (r.slot) g.free_slots.push_back(r.slot);
+    if (r.slot) (r.volume ? g.free_volume_slots : g.free_slots).push_back(r.slot);
     return true;
   });
   std::erase_if(g.retired_sets, [](const auto& r) { return r.frame + kFrames <= g.frames; });
