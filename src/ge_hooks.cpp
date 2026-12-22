@@ -818,16 +818,17 @@ constexpr DamFix kDamFixes[] = {{kDamSpike, sizeof(kDamSpike)}, {kDamBand, sizeo
 // regions. Linux: the readable mappings (/proc/self/maps), and in them only
 // the pages already in memory (mincore): guest memory is a shared memory file
 // there, and reading a page nobody has written would add it to the file. Other
-// systems: none, so those fixes don't run there.
+// systems: none, so those fixes don't run there. writable_only leaves out the
+// parts that can't be written at the moment.
 template <typename Fn>
-void ge_for_each_readable(uint8_t* p, uint8_t* const end, Fn&& fn) {
+void ge_for_each_readable(uint8_t* p, uint8_t* const end, Fn&& fn, bool writable_only = false) {
 #if defined(_WIN32)
   while (p < end) {
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(p, &mbi, sizeof(mbi))) break;
     uint8_t* const region_end = std::min(end, static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize);
     const bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-                          (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READWRITE));
+                          (mbi.Protect & (PAGE_READWRITE | (writable_only ? 0 : PAGE_READONLY) | PAGE_EXECUTE_READWRITE));
     if (readable) fn(p, region_end);
     p = region_end;
   }
@@ -841,8 +842,11 @@ void ge_for_each_readable(uint8_t* p, uint8_t* const end, Fn&& fn) {
       line_start = std::strchr(line, '\n') != nullptr;  // long lines come in parts
       unsigned long from = 0, to = 0;
       char perms[5] = {};
-      if (at_start && std::sscanf(line, "%lx-%lx %4s", &from, &to, perms) == 3 && perms[0] == 'r') {
-        ranges.emplace_back(from, to);
+      if (at_start && std::sscanf(line, "%lx-%lx %4s", &from, &to, perms) == 3 && perms[0] == 'r' &&
+          (!writable_only || perms[1] == 'w')) {
+        // The GPU caches' write watches split the mapping: join the pieces again.
+        if (!ranges.empty() && ranges.back().second == from) ranges.back().second = to;
+        else ranges.emplace_back(from, to);
       }
     }
     std::fclose(maps);
@@ -6797,41 +6801,33 @@ int see_through_patch_range(uint8_t* base, bool classic, uint8_t* from, uint8_t*
   }
   if (!any) return 0;
   int changed = 0;
-  uint8_t* lo = base + 0xA0000000ull;
-  uint8_t* hi = base + 0xC0000000ull;
-  for (uint8_t* p = from; p < to;) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(p, &mbi, sizeof(mbi))) break;
-    uint8_t* end = std::min(static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize, hi);
-    const DWORD prot = mbi.Protect & 0xFF;
-    // Read-only pages here are the GPU caches' write watches: a store into them is
-    // caught and invalidates the cached copy, exactly as for the game's own stores.
-    const bool readable = mbi.State == MEM_COMMIT &&
-                          (prot == PAGE_READWRITE || prot == PAGE_READONLY || prot == PAGE_EXECUTE_READWRITE ||
-                           prot == PAGE_EXECUTE_READ || prot == PAGE_WRITECOPY);
-    if (readable) {
-      uint8_t* first = lo + ((p - lo + 15) & ~uintptr_t(15));
-      uint8_t* stop = std::min(end, to);
-      for (uint8_t* q = first; q < stop && q + 4 <= end; q += 16) {
-        if (!lead[*q]) continue;
-        uint32_t w;
-        std::memcpy(&w, q, 4);
-        for (size_t i = 0; i < blocks.size(); ++i) {
-          const auto& b = blocks[i];
-          if (b.empty() || w != firsts[i] || q + b.size() > end || std::memcmp(q, b.data(), b.size()) != 0)
-            continue;
-          const uint32_t at = static_cast<uint32_t>(q - base);
-          const bool known = std::any_of(g_see_through_found.begin(), g_see_through_found.end(),
-                                         [&](const auto& f) { return f.first == at; });
-          if (!known) g_see_through_found.emplace_back(at, i);
-          see_through_colour(base, {at, i}, classic);
-          ++changed;
-          break;
-        }
+  uint8_t* const lo = base + 0xA0000000ull;
+  uint8_t* const hi = base + 0xC0000000ull;
+  size_t longest = 0;
+  for (const auto& b : blocks) longest = std::max(longest, b.size());
+  // Read-only pages here are the GPU caches' write watches: a store into them is
+  // caught and invalidates the cached copy, exactly as for the game's own stores.
+  ge_for_each_readable(from, to + std::min(longest, size_t(hi - to)), [&](uint8_t* p, uint8_t* const end) {
+    uint8_t* const first = lo + ((p - lo + 15) & ~uintptr_t(15));
+    uint8_t* const stop = std::min(end, to);
+    for (uint8_t* q = first; q < stop && q + 4 <= end; q += 16) {
+      if (!lead[*q]) continue;
+      uint32_t w;
+      std::memcpy(&w, q, 4);
+      for (size_t i = 0; i < blocks.size(); ++i) {
+        const auto& b = blocks[i];
+        if (b.empty() || w != firsts[i] || q + b.size() > end || std::memcmp(q, b.data(), b.size()) != 0)
+          continue;
+        const uint32_t at = static_cast<uint32_t>(q - base);
+        const bool known = std::any_of(g_see_through_found.begin(), g_see_through_found.end(),
+                                       [&](const auto& f) { return f.first == at; });
+        if (!known) g_see_through_found.emplace_back(at, i);
+        see_through_colour(base, {at, i}, classic);
+        ++changed;
+        break;
       }
     }
-    p = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
-  }
+  });
   return changed;
 }
 }  // namespace
@@ -6908,24 +6904,16 @@ int credits_backdrop_patch_range(uint8_t* base, uint8_t* from, uint8_t* to) {
   static const uint8_t kFirst[8] = {0x00, 0x0C, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x48};
   uint8_t* const lo = base + 0x40000000ull;
   int changed = 0;
-  for (uint8_t* p = from; p < to;) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(p, &mbi, sizeof(mbi))) break;
-    uint8_t* end = std::min(static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize, to);
-    const DWORD prot = mbi.Protect & 0xFF;
-    const bool writable = mbi.State == MEM_COMMIT && (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE);
-    if (writable) {
-      uint8_t* q = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p) + 3) & ~uintptr_t(3));
-      for (; q + 48 <= end; q += 4) {
-        if (q[2] != 0x1A || q[1] != 0x08 || std::memcmp(q, kXlu, 16) != 0) continue;
-        if (q - 0x1BC < lo || std::memcmp(q - 0x1BC, kFirst, 8) != 0) continue;
-        const uint32_t at = static_cast<uint32_t>(q - base);
-        ST32(base, at + 4u, 0x4703u);  // opaque background material
-        ++changed;
-      }
+  ge_for_each_readable(from, to, [&](uint8_t* p, uint8_t* const end) {
+    uint8_t* q = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p) + 3) & ~uintptr_t(3));
+    for (; q + 48 <= end; q += 4) {
+      if (q[2] != 0x1A || q[1] != 0x08 || std::memcmp(q, kXlu, 16) != 0) continue;
+      if (q - 0x1BC < lo || std::memcmp(q - 0x1BC, kFirst, 8) != 0) continue;
+      const uint32_t at = static_cast<uint32_t>(q - base);
+      ST32(base, at + 4u, 0x4703u);  // opaque background material
+      ++changed;
     }
-    p = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
-  }
+  }, /*writable_only=*/true);
   return changed;
 }
 }  // namespace
