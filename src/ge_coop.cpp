@@ -576,15 +576,16 @@ extern "C" REX_FUNC(sub_820DE8C0) {
 // starts with every door closed, which is right for the multiplayer levels, so
 // its first look shut them all; Trevelyan and Xenia stood behind a closed
 // shutter in Train's last carriage. The host puts them into the table as open
-// (sub_8215CB30: the table, the door's place in it, its state) before that
-// first look; a client leaves them alone until the host's table says so.
+// (sub_8215CB30: the table, the door's place in it, its state) at that first
+// look; a client leaves them alone until the host's table says so.
 namespace {
 constexpr uint32_t kDoorTableIds = 0x830796A8;  // 64 door ids (prop+56)
 constexpr uint32_t kDoorTableCount = kDoorTableIds + 256;
 constexpr uint32_t kSessionDoors = 0x830771AC;  // -> the session; +1484 the doors' states, 52 bytes each
 bool g_doors_new = false;      // the table was filled, not looked at yet
-uint64_t g_doors_open = 0;     // the doors that started open
-uint32_t g_doors_wait = 0;     // a client: looks left to wait for the host's word on them
+uint64_t g_doors_open = 0;     // the doors that started open and are not open in the table yet
+uint32_t g_doors_wait = 0;     // looks left to wait for that
+int g_doors_kept = 0;          // how many started open
 
 float DoorOpenBy(uint8_t* b, uint32_t door) { return std::bit_cast<float>(LD32(b, door + 180)); }  // 0 closed
 
@@ -612,30 +613,49 @@ extern "C" REX_FUNC(sub_8215CBA0) {
 }
 
 extern "C" REX_FUNC(sub_8215D2F8) {
-  if (ge::coop::g_net && LD32(base, kSessionDoors) != 0) {
+  if (ge::coop::g_net && LD32(base, kSessionDoors) != 0 && (g_doors_new || g_doors_wait != 0)) {
+    // The game looks at the table only while the match runs, and refuses a
+    // state written before that (about 10 seconds after the start).
+    bool runs;
+    {
+      ge::coop::GuestFrame call(ctx);
+      sub_820EBB98(ctx, base);
+      runs = (ctx.r3.u32 & 0xFF) != 0;
+      if (runs) {
+        sub_820AE370(ctx, base);
+        runs = (ctx.r3.u32 & 0xFF) == 0;
+      }
+    }
     const uint32_t table = ctx.r3.u32, count = std::min(LD32(base, kDoorTableCount), 64u);
     if (g_doors_new) {
       g_doors_new = false;
       for (uint32_t i = 0; i < count; ++i) {
         const uint32_t door = DoorOfEntry(ctx, base, i);
-        if (door == 0 || !(LD32(base, door + 8) & 0x80000000u) || !(DoorOpenBy(base, door) > 0.0f)) continue;
-        g_doors_open |= uint64_t(1) << i;
-        if (!ge::coop::NetIsHost()) continue;
-        ge::coop::GuestFrame call(ctx);
-        ctx.r3.u64 = table;
-        ctx.r4.u64 = i;
-        ctx.r5.u64 = 1;
-        sub_8215CB30(ctx, base);
+        if (door != 0 && (LD32(base, door + 8) & 0x80000000u) && DoorOpenBy(base, door) > 0.0f)
+          g_doors_open |= uint64_t(1) << i;
       }
-      if (g_doors_open != 0) {
-        REXKRNL_INFO("GECOOP doors: {} start open", __builtin_popcountll(g_doors_open));
-        if (!ge::coop::NetIsHost()) g_doors_wait = 600;
-      }
+      if (g_doors_open != 0) g_doors_wait = 600;
+      g_doors_kept = __builtin_popcountll(g_doors_open);
     }
-    if (g_doors_wait != 0 && --g_doors_wait != 0) {
-      for (uint32_t i = 0; i < count; ++i)
-        if ((g_doors_open >> i & 1) && DoorEntryState(ctx, base, i) != 0) g_doors_open &= ~(uint64_t(1) << i);
-      if (g_doors_open == 0) g_doors_wait = 0;
+    if (runs && g_doors_wait != 0) {
+      for (uint32_t i = 0; i < count; ++i) {
+        if (!(g_doors_open >> i & 1)) continue;
+        if (ge::coop::NetIsHost() && DoorEntryState(ctx, base, i) == 0) {
+          ge::coop::GuestFrame call(ctx);
+          ctx.r3.u64 = table;
+          ctx.r4.u64 = i;
+          ctx.r5.u64 = 1;
+          sub_8215CB30(ctx, base);
+        }
+        if (DoorEntryState(ctx, base, i) != 0) g_doors_open &= ~(uint64_t(1) << i);
+      }
+      if (g_doors_open == 0) {
+        REXKRNL_INFO("GECOOP doors: the {} that start open are open in the match's table", g_doors_kept);
+        g_doors_wait = 0;
+      } else if (--g_doors_wait == 0) {
+        REXKRNL_WARN("GECOOP doors: {} of the {} that start open never opened in the match's table",
+                     __builtin_popcountll(g_doors_open), g_doors_kept);
+      }
     }
   }
   __imp__sub_8215D2F8(ctx, base);
