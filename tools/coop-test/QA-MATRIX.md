@@ -387,7 +387,23 @@ host and guest alike. 6 of objdam.py's 30 modem throws missed: in the 4 whose pl
 pad the script aimed from (the first 2 were not printed). A throw from the pad landed 18 of 18 times (modemloop.py, host and guest).
 With objdam.py putting him back before he throws: Dam 12 of 12 with 1111 on ee9c7b4, two copies on one PC.
 
-Seen, small, open: drone guns aim at each PC's own Bond; hats shot off guards lie 65 to 419 units apart on Frigate; a
+Drone guns and hats (44168e6, 2026-12-24; dronegun.py, hats.py, broken.py):
+- A drone gun turned to each PC's own Bond. The host now chooses one Bond for each gun (the nearest it can aim at, and it stays
+  with him) and every PC turns it to him; his own PC takes the damage, so a gun shoots at one player at a time. Both PCs had the
+  gun within 5 degrees of each other 38% of the time before; on 44168e6, with three players in the match (host and first guest compared), 96% in Jungle and
+  98% in Aztec, and 98% in Aztec with two; the worst single step 81%.
+- Bug 63: a drone gun the host destroyed went on turning and firing on the guest's PC (the match's damage message sub_820E16F0
+  leaves out what sub_820E3598 does next for drone guns, cameras, monitors and gas tanks). 18 objects in Facility, Jungle and
+  Surface 2, broken by host and guest in turn: the same on both PCs.
+- A hat shot off flew away from each PC's own Bond at a random speed. The host chooses the throw. 28 hats on Frigate shot from
+  close up: median 1 and 3 units apart, most 113 (the guard drawn on one PC only, so the hat starts up to 18 units aside and may
+  then hit something else); 65 to 419 before.
+- Regression on 44168e6: Dam 1111 (3 of 3), Facility 11111 (twice), normal System Link match, solo Dam and Facility: fine, no
+  crash. Not run on the Deck (it did not answer).
+Test traps: --ge_coop_test_god only refilled the health, one big explosion still killed the Bond (it now caps the hit); two
+copies started in the same instant can crash at once (two of eight on 04:13: probably the same name, a clock tick, for their guest memory).
+
+Seen, small, open: a
 bullet's tracer hung in the host's Depot scene once in six; Frigate's hostage 53 stood 408 higher on the host once; two
 dropped weapons only on the host once (Bunker 1).
 
@@ -408,7 +424,7 @@ dropped weapons only on the host once (Bunker 1).
 |---|---|---|
 | Objectives completed end to end in co-op | high | PASS for all 20 missions by script with two copies, Facility and Depot with three (section 15); not played by hand, not on two real PCs |
 | Failures caused by a guest, allies and vehicles | medium | PASS (sections 14, 15); a real two-PC setup NOT RUN |
-| A drone gun can look still on the other PC: each PC aims it at its own Bond | low | open |
+| A drone gun can look still on the other PC: each PC aims it at its own Bond | low | FIXED 44168e6 |
 | Some guards drawn without their gun on the guest (j's pictures, Dam computer room, before fdc5b4a): guns held on both PCs, and in ~20,000 frames replaying that run (fixes off and on) every guard drawn had its gun model drawn (ge_model_draw_fixes counts) | medium | open, not reproduced |
 | A guard's thrown grenade is an item on the guest's PC: the guest picks it up at once while it explodes on the host (Archives) | low | FIXED c562137 (its fuse is sent; it goes off on the guest too) |
 | LAN versus probably has the same fog flicker when players are apart (same shuffle); the fix is co-op only | low | open, reasoned |
