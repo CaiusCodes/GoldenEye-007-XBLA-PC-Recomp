@@ -15,7 +15,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File stopcopies.ps1
 sleep 1
 for c in COOPA COOPB COOPC COOPD; do
   test -d "$M/$c" || continue
-  cp "$BUILD" "$(dirname "$BUILD")"/*.dll "$M/$c/" || exit 1
+  # A stopped copy can hold its files for a few seconds more.
+  for i in 1 2 3 4 5 6 7 8; do cp "$BUILD" "$(dirname "$BUILD")"/*.dll "$M/$c/" 2>/dev/null && break; sleep 2; done
+  cmp -s "$BUILD" "$M/$c/GoldenEye 007.exe" || { echo "$c: the build could not be copied"; exit 1; }
   rm -rf "$M/$c/userdata" "$M/$c/screenshots"
   cp -r "$M/HFS/userdata" "$M/$c/" || exit 1
 done

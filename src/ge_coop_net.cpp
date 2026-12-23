@@ -147,6 +147,7 @@ enum : uint8_t { kHello = 1, kAck = 2, kGuards = 3, kHits = 4, kRemoved = 5, kBo
                  kObjHits = 9, kObjDestroyed = 10, kEvents = 11, kVehicles = 12, kResult = 13, kShare = 14,
                  kStats = 15, kIntro = 16, kTank = 17, kView = 18, kStuck = 19 };
 constexpr uint32_t kGoldenEyeKey = 61;
+constexpr uint32_t kThrowingKnife = 3;
 constexpr uint32_t kRoomInfo = 0x82F6D980, kRoomInfoSize = 156;  // the level's rooms: +0 on screen
 
 #pragma pack(push, 1)
@@ -2500,13 +2501,18 @@ bool StickyItem(int32_t item) {  // as the object tick's list (0x820E45C0)
 void NetItemTick(uint8_t* base, uint32_t prop) {
   if (!g_net || !g.role_known) return;
   const uint32_t obj = LD32(base, prop + 8), id = LD32(base, prop + 64);
-  if (obj == 0 || int32_t(id) < 0 || !StickyItem(int8_t(base[obj + 128])) || int(id & 3) != LocalPlayerIndex(base)) return;
+  if (obj == 0 || int32_t(id) < 0 || int(id & 3) != LocalPlayerIndex(base)) return;
+  // Throwing knives too: each PC let them slide its own way over the floor, so
+  // they lay in different places to pick up (2026-12-23).
+  if (!StickyItem(int8_t(base[obj + 128])) && base[obj + 128] != kThrowingKnife) return;
   const uint32_t flags = LD32(base, obj + 100);
   if (flags & 0x80) {
     g.stuck_flying.insert(id);
     return;
   }
   if (g.stuck_flying.erase(id) == 0) return;
+  // A knife in a guard falls with him; the guard is the host's.
+  if (const uint32_t on = LD32(base, prop + 32); (flags & 0x40) && on != 0 && (base[on] == 3 || base[on] == 6)) return;
   StuckEntry e{};
   e.id = id;
   e.weapon = base[obj + 128];
