@@ -70,6 +70,8 @@ bool NetApplyGuard(uint8_t* base, uint32_t prop);
 // Client: this PC's Bond hit a guard (the arguments of the game's damage
 // function sub_82128FA8: hit part, direction vector address or 0, weapon,
 // shooter-is-a-player). Sent to the host, which applies it.
+// hitpart kBlastPart: run over or blown up (sub_82129610), vec where from, weapon the damage in thousandths.
+constexpr int32_t kBlastPart = 1000;
 void NetClientHit(uint8_t* base, uint32_t prop, int32_t hitpart, uint32_t vec, int32_t weapon, int32_t isplayer);
 
 // Host: a guard was removed (sub_8211DE90: dead body faded, or the level
@@ -120,7 +122,7 @@ enum GuardEventKind : uint8_t {
   kEvGiveWeapon = 1,  // chrGiveWeapon sub_820E2FF8: a model, b item, c flags
   kEvGiveHat = 2,     // hatCreateForChr sub_820E3EA0: a model, b flags
   kEvDropItems = 3,   // chrDropItems sub_8211F190
-  kEvSetDropped = 4,  // propobjSetDropped sub_820E0E18 on a held item: a slot (0 right, 1 left, 2 hat), b mode
+  kEvSetDropped = 4,  // propobjSetDropped sub_820E0E18 on a held item: a slot (0 right, 1 left, 2 hat), b mode, c fuse
   kEvDropItem = 5,    // chrDropItem sub_82127680: a model, b weapon
   kEvText = 6,        // not a guard: a message from the level's script, a text id, b 1 top / 0 bottom
 };

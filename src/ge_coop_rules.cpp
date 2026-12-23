@@ -143,6 +143,11 @@ constexpr uint32_t kHandLock = 8400;             // player: hand model locked, r
 // keeps through a respawn (bomb case .. bolt key).
 constexpr uint32_t kItemFist = 1;
 constexpr uint32_t kFirstMissionItem = 33, kLastMissionItem = 83;
+// Grenades, the three kinds of mine and the detonator, with their ammo types:
+// a mission has only so many of them, and some objectives need them.
+constexpr uint32_t kFirstExplosive = 26, kLastExplosive = 30;
+constexpr uint32_t kExplosiveAmmo[] = {5, 7, 8, 9};  // grenade, remote, proximity, timed
+constexpr uint32_t kHandSize = 936, kHandItem = 2344, kHandMagazine = 2388;  // player: per hand
 // Object types (obj+3) a Bond picks up.
 constexpr uint8_t kObjKey = 4, kObjMagazine = 7, kObjWeapon = 8, kObjAmmo = 20, kObjArmour = 21;
 constexpr int32_t kTickOpDisable = 2;
@@ -729,11 +734,25 @@ extern "C" REX_FUNC(sub_820BF568) {
   const bool respawn = player != 0 && LD32(base, player + kDead) != 0;
   // What it carried that it keeps.
   std::vector<uint32_t> keep_props, keep_items;
-  if (respawn)
+  uint32_t keep_ammo[std::size(kExplosiveAmmo)] = {};
+  if (respawn) {
     for (const auto& [t, v] : Inventory(base, player)) {
       if (t == 2 && v != 0) keep_props.push_back(v);
-      if (t == 1 && v >= kFirstMissionItem && v <= kLastMissionItem) keep_items.push_back(v);
+      if (t == 1 && ((v >= kFirstMissionItem && v <= kLastMissionItem) ||
+                     (v >= kFirstExplosive && v <= kLastExplosive)))
+        keep_items.push_back(v);
     }
+    // The explosives left, the one in the hand too (it is off the count).
+    // Control's only mines went with the Bond that carried them, and its
+    // mainframes could not be destroyed any more (2026-12-23).
+    for (size_t k = 0; k < std::size(kExplosiveAmmo); ++k) keep_ammo[k] = LD32(base, player + kAmmoHeld + 4 * kExplosiveAmmo[k]);
+    for (uint32_t hand = 0; hand < 2; ++hand) {
+      const uint32_t item = LD32(base, player + kHandItem + kHandSize * hand);
+      const int32_t loaded = int32_t(LD32(base, player + kHandMagazine + kHandSize * hand));
+      constexpr int kOf[] = {0, 3, 2, 1};  // items 26-29: grenade, timed, proximity, remote
+      if (item >= kFirstExplosive && item < kLastExplosive && loaded > 0) keep_ammo[kOf[item - kFirstExplosive]] += loaded;
+    }
+  }
   __imp__sub_820BF568(ctx, base);
   if (player == 0) return;
   FaceStartPad(ctx, base, player);
@@ -754,6 +773,13 @@ extern "C" REX_FUNC(sub_820BF568) {
       kept += fmt::format(" w{}", item);
     }
   }
+  for (size_t k = 0; k < std::size(kExplosiveAmmo); ++k)
+    if (keep_ammo[k] != 0 && keep_ammo[k] < 1000) {
+      const uint32_t at = player + kAmmoHeld + 4 * kExplosiveAmmo[k];
+      if (LD32(base, at) >= keep_ammo[k]) continue;
+      ST32(base, at, keep_ammo[k]);
+      kept += fmt::format(" ammo{}x{}", kExplosiveAmmo[k], keep_ammo[k]);
+    }
   const bool local = IsLocal(base, player);
   if (respawn && local && cur >= 0 && cur < 4) ++g_respawns_used[cur];
   REXKRNL_INFO("GECOOP {} player {} ({}): carries{}{}{}", respawn ? "respawn" : "spawn", cur,

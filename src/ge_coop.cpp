@@ -394,6 +394,16 @@ static void DebriefFrame(PPCContext& ctx, uint8_t* base) {
       sub_820CC0D0(ctx, base);  // a client: the host's status
       g_debrief.status[i] = ctx.r3.s32;
     }
+    // "Killed in action" (kBondKia) is set by any Bond's death and only the
+    // next level clears it: after one that came back the report of a finished
+    // mission said it too (2026-12-23). It stays only when every Bond is down.
+    bool all_down = result == 2;
+    for (uint32_t i = 0; i < 4; ++i) {
+      const uint32_t p = LD32(base, kPlayerTable + 4 * i);
+      if (p != 0 && LD32(base, p + 480) == 0) all_down = false;
+    }
+    constexpr uint32_t kBondKia = 0x82F60FD4;
+    if (!all_down) ST32(base, kBondKia, 0);
     g_debrief.status_count = std::max(count, 0);
     REXKRNL_INFO("GECOOP debrief: mission {} (stage {}, difficulty {}), {} objectives, time {} frames",
                  result == 1 ? "complete" : "failed", g_debrief.stage, g_debrief.difficulty, g_debrief.status_count,
@@ -801,6 +811,24 @@ extern "C" REX_FUNC(sub_82128FA8) {
   __imp__sub_82128FA8(ctx, base);
 }
 
+// A guard caught by a blast (sub_82129610: chr, where, damage f1, r6), which
+// always kills it: an explosion, something thrown about by one, or a tank
+// driven over it (sub_820BC030). The guards are the host's: the same explosion
+// goes off there too, and the tank a client's Bond drives is sent as a hit.
+extern "C" REX_FUNC(sub_82129610) {
+  if (ge::coop::g_net && ge::coop::NetIsClient()) {
+    const uint32_t prop = LD32(base, ctx.r3.u32 + 24);
+    if (prop != 0 && base[prop] == 3) {
+      if (uint32_t(ctx.lr) >= 0x820BC030u && uint32_t(ctx.lr) < 0x820BDC80u && ge::coop::CurrentPlayerLocal(base) &&
+          base[ctx.r3.u32 + 7] != 4 && base[ctx.r3.u32 + 7] != 5)  // not dying or dead already
+        ge::coop::NetClientHit(base, prop, ge::coop::kBlastPart, ctx.r4.u32, int32_t(ctx.f1.f64 * 1000.0), 1);
+      ctx.r3.u64 = 0;
+      return;
+    }
+  }
+  __imp__sub_82129610(ctx, base);
+}
+
 // A chr is removed (sub_8211DE90, r3 = its prop): a dead guard's body has
 // faded, or the level script removed the guard. The host tells the clients.
 extern "C" REX_FUNC(sub_8211DE90) {
@@ -890,16 +918,28 @@ extern "C" REX_FUNC(sub_820E3EA0) {
   if (record && ctx.r3.u32 != 0) ge::coop::NetHostGuardEvent(base, chr, ge::coop::kEvGiveHat, model, flags, 0);
 }
 
+// The fuse of a weapon a guard holds (its object's +130, 60ths of a second; -1:
+// none, it lies there as a pickup). A thrown grenade's is set just before it
+// leaves the hand.
+static int32_t HeldFuse(uint8_t* base, uint32_t held) {
+  if (held == 0 || base[held] != 4) return -1;
+  const uint32_t obj = LD32(base, held + 8);
+  return obj != 0 ? int16_t((base[obj + 130] << 8) | base[obj + 131]) : -1;
+}
+
 // chrDropItems (r3 chr): a guard that dies or gives up drops what it carries
 // (its guns fall on its next tick: hidden flag 1).
 extern "C" REX_FUNC(sub_8211F190) {
   const uint32_t chr = ctx.r3.u32;
   const bool record = RecordGuardEvent(base, chr);
+  // A guard killed with a grenade ready to throw drops it with its fuse lit.
+  const int32_t right = record ? HeldFuse(base, LD32(base, chr + 352)) : -1;
+  const int32_t left = record ? HeldFuse(base, LD32(base, chr + 356)) : -1;
   {
     EventDepth depth;
     __imp__sub_8211F190(ctx, base);
   }
-  if (record) ge::coop::NetHostGuardEvent(base, chr, ge::coop::kEvDropItems, 0, 0, 0);
+  if (record) ge::coop::NetHostGuardEvent(base, chr, ge::coop::kEvDropItems, right, left, 0);
 }
 
 // chrDropItem (r3 chr, r4 model, r5 weapon): the script makes a guard drop an
@@ -935,11 +975,12 @@ extern "C" REX_FUNC(sub_820E0E18) {
       if (slot >= 0) owner = chr;
     }
   }
+  const int32_t fuse = slot >= 0 ? HeldFuse(base, item) : -1;
   {
     EventDepth depth;
     __imp__sub_820E0E18(ctx, base);
   }
-  if (slot >= 0) ge::coop::NetHostGuardEvent(base, owner, ge::coop::kEvSetDropped, slot, mode, 0);
+  if (slot >= 0) ge::coop::NetHostGuardEvent(base, owner, ge::coop::kEvSetDropped, slot, mode, fuse);
 }
 
 // The AI interpreter (sub_82131968: r3 the chr or object, r4 3 for a chr, 1
@@ -952,6 +993,101 @@ extern "C" REX_FUNC(sub_82131968) {
   __imp__sub_82131968(ctx, base);
 }
 
+// Things thrown (sub_820D6278: a projectile's path this frame against the
+// props near it). An object or guard marked as on screen (prop+1 bit 2) is
+// tested against its drawn matrices, which are in the view of the Bond whose
+// pass drew it last; the path is turned into the CURRENT Bond's view. A PC
+// that runs several Bonds draws with one and throws with another: on Surface 2
+// the guest's mine stopped in mid-air on the host, 120 units from the
+// helicopter it had "hit", and the objective failed (2026-12-23). In co-op the
+// view each prop was last drawn with is kept, and the test uses that one.
+struct DrawnView {
+  uint32_t prop = 0;
+  uint8_t to_view[64], to_world[64];  // the Bond's matrices (player +4484, +4492), as in guest memory
+};
+constexpr uint32_t kFirstProp = 0x82F1FCF0, kPropSize = 80, kPropCount = 1024;
+constexpr uint32_t kToView = 4484, kToWorld = 4492;
+static DrawnView g_drawn_view[kPropCount];
+
+static DrawnView* DrawnViewOf(uint32_t prop) {
+  const uint32_t n = (prop - kFirstProp) / kPropSize;
+  return prop >= kFirstProp && n < kPropCount ? &g_drawn_view[n] : nullptr;
+}
+
+struct KeepDrawnView {  // after the prop's tick, on every way out of it
+  uint8_t* base;
+  uint32_t prop;
+  ~KeepDrawnView() {
+    if (!ge::coop::g_net) return;
+    DrawnView* d = DrawnViewOf(prop);
+    if (d == nullptr) return;
+    const uint32_t player = LD32(base, 0x82F1FAAC);
+    const uint32_t view = player ? LD32(base, player + kToView) : 0, world = player ? LD32(base, player + kToWorld) : 0;
+    if (!(base[prop + 1] & 2) || view == 0 || world == 0) return;
+    d->prop = prop;
+    std::memcpy(d->to_view, base + view, 64);
+    std::memcpy(d->to_world, base + world, 64);
+  }
+};
+
+// The test of one object (sub_820D5C08) or guard (sub_820D5F58): origin and
+// dir are the path in the world, view_origin and view_dir the same in the
+// Bond's view (the caller's, put back after).
+template <void (*kTest)(PPCContext&, uint8_t*)>
+static void TestInDrawnView(PPCContext& ctx, uint8_t* base, uint32_t prop, uint32_t origin, uint32_t dir,
+                            uint32_t view_origin, uint32_t view_dir) {
+  const uint32_t player = LD32(base, 0x82F1FAAC);
+  for (int k = 0; prop != 0 && LD32(base, prop + 32) != 0 && k < 8; ++k) prop = LD32(base, prop + 32);
+  const DrawnView* d = ge::coop::g_net && prop != 0 && (base[prop + 1] & 2) ? DrawnViewOf(prop) : nullptr;
+  if (d == nullptr || d->prop != prop || player == 0 || LD32(base, player + kToView) == 0 ||
+      std::memcmp(d->to_view, base + LD32(base, player + kToView), 64) == 0) {
+    kTest(ctx, base);
+    return;
+  }
+  static uint32_t scratch = 0;
+  if (scratch == 0) scratch = REX_KERNEL_MEMORY()->SystemHeapAlloc(128);
+  if (scratch == 0) {
+    kTest(ctx, base);
+    return;
+  }
+  uint8_t saved_origin[12], saved_dir[12];
+  std::memcpy(saved_origin, base + view_origin, 12);
+  std::memcpy(saved_dir, base + view_dir, 12);
+  const uint32_t saved_view = LD32(base, player + kToView), saved_world = LD32(base, player + kToWorld);
+  std::memcpy(base + scratch, d->to_view, 64);
+  std::memcpy(base + scratch + 64, d->to_world, 64);
+  std::memcpy(base + view_origin, base + origin, 12);
+  std::memcpy(base + view_dir, base + dir, 12);
+  {
+    ge::coop::GuestFrame call(ctx);
+    ctx.r3.u64 = scratch;
+    ctx.r4.u64 = view_origin;
+    sub_8210B6E0(ctx, base);  // the point by the matrix
+    ctx.r3.u64 = scratch;
+    ctx.r4.u64 = view_dir;
+    sub_8210B5C8(ctx, base);  // the direction by its rotation
+  }
+  ST32(base, player + kToView, scratch);
+  ST32(base, player + kToWorld, scratch + 64);
+  kTest(ctx, base);
+  ST32(base, player + kToView, saved_view);
+  ST32(base, player + kToWorld, saved_world);
+  std::memcpy(base + view_origin, saved_origin, 12);
+  std::memcpy(base + view_dir, saved_dir, 12);
+}
+
+// r3 the object, r4 the path's start, r6 its direction, r8/r9 both in the view.
+extern "C" REX_FUNC(sub_820D5C08) {
+  TestInDrawnView<__imp__sub_820D5C08>(ctx, base, LD32(base, ctx.r3.u32 + 16), ctx.r4.u32, ctx.r6.u32, ctx.r8.u32,
+                                       ctx.r9.u32);
+}
+
+// r3 the chr, r4 the path's start, r5 its direction, r7/r8 both in the view.
+extern "C" REX_FUNC(sub_820D5F58) {
+  TestInDrawnView<__imp__sub_820D5F58>(ctx, base, LD32(base, ctx.r3.u32 + 24), ctx.r4.u32, ctx.r5.u32, ctx.r7.u32,
+                                       ctx.r8.u32);
+}
+
 // The object tick (sub_820E4080, r3 = prop). Client: a vehicle or aircraft
 // takes the host's position, facing, speeds and animation first, then ticks
 // with the game clock at 0 (as the guards do) so that it moves no further on
@@ -959,6 +1095,7 @@ extern "C" REX_FUNC(sub_82131968) {
 // has it, and its engine sound plays as there.
 extern "C" REX_FUNC(sub_820E4080) {
   const uint32_t prop = ctx.r3.u32;
+  const KeepDrawnView keep{base, prop};
   // Streets' tank driven on another PC: where that PC has it, its matrix,
   // collision and rooms worked out again as the driver's movement does.
   if (ge::coop::g_net && prop != 0 && ge::coop::NetApplyTank(base, prop)) {
@@ -1471,6 +1608,7 @@ void CountTick(uint8_t* base, uint32_t prop, bool chr) {
 // spectates in first person shows its teammate's view: the guards tick on that
 // view's pass instead (ge_coop_spectate.cpp).
 extern "C" REX_FUNC(sub_8211E840) {
+  const KeepDrawnView keep{base, ctx.r3.u32};
   if (ge::coop::g_net) {
     const uint32_t cur = LD32(base, 0x82F1FAAC);  // current player
     if (cur != 0 && ge::coop::SpectateSkipChrTick(base, cur, ctx.r3.u32, REXCVAR_GET(ge_coop_guard_once))) {
@@ -1762,7 +1900,11 @@ extern "C" REX_FUNC(sub_820BED38) {
     // A guard's hit is credited to nobody (-1). Online, credit it to the Bond
     // that took it: the match code then tells the other PCs about the Bond's
     // health and death (it only does for a hit credited to a player).
-    if (ctx.r6.s32 < 0) ctx.r6.s64 = player;
+    // The same for a player who isn't in the game: an explosion nobody caused
+    // (Train's carriages, blown up by the mission) reads as player 3's, and in
+    // a match of two the Bond it killed was dead on its own PC only, for good
+    // (2026-12-23).
+    if (ctx.r6.s32 < 0 || ctx.r6.s32 > 3 || LD32(base, 0x82F1FA98 + 4 * ctx.r6.u32) == 0) ctx.r6.s64 = player;
     static int logged = 0;
     if (logged < 60) {
       ++logged;
@@ -2114,16 +2256,19 @@ extern "C" REX_FUNC(sub_82182480) {
     REXKRNL_INFO("GECOOP start points at the first choice: {}{}", count, added);
   }
   uint32_t before[16] = {};
-  const bool fix = ge::coop::g_net && table != 0 && netplayer != 0 && count > 1 && count <= 16;
+  const bool fix = ge::coop::g_net && table != 0 && netplayer != 0 && count > 0 && count <= 16;
   if (fix)
     for (uint32_t k = 0; k < count; ++k) before[k] = LD32(base, table + 4 * k);
   __imp__sub_82182480(ctx, base);
   const int32_t picked = ctx.r3.s32;
-  // Only for the mission's start (the first 5 s): it picks nothing (-1) while
-  // every point is near another Bond, which in a vent they all are, and the
-  // Bond then stays on the first point with the others. Later choices (a
-  // respawn) are the game's, then beside a teammate (sub_820AF838 below).
-  if (!fix || LD32(base, 0x82F1E71Cu) > 300u) return;
+  // It picks nothing (-1) while every point is near another Bond, which in a
+  // vent they all are: at the mission's start (the first 5 s) that Bond would
+  // stay on the first point with the others, and later a dead Bond could not
+  // come back for as long as a teammate stood at the start (Control's lift,
+  // 2026-12-23). A respawn takes the game's choice if it makes one, then goes
+  // beside a teammate anyway (sub_820AF838 below).
+  const bool start = LD32(base, 0x82F1E71Cu) <= 300u;
+  if (!fix || (start ? count < 2 : picked >= 0)) return;
   int who;
   {
     ge::coop::GuestFrame frame(ctx);
@@ -2138,7 +2283,7 @@ extern "C" REX_FUNC(sub_82182480) {
     ST32(base, table + 4 * uint32_t(mine), LD32(base, netplayer + 104));
     ctx.r3.s64 = mine;
   }
-  REXKRNL_INFO("GECOOP player {} starts at point {} (the match picked {})", who, mine, picked);
+  REXKRNL_INFO("GECOOP player {} {} at point {} (the match picked {})", who, start ? "starts" : "comes back", mine, picked);
 }
 
 extern "C" REX_FUNC(sub_820AF838) {

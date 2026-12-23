@@ -990,7 +990,14 @@ void HostApplyHit(PPCContext& frame_ctx, uint8_t* base, const HitEntry& hit) {
   ctx.r5.u64 = hit.has_vec ? args : 0;
   ctx.r6.s64 = hit.weapon;
   ctx.r7.s64 = hit.isplayer;
-  sub_82128FA8(ctx, base);
+  if (hit.hitpart == kBlastPart) {
+    ctx.r4.u64 = args;
+    ctx.f1.f64 = double(hit.weapon) / 1000.0;
+    ctx.r6.s64 = 1;
+    sub_82129610(ctx, base);
+  } else {
+    sub_82128FA8(ctx, base);
+  }
   ctx.r3.u64 = saved_player;
   sub_820C9B40(ctx, base);
   ++g.hits_applied;
@@ -1588,6 +1595,19 @@ void ResolveGuards(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+// Client: a weapon leaves a guard with its fuse lit on the host (a thrown
+// grenade): lit here too, it is no pickup and goes off beside this PC's Bond
+// as it does for the host's. Its blast hurts only this PC's own Bond here (the
+// guards' damage is the host's, sub_82129610 in ge_coop.cpp).
+void LightFuse(uint8_t* base, uint32_t held, int32_t fuse) {
+  if (fuse < 0 || held == 0 || base[held] != 4) return;
+  const uint32_t obj = LD32(base, held + 8);
+  if (obj == 0) return;
+  base[obj + 130] = uint8_t(fuse >> 8);
+  base[obj + 131] = uint8_t(fuse);
+  base[obj + 102] &= uint8_t(~0x08);  // flag 0x800, as chrTickThrowGrenade clears it before the throw
+}
+
 // Client: replay the host's guard events on this PC's copies.
 void ApplyEvents(PPCContext& frame_ctx, uint8_t* base) {
   if (g.events_in.empty()) return;
@@ -1623,12 +1643,15 @@ void ApplyEvents(PPCContext& frame_ctx, uint8_t* base) {
         sub_820E3EA0(ctx, base);
         break;
       case kEvDropItems:
+        LightFuse(base, LD32(base, chr + 352), e.a);
+        LightFuse(base, LD32(base, chr + 356), e.b);
         ctx.r3.u64 = chr;
         sub_8211F190(ctx, base);
         break;
       case kEvSetDropped: {
         const uint32_t held = e.a == 0 ? LD32(base, chr + 352) : e.a == 1 ? LD32(base, chr + 356) : LD32(base, chr + 472);
         if (held == 0) break;
+        LightFuse(base, held, e.c);
         ctx.r3.u64 = held;
         ctx.r4.s64 = e.b;
         sub_820E0E18(ctx, base);
