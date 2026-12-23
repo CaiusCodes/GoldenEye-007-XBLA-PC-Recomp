@@ -213,6 +213,7 @@ void NetHostMissionResult(int result);
 // the mission (-1: no client has asked).
 void NetClientLevelEnd();
 int NetLevelLeftBy();
+bool NetAllLeftLevel(uint8_t* base);  // host: every client's game has asked for the level's end
 
 // A text the game is about to look up (sub_82136AD8): on a co-op mission's end
 // screen the match's rank line says Mission Complete / Mission Failed. True

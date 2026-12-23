@@ -409,6 +409,72 @@ bool OutOfRespawns(int player) {
   return g_net && g_rules.respawns >= 0 && player >= 0 && player < 4 && g_respawns_used[player] >= g_rules.respawns;
 }
 
+// A Bond who has just come back isn't in the room he came back in, as far as
+// the level's scripts can tell, until he has left it once. Frigate's start is
+// its exit too (the boat): a respawn there ended the mission as failed one
+// second later (2026-12-23). In any other room than the ones the mission starts
+// in this lasts 15 s at most, and not at all where a teammate is already.
+struct CameBack {
+  bool on = false;      // down, or back and still there
+  bool placed = false;  // back: room, x, z and frame are set
+  bool start = false;   // it is a room the mission starts in
+  uint32_t room = 0, frame = 0;
+  float x = 0, z = 0;
+};
+static CameBack g_came_back[4];
+static std::set<uint32_t> g_start_rooms;
+static bool g_seen_up[4] = {};
+
+static int BondRoom(uint8_t* base, uint32_t player) {
+  const uint32_t tile = LD32(base, LD32(base, player + kBondProp) + 24);
+  return tile != 0 ? int(base[tile + 3]) : -1;
+}
+
+static void CameBackFrame(uint8_t* base) {
+  const uint32_t now = LD32(base, 0x82F1E71Cu);
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t p = Player(base, i);
+    CameBack& b = g_came_back[i];
+    if (p == 0) continue;
+    if (!Alive(base, p)) {
+      if (g_seen_up[i]) b = CameBack{.on = true};
+      continue;
+    }
+    const int room = BondRoom(base, p);
+    if (room < 0) continue;
+    if (!g_seen_up[i]) {
+      g_seen_up[i] = true;
+      g_start_rooms.insert(uint32_t(room));
+    }
+    if (!b.on) continue;
+    const uint32_t prop = LD32(base, p + kBondProp);
+    const float x = LDF(base, prop + 12), z = LDF(base, prop + 20);
+    if (!b.placed) {
+      b.placed = true;
+      b.room = uint32_t(room), b.frame = now, b.x = x, b.z = z;
+      b.start = g_start_rooms.count(b.room) != 0;
+      for (int k = 0; k < 4; ++k)
+        if (k != i && !g_came_back[k].on && Alive(base, Player(base, k)) && BondRoom(base, Player(base, k)) == room) b.on = false;
+      if (b.on) REXKRNL_INFO("GECOOP player {} is back in room {}{}: not there for the scripts until it has left", i, room,
+                             b.start ? " (a start)" : "");
+      continue;
+    }
+    const bool gone = uint32_t(room) != b.room && std::hypot(x - b.x, z - b.z) > 200.0f;
+    if (gone || (!b.start && now - b.frame > 900)) {
+      b.on = false;
+      REXKRNL_INFO("GECOOP player {} counts for room {} again", i, b.room);
+    }
+  }
+}
+
+// The room check of a script, r4 its pad: not this Bond's answer.
+static bool JustCameBack(uint8_t* base, int player, uint32_t pad) {
+  if (player < 0 || player >= 4 || !g_came_back[player].on) return false;
+  if (!g_came_back[player].placed) return true;
+  const uint32_t tile = LD32(base, LD32(base, 0x82F303B8u) + 44u * pad + 40);
+  return tile == 0 || base[tile + 3] == g_came_back[player].room;
+}
+
 // Objects a guard's script gave this PC's Bond, taken once he is up.
 static std::vector<uint32_t> g_gifts;
 
@@ -417,6 +483,9 @@ void RulesStageStart(uint8_t* base, bool net, const LobbyChoice& lobby) {
   std::fill(std::begin(g_respawns_used), std::end(g_respawns_used), 0);
   g_script_logged.clear();
   g_gifts.clear();
+  std::fill(std::begin(g_came_back), std::end(g_came_back), CameBack{});
+  std::fill(std::begin(g_seen_up), std::end(g_seen_up), false);
+  g_start_rooms.clear();
   g_no_way_back = false;
   g_rules = Rules{};
   if (!net) return;
@@ -544,8 +613,30 @@ void ObjectGiven(PPCContext& ctx, uint8_t* base, uint32_t prop, int player) {
   sub_820CF358(ctx, base);
 }
 
+// This PC's Bond has fallen off Cradle: see sub_820B3C98 below.
+static void CradleFall(PPCContext& ctx, uint8_t* base, int me) {
+  constexpr uint32_t kCradleStage = 41;
+  constexpr float kDeadBelow = -4070.0f;
+  const uint32_t p = Player(base, me);
+  if (LD32(base, 0x82423E00u) != kCradleStage || !Alive(base, p) || LD32(base, kCameraMode) == kClosingScene) return;
+  if (LDF(base, LD32(base, p + kBondProp) + 16) >= kDeadBelow) return;
+  static uint32_t logged = 0;
+  if (const uint32_t now = LD32(base, 0x82F1E71Cu); now - logged > 120) {
+    logged = now;
+    REXKRNL_INFO("GECOOP player {} fell off Cradle", me);
+  }
+  GuestFrame frame(ctx);
+  ctx.f1.f64 = 1000.0;
+  ctx.f2.f64 = 0.0;
+  ctx.f3.f64 = 0.0;
+  ctx.r6.s64 = me;
+  ctx.r7.s64 = 0;
+  RunAs<sub_820BED38>(ctx, base, me);
+}
+
 void RulesFrame(PPCContext& ctx, uint8_t* base) {
   if (!g_net) return;
+  CameBackFrame(base);
   if (REXCVAR_GET(ge_coop_test_inventory)) {
     REXCVAR_SET(ge_coop_test_inventory, false);
     for (int i = 0; i < 4; ++i)
@@ -556,6 +647,7 @@ void RulesFrame(PPCContext& ctx, uint8_t* base) {
   const int me = LocalBond(base);
   if (me < 0) return;
   TakeGifts(ctx, base, me);
+  CradleFall(ctx, base, me);
   if (const int tags = REXCVAR_GET(ge_coop_test_list_tags); tags > 0) {
     REXCVAR_SET(ge_coop_test_list_tags, 0);
     for (int t = 0; t < tags; ++t) {
@@ -1118,9 +1210,10 @@ extern "C" REX_FUNC(sub_821275D0) {
   const uint32_t r3 = ctx.r3.u32, r4 = ctx.r4.u32;
   const int cur = int(LD32(base, kCurrentPlayerIndex));
   __imp__sub_821275D0(ctx, base);
+  if (ge::coop::JustCameBack(base, cur, r4)) ctx.r3.u64 = 0;
   if (ctx.r3.u32 != 0 && Alive(base, Player(base, cur))) return;
   for (int i = 0; i < 4; ++i) {
-    if (i == cur || !Alive(base, Player(base, i))) continue;
+    if (i == cur || !Alive(base, Player(base, i)) || ge::coop::JustCameBack(base, i, r4)) continue;
     bool in;
     {
       ge::coop::GuestFrame frame(ctx);
@@ -1184,11 +1277,41 @@ extern "C" REX_FUNC(sub_820A66A0) {
   ctx.r3.u64 = all;
 }
 
+// Cradle: a Bond who falls off. The level script (0x1005) takes the controls
+// away below -2550 and below -4070 has Bond killed and leaves the level, on
+// every PC: one Bond's fall failed the mission for all of them (2026-12-23).
+// While another Bond is up there, or one can come back, the script doesn't see
+// the fall; that Bond dies of it on his own PC (CradleFall) and respawns.
+namespace {
+constexpr uint32_t kCradle = 41;
+constexpr float kCradleFalling = -2550.0f;
+
+bool CradleGoesOn(uint8_t* base) {
+  if (LD32(base, 0x82423E00u) != kCradle) return false;
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t p = Player(base, i);
+    if (p == 0 || !ge::coop::NetPlayerPresent(base, i)) continue;
+    if (!ge::coop::OutOfRespawns(i)) return true;
+    if (Alive(base, p) && LDF(base, LD32(base, p + kBondProp) + 16) >= kCradleFalling) return true;
+  }
+  return false;
+}
+}  // namespace
+
 // getCurrentPlayerProp. IFBondYPosLessThan: the lowest living Bond.
 extern "C" REX_FUNC(sub_820B3C98) {
   if (!ge::coop::g_net || ctx.lr != kAiBondProp) {
     __imp__sub_820B3C98(ctx, base);
     return;
+  }
+  if (CradleGoesOn(base)) {
+    // The command reads the prop's height (+16) only: a pad's of the level.
+    const uint32_t pads = LD32(base, 0x82F303B8u);
+    for (uint32_t k = 0; k < 100; ++k)
+      if (LDF(base, pads + 44 * k + 4) > -1000.0f) {
+        ctx.r3.u64 = pads + 44 * k + 4 - 16;
+        return;
+      }
   }
   __imp__sub_820B3C98(ctx, base);
   const int cur = int(LD32(base, kCurrentPlayerIndex));

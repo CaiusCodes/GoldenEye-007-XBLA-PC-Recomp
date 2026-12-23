@@ -421,6 +421,7 @@ struct State {
   uint32_t script_pending = 0;             // client: flags this PC's scripts set, until the host has them
   bool level_left = false;                 // client: its game asked for the level's end
   int level_left_by = -1;                  // host: the first client whose game did
+  bool level_left_from[4] = {};            // host: every client whose game did
   // objects outside the game's damage table
   bool damage_table_read = false;
   std::set<int32_t> damage_table;          // net ids (prop+56) the game keeps in step
@@ -1420,6 +1421,7 @@ void HostObjectives(PPCContext& frame_ctx, uint8_t* base) {
       REXKRNL_INFO("GECOOP objectives: player {}'s level script set flags {:08X}; set here too", player, add);
     }
     r.script_set = 0;
+    if (r.left && player >= 0 && player < 4) g.level_left_from[player] = true;
     if (r.left && g.level_left_by < 0) {
       g.level_left_by = player;
       REXKRNL_INFO("GECOOP objectives: player {}'s game asked for the level's end", player);
@@ -2175,6 +2177,12 @@ void NetClientLevelEnd() {
   if (g_net && g.role_known && !g.host) g.level_left = true;
 }
 int NetLevelLeftBy() { return NetIsHost() ? g.level_left_by : -1; }
+bool NetAllLeftLevel(uint8_t* base) {
+  if (!NetIsHost()) return false;
+  for (int i = 0; i < 4; ++i)
+    if (i != LocalPlayerIndex(base) && NetPlayerPresent(base, i) && !g.level_left_from[i]) return false;
+  return true;
+}
 
 uint32_t FindThrown(uint8_t* base, uint32_t id, uint32_t prop, int depth) {
   for (int n = 0; prop != 0 && n < 3000; ++n, prop = LD32(base, prop + 40)) {

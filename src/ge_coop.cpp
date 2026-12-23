@@ -148,6 +148,8 @@ void ParseSites(const std::string& text, std::set<uint32_t>& out) {
 
 // Every Bond in the stage is dead or dying (player+480).
 bool g_mission_ended = false;  // online co-op: the host has ended this stage's match
+bool g_host_left = false;   // the host's own game asked for the end in its closing scene
+uint32_t g_left_frame = 0;  // when the first PC's did (SceneStillPlaying)
 
 bool AllBondsDown(uint8_t* base) {
   for (int i = 0; i < 4; ++i) {
@@ -205,6 +207,8 @@ extern "C" REX_FUNC(sub_820AE118) {
   // The whole stage load (setup, objects, guards) runs inside this call.
   g_coop_active = coop || net;
   g_mission_ended = false;
+  g_host_left = false;
+  g_left_frame = 0;
   if (net) {
     DebriefReset();  // one left over from a match that never reached it
     IntroReset();
@@ -294,6 +298,23 @@ static bool AnyBondCanReturn(uint8_t* base) {
   return false;
 }
 
+// The closing scene. Every PC acts it by itself, and its shots wait for Bond's
+// animations, which take longer on one PC than on another (Depot's gunfight 5
+// to 9 s): the first PC through it ended the match, and the others' scene was
+// cut short (2026-12-23). The host waits until every PC's scene is over, 6 s at
+// most.
+constexpr uint32_t kCameraModeAt = 0x82F1F920, kClosingSceneMode = 7;
+static bool SceneStillPlaying(uint8_t* base) {
+  if (LD32(base, kCameraModeAt) != kClosingSceneMode) return false;
+  const uint32_t frame = LD32(base, 0x82F1E71Cu);
+  if (g_left_frame == 0 || g_left_frame > frame) {
+    g_left_frame = frame;
+    REXKRNL_INFO("GECOOP the closing scene is over on {}; waiting for the others'", g_host_left ? "the host" : "a client");
+  }
+  if (g_host_left && ge::coop::NetAllLeftLevel(base)) return false;
+  return frame - g_left_frame < 360;
+}
+
 // Failed: every Bond has been down for 3 s and none of them has a respawn left
 // (with unlimited respawns, never this way).
 static void MissionEndFrame(PPCContext& ctx, uint8_t* base) {
@@ -314,14 +335,15 @@ static void MissionEndFrame(PPCContext& ctx, uint8_t* base) {
   if (!ge::coop::NetIsHost() || g_mission_ended) return;
   // A client's game asked for the level's end (its Bond's exit): the host's
   // objectives decide the result, as the host's own call does.
-  if (const int by = ge::coop::NetLevelLeftBy(); by >= 0) {
+  if (const int by = ge::coop::NetLevelLeftBy(); by >= 0 || g_host_left) {
+    if (SceneStillPlaying(base)) return;
     bool complete;
     {
       ge::coop::GuestFrame call(ctx);
       sub_820CC338(ctx, base);  // every objective of this difficulty complete
       complete = ctx.r3.u32 != 0 || REXCVAR_GET(ge_coop_test_end_complete);
     }
-    REXKRNL_INFO("GECOOP player {} ended the level on its PC", by);
+    if (by >= 0) REXKRNL_INFO("GECOOP player {} ended the level on its PC", by);
     EndCoopMission(ctx, base, complete ? "mission complete" : "level left with objectives not complete",
                    complete ? 1 : 2);
     return;
@@ -586,6 +608,10 @@ extern "C" REX_FUNC(sub_820AE4D0) {
     ge::coop::NetClientLevelEnd();
     return;
   }
+  if (!g_mission_ended && LD32(base, kCameraModeAt) == kClosingSceneMode) {
+    g_host_left = true;  // MissionEndFrame ends it, once every PC's scene is over
+    return;
+  }
   EndCoopMission(ctx, base, complete ? "mission complete" : "level left with objectives not complete", complete ? 1 : 2);
 }
 
@@ -600,9 +626,22 @@ extern "C" REX_FUNC(sub_820AE4D0) {
 // does (sub_8215CCB8: the table, 1 open / 0 close, the door id, the door's
 // open-away bit, sub_820D8650 of the door). A door not in the table opens here
 // only, as before.
+// In a closing scene, which every PC acts by itself, a client's own script
+// moves its doors, and the table leaves those alone: it follows the host's
+// scene, and opened Depot's train door again after a client's scene ahead of
+// the host's had shut it (2026-12-23).
+static std::set<uint32_t> g_scene_doors;  // their ids
+static void OwnSceneDoor(uint8_t* base, uint32_t door) {
+  if (!ge::coop::NetIsClient() || LD32(base, kCameraModeAt) != kClosingSceneMode || door == 0) return;
+  const uint32_t prop = LD32(base, door + 16), id = prop != 0 ? LD32(base, prop + 56) : 0xFFFFFFFFu;
+  if (id != 0xFFFFFFFFu && g_scene_doors.insert(id).second)
+    REXKRNL_INFO("GECOOP doors: door {:X} follows this PC's own closing scene", id);
+}
+
 extern "C" REX_FUNC(sub_820DE8C0) {
   constexpr uint32_t kDoorTable = 0x830796A8;
   const uint32_t door = ctx.r3.u32;
+  if (uint32_t(ctx.lr) == 0x821336DCu || uint32_t(ctx.lr) == 0x82133714u) OwnSceneDoor(base, door);  // a script's
   const int32_t state = ctx.r4.s32;  // 1 opening, 2 closing
   const uint32_t prop = door != 0 ? LD32(base, door + 16) : 0;
   const int32_t id = prop != 0 ? int32_t(LD32(base, prop + 56)) : -1;
@@ -670,6 +709,7 @@ extern "C" REX_FUNC(sub_8215CBA0) {
   g_doors_open = 0;
   g_doors_script = 0;
   g_doors_wait = 0;
+  g_scene_doors.clear();
 }
 
 // The first of the calls that command makes for the door (r3) it has opened.
@@ -677,6 +717,7 @@ extern "C" REX_FUNC(sub_820DD278) {
   if (ge::coop::g_net && uint32_t(ctx.lr) == 0x821357ECu && LD32(base, kSessionDoors) != 0) {
     const uint32_t prop = LD32(base, ctx.r3.u32 + 16), id = prop != 0 ? LD32(base, prop + 56) : 0xFFFFFFFFu;
     const uint32_t count = std::min(LD32(base, kDoorTableCount), 64u);
+    OwnSceneDoor(base, ctx.r3.u32);
     for (uint32_t i = 0; i < count; ++i) {
       if (id == 0xFFFFFFFFu || LD32(base, kDoorTableIds + 4 * i) != id) continue;
       g_doors_open |= uint64_t(1) << i;
@@ -744,6 +785,10 @@ extern "C" REX_FUNC(sub_8215D2F8) {
 }
 
 extern "C" REX_FUNC(sub_820DE7D8) {  // doorSetMode: the door, 1 opening / 2 closing
+  if (!g_scene_doors.empty() && uint32_t(ctx.lr) == 0x8215DA7Cu && ctx.r3.u32 != 0) {
+    const uint32_t prop = LD32(base, ctx.r3.u32 + 16);
+    if (prop != 0 && g_scene_doors.count(LD32(base, prop + 56)) != 0) return;
+  }
   if (g_doors_wait != 0 && uint32_t(ctx.lr) == 0x8215DA7Cu && ctx.r4.u32 == 2) {
     const uint32_t prop = LD32(base, ctx.r3.u32 + 16), id = prop != 0 ? LD32(base, prop + 56) : 0xFFFFFFFFu;
     for (uint32_t i = 0; i < 64; ++i)
