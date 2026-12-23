@@ -66,6 +66,8 @@ REXCVAR_DEFINE_INT32(ge_coop_test_hit, 0, "Debug",
                      "Co-op online, tests only: this PC's Bond hits the nearest guard this many times, one a second, "
                      "through the game's damage function (as a shot that hit would)")
     .range(0, 100);
+REXCVAR_DEFINE_BOOL(ge_coop_test_hit_hat, false, "Debug",
+                    "Co-op online tests: ge_coop_test_hit hits the hat of the nearest guard who wears one");
 REXCVAR_DEFINE_INT32(ge_coop_test_bond_hit, -1, "Debug",
                      "Co-op online tests: the host hits this player's Bond once, as a guard's bullet (sent to its PC)")
     .range(-1, 3);
@@ -146,7 +148,8 @@ constexpr char kMagic[4] = {'G', 'E', 'C', 'O'};
 constexpr uint8_t kVersion = 16;
 enum : uint8_t { kHello = 1, kAck = 2, kGuards = 3, kHits = 4, kRemoved = 5, kBondDamage = 6, kObjState = 7, kObjReport = 8,
                  kObjHits = 9, kObjDestroyed = 10, kEvents = 11, kVehicles = 12, kResult = 13, kShare = 14,
-                 kStats = 15, kIntro = 16, kTank = 17, kView = 18, kStuck = 19 };
+                 kStats = 15, kIntro = 16, kTank = 17, kView = 18, kStuck = 19,
+                 kGuns = 20 };
 constexpr uint32_t kSceneCameraMode = 0x82F1F920;  // 7 in a closing scene
 constexpr uint32_t kGoldenEyeKey = 61;
 constexpr uint32_t kThrowingKnife = 3;
@@ -224,6 +227,7 @@ constexpr uint16_t kNoNumber = 0xFFFF;
 // hiding in Cradle's shaft high over his floor, went up and down every frame.
 constexpr uint8_t kScriptAnim = 3;
 constexpr uint32_t kAnimMoves = 1, kAnimStays = 2;
+constexpr size_t kMaxGuns = 64;  // drone guns in one packet (GunAim)
 constexpr size_t kGuardsPerPacket = 4;  // 4 x 356 bytes + header: one datagram of 1440 bytes
 static_assert(sizeof(GuardEntry) == 356);
 // A client's hit on a guard: sub_82128FA8's arguments, the shooter's player
@@ -415,6 +419,8 @@ struct State {
   std::map<int, ObjReportEntry> reports;  // host: the latest report of each client
   std::set<uint32_t> remote_held;          // host: props the clients' Bonds carry
   bool remote_key = false;
+  std::vector<GunAim> gun_aims;            // client: whom the host has each drone gun aim at
+  uint32_t gun_frame = 0;                  // and this PC's level frame when that came
   bool obj_known = false;                  // client: the host's objective state has come
   ObjStateEntry obj_state{};
   uint32_t script_written = 0;             // client: the level script flags as last written here
@@ -853,6 +859,15 @@ void Receive(uint8_t* base) {
     } else if (g.host && h.type == kObjReport) {
       if (size_t(n) < sizeof(Header) + sizeof(ObjReportEntry) || h.count != sender) continue;
       std::memcpy(&g.reports[h.count], buf.data() + sizeof(Header), sizeof(ObjReportEntry));
+    } else if (!g.host && h.type == kGuns) {
+      if (h.count > kMaxGuns || size_t(n) < sizeof(Header) + size_t(h.count) * sizeof(GunAim)) continue;
+      g.gun_aims.clear();
+      for (uint16_t i = 0; i < h.count; ++i) {
+        GunAim e;
+        std::memcpy(&e, buf.data() + sizeof(Header) + i * sizeof(GunAim), sizeof(e));
+        if (e.player >= -1 && e.player < 4) g.gun_aims.push_back(e);  // the prop is only compared with this PC's guns
+      }
+      g.gun_frame = LD32(base, kLevelFrame);
     } else if (!g.host && h.type == kObjState) {
       if (size_t(n) < sizeof(Header) + sizeof(ObjStateEntry)) continue;
       std::memcpy(&g.obj_state, buf.data() + sizeof(Header), sizeof(ObjStateEntry));
@@ -1160,6 +1175,7 @@ void TestHit(PPCContext& frame_ctx, uint8_t* base) {
   const uint32_t bond = player != 0 ? LD32(base, player + 428) : 0;
   if (bond == 0) return;
   const float bx = LDF(base, bond + 12), by = LDF(base, bond + 16), bz = LDF(base, bond + 20);
+  const bool hat = REXCVAR_GET(ge_coop_test_hit_hat);
   uint32_t best = 0;
   float best_d = 1e30f;
   uint32_t prop = LD32(base, kPropList);
@@ -1167,6 +1183,7 @@ void TestHit(PPCContext& frame_ctx, uint8_t* base) {
     if (base[prop] != 3) continue;
     const uint32_t chr = LD32(base, prop + 8);
     if (chr == 0 || LD32(base, chr + 28) == 0 || base[chr + 7] == 4 || base[chr + 7] == 5) continue;
+    if (hat && LD32(base, chr + 472) == 0) continue;
     const float dx = LDF(base, prop + 12) - bx, dz = LDF(base, prop + 20) - bz;
     const float d = dx * dx + dz * dz;
     if (d < best_d) best_d = d, best = prop;
@@ -1190,7 +1207,7 @@ void TestHit(PPCContext& frame_ctx, uint8_t* base) {
   ctx.r3.u64 = uint32_t(me);
   sub_820C9B40(ctx, base);
   ctx.r3.u64 = chr;
-  ctx.r4.s64 = 1;
+  ctx.r4.s64 = hat ? 110 : 1;  // the part hit
   ctx.r5.u64 = args;
   ctx.r6.s64 = 4;
   ctx.r7.s64 = 1;
@@ -1772,6 +1789,18 @@ void PlaceObjectOnPad(PPCContext& frame_ctx, uint8_t* base, uint32_t prop, int32
   REXKRNL_INFO("GECOOP net: the host's script put object {:08X} on pad {}", prop, number);
 }
 
+// Host: the Bond each drone gun aims at, to the clients (10 times a second).
+void HostGuns(PPCContext& ctx, uint8_t* base) {
+  const std::vector<GunAim>& aims = DroneGunAims(ctx, base);
+  if (g.clients.empty() || aims.empty()) return;
+  const size_t count = std::min(aims.size(), kMaxGuns);
+  std::array<uint8_t, sizeof(Header) + kMaxGuns * sizeof(GunAim)> pkt;
+  const Header h = MakeHeader(base, kGuns, uint16_t(count));
+  std::memcpy(pkt.data(), &h, sizeof(h));
+  std::memcpy(pkt.data() + sizeof(h), aims.data(), count * sizeof(GunAim));
+  for (auto& [player, addr] : g.clients) SendTo(addr, pkt.data(), sizeof(h) + count * sizeof(GunAim));
+}
+
 // Client: replay the host's guard events on this PC's copies.
 void ApplyEvents(PPCContext& frame_ctx, uint8_t* base) {
   if (g.events_in.empty()) return;
@@ -1862,7 +1891,8 @@ void ApplyEvents(PPCContext& frame_ctx, uint8_t* base) {
       case kEvSetDropped: {
         const uint32_t held = e.a == 0 ? LD32(base, chr + 352) : e.a == 1 ? LD32(base, chr + 356) : LD32(base, chr + 472);
         if (held == 0) break;
-        LightFuse(base, held, e.c);
+        if (e.a == 2 && e.b == 4) PlanHat(held, uint32_t(e.c));
+        else LightFuse(base, held, e.c);
         ctx.r3.u64 = held;
         ctx.r4.s64 = e.b;
         sub_820E0E18(ctx, base);
@@ -2023,6 +2053,12 @@ bool NetApplyVehicle(PPCContext& ctx, uint8_t* base, uint32_t prop) {
 }
 
 int NetMissionResult() { return g_net ? g.result : 0; }
+
+void NetGunAims(uint8_t* base, std::vector<GunAim>& out) {
+  out.clear();
+  if (g.gun_aims.empty() || LD32(base, kLevelFrame) - g.gun_frame > 60) return;
+  out = g.gun_aims;
+}
 
 bool NetPlayerPresent(uint8_t* base, int player) {
   const uint32_t p = player >= 0 && player < 4 ? LD32(base, 0x82F1FA98u + 4u * uint32_t(player)) : 0;
@@ -2591,6 +2627,7 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
       sub_820DAE70(ctx, base);  // can be damaged
       if (ctx.r3.u32 != 0 && k++ == want) found = prop;
     }
+    if (want >= 0x10000 && ObjectProp(base, 0x82000000u + uint32_t(want))) found = 0x82000000u + uint32_t(want);
     if (found != 0) TestDestroy(ctx, base, found, want);
     else REXKRNL_INFO("GECOOP test: no object {}", want);
   }
@@ -2681,6 +2718,7 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
   if (!g.obj.built) BuildObjTable(ctx, base);
   if (g.host) {
     if (frame % 10 == 0) HostObjectives(ctx, base);
+    if (frame % 6 == 3) HostGuns(ctx, base);
   } else {
     ClientApplyObjectives(base);
     if (frame % 10 == 5) ClientSendObjectives(base);

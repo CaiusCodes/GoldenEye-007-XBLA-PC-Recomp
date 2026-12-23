@@ -52,6 +52,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -484,6 +485,8 @@ static std::vector<uint32_t> g_gifts;
 void RulesStageStart(uint8_t* base, bool net, const LobbyChoice& lobby) {
   (void)base;
   std::fill(std::begin(g_respawns_used), std::end(g_respawns_used), 0);
+  DroneGunsReset();
+  HatsReset();
   g_script_logged.clear();
   g_gifts.clear();
   std::fill(std::begin(g_came_back), std::end(g_came_back), CameBack{});
@@ -1318,8 +1321,139 @@ bool CradleGoesOn(uint8_t* base) {
 }
 }  // namespace
 
-// getCurrentPlayerProp. IFBondYPosLessThan: the lowest living Bond.
+// Drone guns (object type 13). A gun turns to and fires at the game's current
+// player, on each PC its own Bond: a gun with two Bonds near it shot at both at
+// once, and looked still on the PC of the one it was not shooting at. Online
+// co-op: the host chooses, 10 times a second, one Bond for each gun, and every
+// PC turns it to him; that Bond's own PC does the damage. The gun stays with
+// him until he is down, has been out of its sight for 2 s (as long as the game's
+// gun keeps firing where it last saw Bond), or another Bond has come much
+// nearer. A gun that can aim at nobody is given the nearest Bond. Without a
+// choice (nothing heard) a gun does as the game has it.
+namespace {
+constexpr uint32_t kGunAim = 0x820E5710, kGunFire = 0x820E798C, kGunDamage = 0x820E7C0C;
+constexpr uint8_t kDroneGun = 13;
+constexpr uint32_t kGunForgets = 120, kGunSettles = 180;  // frames
+struct GunChoice {
+  int player = -1;
+  uint32_t seen = 0, since = 0;  // the frame it last could aim at him, and the one it chose him in
+};
+std::map<uint32_t, GunChoice> g_gun_choices;  // host, by the gun's prop
+std::vector<ge::coop::GunAim> g_gun_aims;
+int g_gun_target = -1;  // during a gun's tick: the Bond it aims at
+
+// The gun's own checks (0x820E5830 to 0x820E5A08): in its range (obj+168,
+// unless it was set off already), within its turn (obj+132 where it stands,
+// +136 and +140 how far to each side), and a clear line to the Bond's floor
+// tile (flags 27, the Bond himself not in the way).
+bool GunCanAim(PPCContext& ctx, uint8_t* base, uint32_t gun, uint32_t bond) {
+  const uint32_t obj = LD32(base, gun + 8), flags = LD32(base, obj + 8);
+  const float x = LDF(base, bond + 12) - LDF(base, obj + 88), z = LDF(base, bond + 20) - LDF(base, obj + 96);
+  const float y = (flags & 0x08000000u) ? LDF(base, bond + 16) - LDF(base, obj + 92) - 20.0f : 0.0f;
+  if ((!(flags & 0x60000000u) || (flags & 0x80000000u)) && std::sqrt(x * x + y * y + z * z) > LDF(base, obj + 168))
+    return false;
+  constexpr float kTurn = 6.2831853f;
+  float off = std::atan2(x, z) - LDF(base, obj + 132);
+  while (off < -kTurn / 2) off += kTurn;
+  while (off >= kTurn / 2) off -= kTurn;
+  if (off > LDF(base, obj + 136) || off < LDF(base, obj + 140)) return false;
+  ge::coop::GuestFrame frame(ctx);
+  ctx.r3.u64 = bond;
+  ctx.r4.u64 = 0;
+  sub_820B3E10(ctx, base);
+  ST32(base, frame.args, LD32(base, gun + 24));
+  ctx.r3.u64 = frame.args;
+  ctx.f1.f64 = LDF(base, gun + 12);
+  ctx.f2.f64 = LDF(base, gun + 20);
+  ctx.f3.f64 = LDF(base, bond + 12);
+  ctx.f4.f64 = LDF(base, bond + 20);
+  ctx.f5.f64 = ctx.f6.f64 = LDF(base, gun + 16);
+  ctx.f7.f64 = ctx.f8.f64 = LDF(base, bond + 16);
+  ctx.r8.u64 = 27;
+  sub_82112020(ctx, base);
+  const bool clear = ctx.r3.s32 != 0 && LD32(base, frame.args) == LD32(base, bond + 24);
+  ctx.r3.u64 = bond;
+  ctx.r4.u64 = 1;
+  sub_820B3E10(ctx, base);
+  return clear;
+}
+}  // namespace
+
+namespace ge::coop {
+const std::vector<GunAim>& DroneGunAims(PPCContext& ctx, uint8_t* base) {
+  g_gun_aims.clear();
+  const uint32_t now = LD32(base, 0x82F1E71Cu);
+  uint32_t prop = LD32(base, kPropList);
+  for (int n = 0; prop != 0 && n < 3000 && g_gun_aims.size() < 64; ++n, prop = LD32(base, prop + 40)) {
+    if (base[prop] != 1 || LD32(base, prop + 24) == 0) continue;
+    const uint32_t obj = LD32(base, prop + 8);
+    if (obj == 0 || base[obj + 3] != kDroneGun || (base[obj + 2] & 0x80)) continue;  // not a gun, or broken
+    GunChoice& c = g_gun_choices[prop];
+    int nearest = -1, any = -1;  // of the Bonds it can aim at, and of all who are up
+    float away[4] = {};
+    bool can[4] = {};
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t p = Player(base, i);
+      const uint32_t bond = Alive(base, p) ? LD32(base, p + kBondProp) : 0;
+      if (bond == 0 || LD32(base, bond + 24) == 0) continue;
+      away[i] = std::hypot(LDF(base, bond + 12) - LDF(base, prop + 12), LDF(base, bond + 20) - LDF(base, prop + 20));
+      if (any < 0 || away[i] < away[any]) any = i;
+      can[i] = GunCanAim(ctx, base, prop, bond);
+      if (can[i] && (nearest < 0 || away[i] < away[nearest])) nearest = i;
+    }
+    if (c.player >= 0 && can[c.player]) c.seen = now;
+    const bool lost = c.player < 0 || !Alive(base, Player(base, c.player)) || now - c.seen > kGunForgets;
+    const bool nearer = !lost && nearest >= 0 && now - c.since > kGunSettles && away[nearest] < 0.5f * away[c.player];
+    if (nearest >= 0 && nearest != c.player && (lost || nearer)) {
+      c = GunChoice{nearest, now, now};
+      static int logged = 0;
+      if (logged++ < 60)
+        REXKRNL_INFO("GECOOP drone gun {:08X} aims at player {} ({:.0f} away)", prop, nearest, away[nearest]);
+    } else if (any >= 0 && (c.player < 0 || !Alive(base, Player(base, c.player)))) {
+      // It can aim at nobody: the nearest Bond, so that no PC's gun turns to
+      // its own Bond on its own account.
+      c = GunChoice{any, 0, 0};
+    }
+    g_gun_aims.push_back({prop, c.player});
+  }
+  return g_gun_aims;
+}
+
+void DroneGunBegin(uint8_t* base, uint32_t prop) {
+  if (NetIsClient()) NetGunAims(base, g_gun_aims);
+  g_gun_target = -1;
+  for (const GunAim& a : g_gun_aims)
+    if (a.gun == prop && a.player >= 0 && Player(base, a.player) != 0 &&
+        LD32(base, Player(base, a.player) + kBondProp) != 0)
+      g_gun_target = a.player;
+}
+void DroneGunEnd() { g_gun_target = -1; }
+void DroneGunsReset() {
+  g_gun_aims.clear();
+  g_gun_choices.clear();
+}
+}  // namespace ge::coop
+
+// "Is Bond being hit?" (the current player's damage time, +508): asked before a
+// drone gun's hit is counted. Not this PC's own Bond aimed at: no hit here.
+extern "C" REX_FUNC(sub_820B3CA8) {
+  if (g_gun_target >= 0 && uint32_t(ctx.lr) == kGunDamage) {
+    const uint32_t aimed = Player(base, g_gun_target);
+    if (aimed != LD32(base, kCurrentPlayer) || !IsLocal(base, aimed)) {
+      ctx.r3.u64 = 1;
+      return;
+    }
+  }
+  __imp__sub_820B3CA8(ctx, base);
+}
+
+// getCurrentPlayerProp. IFBondYPosLessThan: the lowest living Bond. A drone
+// gun's tick: the Bond it aims at (above).
 extern "C" REX_FUNC(sub_820B3C98) {
+  if (g_gun_target >= 0 && (uint32_t(ctx.lr) == kGunAim || uint32_t(ctx.lr) == kGunFire)) {
+    ctx.r3.u64 = LD32(base, Player(base, g_gun_target) + kBondProp);
+    return;
+  }
   if (!ge::coop::g_net || ctx.lr != kAiBondProp) {
     __imp__sub_820B3C98(ctx, base);
     return;

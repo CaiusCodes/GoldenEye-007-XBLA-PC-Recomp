@@ -70,6 +70,7 @@ REXCVAR_DEFINE_BOOL(ge_coop_count_ticks, false, "Debug",
                     "Test-only co-op spike: log how often guards and objects are ticked per frame");
 REXCVAR_DEFINE_BOOL(ge_coop_skip_intro, false, "Debug",
                     "Co-op online: start a mission in first person, without its intro (local co-op always does)");
+REXCVAR_DECLARE(bool, ge_coop_test_god);  // ge_coop_net.cpp
 REXCVAR_DEFINE_BOOL(ge_coop_test_end_complete, false, "Debug",
                     "Co-op online, tests only: the level's end counts as a completed mission");
 REXCVAR_DEFINE_INT32(ge_coop_layout, 2, "Debug",
@@ -99,6 +100,17 @@ static uint32_t g_level_frames = 2;  // level frames run (sub_8209EC28)
 inline void ST32(uint8_t* b, uint32_t ga, uint32_t val) {
   const uint32_t v = __builtin_bswap32(val);
   std::memcpy(b + ga, &v, 4);
+}
+inline float LDF(uint8_t* b, uint32_t ga) {
+  const uint32_t v = LD32(b, ga);
+  float f;
+  std::memcpy(&f, &v, 4);
+  return f;
+}
+inline void STF(uint8_t* b, uint32_t ga, float f) {
+  uint32_t v;
+  std::memcpy(&v, &f, 4);
+  ST32(b, ga, v);
 }
 
 constexpr uint32_t kStageNum = 0x82423E00;       // current stage (90 = title / menus)
@@ -920,6 +932,43 @@ extern "C" REX_FUNC(sub_820E3598) {
   ge::coop::NetObjectDamaged(base, obj, damage, pos_at != 0 ? pos : nullptr, weapon, player);
 }
 
+// An object's damage as the match's table brings it from the host
+// (sub_820E16F0: r3 obj, f1 percent, r5 broken). It breaks the object, but
+// leaves out what sub_820E3598 does next for a few types, which multiplayer
+// levels don't have: a drone gun the host had destroyed went on turning and
+// firing on the guests' PCs, a camera stayed at work, a monitor kept its
+// picture, a gas tank gave no gas (2026-12-24).
+extern "C" REX_FUNC(sub_820E16F0) {
+  const uint32_t obj = ctx.r3.u32;
+  const bool was_broken = (base[obj + 2] & 0x80) != 0;
+  const uint32_t was_damage = LD32(base, obj + 112);
+  __imp__sub_820E16F0(ctx, base);
+  if (!ge::coop::g_net) return;
+  const uint8_t type = base[obj + 3];
+  const bool broken = !was_broken && (base[obj + 2] & 0x80) != 0;
+  if (type == 13 && (broken || LD32(base, obj + 112) != was_damage))
+    ST32(base, obj + 8, LD32(base, obj + 8) | 0x40000000u);  // a drone gun: shot at, so set off
+  if (!broken) return;
+  constexpr uint32_t kDeadScreen = 0x82425F64u;  // the picture of a broken monitor
+  const auto screen_off = [&](uint32_t at) {
+    ST32(base, at, kDeadScreen);
+    base[at + 4] = base[at + 5] = 0;
+  };
+  if (type == 13 || type == 6) {
+    ST32(base, obj + 8, LD32(base, obj + 8) | 0x10000000u);  // a drone gun, a camera: out of order
+  } else if (type == 10) {
+    screen_off(obj + 128);
+  } else if (type == 11) {
+    for (uint32_t i = 0; i < 4; ++i) screen_off(obj + 128 + 116 * i);
+  } else if (type == 36) {
+    ge::coop::GuestFrame call(ctx);
+    ctx.r3.u64 = obj + 88;
+    sub_820DF5C0(ctx, base);  // the gas starts here
+  }
+  if (type == 13 || type == 6 || type == 10 || type == 11 || type == 36)
+    REXKRNL_INFO("GECOOP object {:08X} (type {}) broken by the host: out of order here too", obj, type);
+}
+
 // The match's message about an object damaged here (sub_821822C8, from the
 // function above). A co-op client's hits go to the host as they are
 // (NetObjectDamaged); the host's own go out through the match's table.
@@ -1329,6 +1378,77 @@ extern "C" REX_FUNC(sub_82127680) {
   if (record && ctx.r3.u32 != 0) ge::coop::NetHostGuardEvent(base, chr, ge::coop::kEvDropItem, model, weapon, 0);
 }
 
+// A hat shot off a guard (drop mode 4) flies away from the game's current
+// player with random speeds and turns (objDrop sub_820DA640, 0x820DA980), and
+// from the guard's middle instead of his head where he isn't on screen. Each PC
+// threw it away from its own Bond with its own random numbers: on Frigate hats
+// lay up to 419 units apart. The host chooses the throw, away from the Bond
+// whose shot it was, and every PC uses that one.
+namespace {
+constexpr int32_t kDropHat = 4;
+constexpr float kHatOverGuard = 66.0f;  // a guard's hat over his prop's place, standing
+std::map<uint32_t, uint32_t> g_hats;    // hat (its prop) -> how it flies
+
+// 32 bits: the direction (9), the speeds along x and z (5 each) and up (4), the
+// turns about the three axes (3 each), in the game's own ranges.
+uint32_t ChooseHatThrow(PPCContext& ctx, uint8_t* base, uint32_t guard) {
+  ge::coop::GuestFrame call(ctx);
+  const uint32_t player = LD32(base, 0x82F1FA98u + 4 * (LD32(base, 0x82F1FC70u) & 3));
+  const uint32_t bond = player != 0 ? LD32(base, player + 428) : 0;
+  const float dx = bond != 0 ? LDF(base, guard + 12) - LDF(base, bond + 12) : 0.0f;
+  const float dz = bond != 0 ? LDF(base, guard + 20) - LDF(base, bond + 20) : 1.0f;
+  float turn = std::atan2(dx, dz) / 6.2831853f;
+  if (turn < 0) turn += 1.0f;
+  sub_8238CE40(ctx, base);  // the game's random number
+  return (uint32_t(turn * 512.0f) & 511u) << 23 | (ctx.r3.u32 & 0x7FFFFFu);
+}
+}  // namespace
+
+namespace ge::coop {
+void PlanHat(uint32_t hat, uint32_t bits) {
+  if (hat != 0) g_hats[hat] = bits;
+}
+void HatsReset() { g_hats.clear(); }
+}  // namespace ge::coop
+
+// objDrop (r3 the item's prop): it leaves the guard.
+extern "C" REX_FUNC(sub_820DA640) {
+  const uint32_t hat = ctx.r3.u32;
+  const auto planned = g_hats.find(hat);
+  if (planned == g_hats.end()) {
+    __imp__sub_820DA640(ctx, base);
+    return;
+  }
+  const uint32_t bits = planned->second;
+  g_hats.erase(planned);
+  const uint32_t guard = LD32(base, hat + 32), obj = LD32(base, hat + 8);
+  const bool from_head = (base[hat + 1] & 2) != 0;
+  __imp__sub_820DA640(ctx, base);
+  const uint32_t flight = obj != 0 ? LD32(base, obj + 108) : 0;
+  if (ctx.r3.u32 == 0 || flight == 0 || !(LD32(base, obj + 100) & 0x80u) || LD32(base, flight + 184) != uint32_t(kDropHat))
+    return;
+  const float angle = float(bits >> 23) / 512.0f * 6.2831853f;
+  const auto part = [&](int shift, int size) { return float(bits >> shift & ((1u << size) - 1)) / float((1u << size) - 1); };
+  constexpr float kSpeed = 3.3333333f, kTurns = 0.19634954f;
+  STF(base, flight + 4, (1.0f + part(18, 5)) * kSpeed * std::sin(angle));
+  STF(base, flight + 8, part(9, 4) * kSpeed);
+  STF(base, flight + 12, (1.0f + part(13, 5)) * kSpeed * std::cos(angle));
+  if (!from_head && guard != 0) {
+    const float y = LDF(base, guard + 16) + kHatOverGuard;
+    STF(base, hat + 16, y);
+    STF(base, obj + 92, y);
+  }
+  ge::coop::GuestFrame call(ctx);
+  for (int k = 0; k < 3; ++k) STF(base, call.args + 4 * k, (part(3 * k, 3) - 0.5f) * kTurns);
+  ctx.r3.u64 = call.args;
+  ctx.r4.u64 = flight + 32;
+  sub_8210BA08(ctx, base);
+  static int logged = 0;
+  if (logged++ < 40)
+    REXKRNL_INFO("GECOOP hat {:08X} flies {:08X} from {:.0f} {:.0f} {:.0f}{}", hat, bits, LDF(base, hat + 12),
+                 LDF(base, hat + 16), LDF(base, hat + 20), from_head ? "" : " (off screen)");
+}
+
 // propobjSetDropped (r3 prop, r4 mode): how a held gun or hat leaves a guard
 // (a gun shot out of a hand, a surrender, a hat knocked off). Only a guard's
 // held guns (chr+352 right, +356 left) and hat (chr+472) are recorded here.
@@ -1349,7 +1469,12 @@ extern "C" REX_FUNC(sub_820E0E18) {
       if (slot >= 0) owner = chr;
     }
   }
-  const int32_t fuse = slot >= 0 ? HeldFuse(base, item) : -1;
+  int32_t fuse = slot >= 0 ? HeldFuse(base, item) : -1;
+  if (slot == 2 && mode == kDropHat) {
+    const uint32_t bits = ChooseHatThrow(ctx, base, LD32(base, owner + 24));
+    ge::coop::PlanHat(item, bits);
+    fuse = int32_t(bits);
+  }
   {
     EventDepth depth;
     __imp__sub_820E0E18(ctx, base);
@@ -1702,7 +1827,11 @@ extern "C" REX_FUNC(sub_820E4080) {
     for (int k = 0; k < 3; ++k) std::memcpy(base + kClock[k], &saved[k], 4);
     return;
   }
+  const uint32_t object = ge::coop::g_net && prop != 0 && base[prop] == 1 ? LD32(base, prop + 8) : 0;
+  const bool drone_gun = object != 0 && base[object + 3] == 13;
+  if (drone_gun) ge::coop::DroneGunBegin(base, prop);
   __imp__sub_820E4080(ctx, base);
+  if (drone_gun) ge::coop::DroneGunEnd();
 }
 
 // The frame's player order (0x82F1FC78), shuffled every frame (sub_820C9FC8,
@@ -2621,6 +2750,7 @@ extern "C" REX_FUNC(sub_820BED38) {
                      uint32_t(ctx.lr));
       return;
     }
+    if (REXCVAR_GET(ge_coop_test_god)) ctx.f1.f64 = std::min(ctx.f1.f64, 0.1);
   }
   __imp__sub_820BED38(ctx, base);
 }
@@ -2634,17 +2764,6 @@ extern "C" REX_FUNC(sub_8213EA30) {
 // picker (sub_82182480) chooses from that list. A solo setup has one spawn, so
 // add nearby pads (pad table [0x82F303B8], 44-byte pads: pos, up, look, plink, stan).
 namespace {
-float LDF(uint8_t* b, uint32_t ga) {
-  const uint32_t v = LD32(b, ga);
-  float f;
-  std::memcpy(&f, &v, 4);
-  return f;
-}
-void STF(uint8_t* b, uint32_t ga, float f) {
-  uint32_t v;
-  std::memcpy(&v, &f, 4);
-  ST32(b, ga, v);
-}
 
 // A clear line along the floor from one place to another (the game's line
 // check sub_82112020, as guards use to see Bond) that ends on the floor tile

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 #include "ge_init.h"  // PPCContext + generated function decls
 
@@ -147,6 +148,7 @@ enum GuardEventKind : uint8_t {
   kEvGiveHat = 2,     // hatCreateForChr sub_820E3EA0: a model, b flags
   kEvDropItems = 3,   // chrDropItems sub_8211F190
   kEvSetDropped = 4,  // propobjSetDropped sub_820E0E18 on a held item: a slot (0 right, 1 left, 2 hat), b mode, c fuse
+                      // (a hat shot off, mode 4: how it flies, PlanHat)
   kEvDropItem = 5,    // chrDropItem sub_82127680: a model, b weapon
   kEvText = 6,        // not a guard: a message from the level's script, a text id, b 1 top / 0 bottom
   kEvObjectToPad = 7,  // not a guard: a script put an object (prop) on a pad, a its number (10000 on: a bound pad)
@@ -154,6 +156,20 @@ enum GuardEventKind : uint8_t {
   kEvSceneCommand = 8,  // a guard's script's command for the picture in a closing scene: a, b its bytes, c their number
 };
 void NetHostGuardEvent(uint8_t* base, uint32_t chr, GuardEventKind kind, int32_t a, int32_t b, int32_t c);
+// A hat shot off: how it flies (HatThrow's bits, ge_coop.cpp), chosen by the host. The next drop of that hat uses it.
+void PlanHat(uint32_t hat, uint32_t bits);
+void HatsReset();
+
+// Drone guns (object type 13): the host chooses the Bond each one aims at.
+struct GunAim {
+  uint32_t gun;    // its prop, one of the level's own objects: the same on every PC
+  int32_t player;  // -1: nobody yet
+};
+void DroneGunBegin(uint8_t* base, uint32_t prop);  // around a gun's tick
+void DroneGunEnd();
+void DroneGunsReset();
+const std::vector<GunAim>& DroneGunAims(PPCContext& ctx, uint8_t* base);  // host: chosen anew
+void NetGunAims(uint8_t* base, std::vector<GunAim>& out);  // client: as last heard, empty if long ago
 
 // A message the level's script prints (the AI's TextPrintBottom/Top: a text
 // id). The host's scripts print it for the player they run as; every PC shows
