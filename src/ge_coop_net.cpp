@@ -203,11 +203,17 @@ struct GuardEntry {
   uint8_t damage[8];
   uint8_t counters[2], body, head;
   uint8_t aim[8];
-  uint32_t action_anim;  // chr+0x2C while attacking: its animation settings (static game data)
+  uint32_t action_anim;  // chr+0x2C while attacking: its animation settings (static game data);
+                         // while a script's animation plays: kAnimMoves, kAnimStays
   uint32_t chrflags;     // chr+0x14
   uint8_t ground[0x24];  // chr+0xA4
   uint8_t shade[8];      // chr+0xF4
 };
+// A guard in a script's animation (action 3): chr+0x2C and +0x3C say whether it
+// moves the guard. Without them a client moved one that stays: Trevelyan,
+// hiding in Cradle's shaft high over his floor, went up and down every frame.
+constexpr uint8_t kScriptAnim = 3;
+constexpr uint32_t kAnimMoves = 1, kAnimStays = 2;
 constexpr size_t kGuardsPerPacket = 4;  // 4 x 352 bytes + header: one datagram of 1424 bytes
 // A client's hit on a guard: sub_82128FA8's arguments, the shooter's player
 // index and a number per shooter (each hit is sent 3 times; the host applies
@@ -908,6 +914,8 @@ void HostSend(uint8_t* base) {
     std::memcpy(e.damage, base + chr + 0xFC, 8);
     std::memcpy(e.aim, base + chr + 0x4C, 8);
     e.action_anim = LD32(base, chr + 0x2C);
+    if (e.action == kScriptAnim)
+      e.action_anim = (e.action_anim != 0 ? kAnimMoves : 0) | (LD32(base, chr + 0x3C) != 0 ? kAnimStays : 0);
     e.body = base[chr + 15];
     e.head = base[chr + 6];
     e.chrflags = LD32(base, chr + 0x14);
@@ -2480,6 +2488,12 @@ bool NetApplyGuard(uint8_t* base, uint32_t prop) {
   std::memcpy(base + chr + 0x4C, e.aim, 8);
   std::memcpy(base + chr + 0xA4, e.ground, sizeof(e.ground));
   std::memcpy(base + chr + 0xF4, e.shade, sizeof(e.shade));
+  if (e.action == kScriptAnim) {
+    const uint32_t moves = __builtin_bswap32(e.action_anim & kAnimMoves ? 1u : 0u);
+    const uint32_t stays = __builtin_bswap32(e.action_anim & kAnimStays ? 1u : 0u);
+    std::memcpy(base + chr + 0x2C, &moves, 4);
+    std::memcpy(base + chr + 0x3C, &stays, 4);
+  }
   // The attack's animation settings (read when a guard aims: sub_82123F28).
   // Only a pointer into the game's static data is the same on every PC.
   if (e.action_anim >= 0x82000000u && e.action_anim < 0x83000000u) {
