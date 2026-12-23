@@ -2112,6 +2112,14 @@ bool NetOwnObjectDamage(uint8_t* base, uint32_t obj, int32_t player, bool guard_
   return !guard_shot && (player < 0 || player == LocalPlayerIndex(base));
 }
 
+bool NetApplyingObject() { return g_net && g.applying_object; }
+
+bool NetGuestsBlast(uint8_t* base, uint32_t explosion, uint32_t obj) {
+  if (!NetIsHost() || g.applying_object || explosion == 0 || obj == 0 || !(base[explosion + 1] & 0x40)) return false;
+  const uint32_t prop = LD32(base, obj + 16);
+  return ObjectProp(base, prop) && int32_t(LD32(base, prop + 56)) >= 0;
+}
+
 void NetObjectDamaged(uint8_t* base, uint32_t obj, double damage, const uint8_t* pos, int32_t weapon,
                       int32_t player) {
   if (obj == 0) return;

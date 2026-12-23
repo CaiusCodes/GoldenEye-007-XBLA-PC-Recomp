@@ -125,6 +125,10 @@ void NetObjectDamaged(uint8_t* base, uint32_t obj, double damage, const uint8_t*
 // A client: whether this damage to an object is applied (and sent) here: its own Bond's, one the host
 // itself applies here, or an object the host has no number for.
 bool NetOwnObjectDamage(uint8_t* base, uint32_t obj, int32_t player, bool guard_shot);
+// This PC is breaking an object because another PC said so (its explosion comes as that PC's report).
+bool NetApplyingObject();
+// The host: this blast (its explosion's prop) is one a guest reported, whose damage to this object the guest sends.
+bool NetGuestsBlast(uint8_t* base, uint32_t explosion, uint32_t obj);
 
 // Guards made during play (a clone, a reinforcement at a pad): the host
 // numbers every chr it allocates after the stage start (chrAllocate,

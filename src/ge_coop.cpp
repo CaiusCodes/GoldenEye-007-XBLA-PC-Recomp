@@ -864,6 +864,27 @@ extern "C" REX_FUNC(sub_820A4238) {
   if (used) ctx.r3.u64 = 1;
 }
 
+// An explosion is made (sub_821427B8, N64 explosionCreate). The match reports
+// each PC's explosions to the others. An object another PC broke is broken here
+// too, and its own explosion came on top of the reported one: two on every PC,
+// and what stood near took the damage of both (2026-12-24).
+extern "C" REX_FUNC(sub_821427B8) {
+  if (ge::coop::NetApplyingObject()) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_821427B8(ctx, base);
+}
+
+// An explosion hurts what is near it (sub_8213E648, r3 = its prop).
+static uint32_t g_blast = 0;
+extern "C" REX_FUNC(sub_8213E648) {
+  const uint32_t before = g_blast;
+  g_blast = ctx.r3.u32;
+  __imp__sub_8213E648(ctx, base);
+  g_blast = before;
+}
+
 // Object damage (sub_820E3598, N64 objApplyDamage: r3 obj, f1 damage, r5 where
 // it was hit, r6 weapon, r7 player). Online, objects outside the game's own
 // damage table are kept in step by ge_coop_net.
@@ -883,7 +904,8 @@ extern "C" REX_FUNC(sub_820E3598) {
   // sent from here as well it counted twice, and Runway's plane was shot to
   // pieces while the guest stood by it (2026-12-23). The host's word comes back
   // through the match's table or the list of destroyed objects.
-  if (ge::coop::NetIsClient() && !ge::coop::NetOwnObjectDamage(base, obj, player, uint32_t(ctx.lr) == 0x8212E120u)) return;
+  if (ge::coop::NetGuestsBlast(base, g_blast, obj)) return;  // the guest's own word on it comes too
+  if (ge::coop::NetIsClient() && !ge::coop::NetOwnObjectDamage(base, obj, player, uint32_t(ctx.lr) == 0x8212E11Cu)) return;
   __imp__sub_820E3598(ctx, base);
   ge::coop::NetObjectDamaged(base, obj, damage, pos_at != 0 ? pos : nullptr, weapon, player);
 }
