@@ -127,6 +127,8 @@ void NetObjectDamaged(uint8_t* base, uint32_t obj, double damage, const uint8_t*
 bool NetOwnObjectDamage(uint8_t* base, uint32_t obj, int32_t player, bool guard_shot);
 // This PC is breaking an object because another PC said so (its explosion comes as that PC's report).
 bool NetApplyingObject();
+// Another PC's thrown item went off there (its id): take it away here, also when it hangs on an object.
+void NetThrownBlown(uint8_t* base, uint32_t id);
 // The host: this blast (its explosion's prop) is one a guest reported, whose damage to this object the guest sends.
 bool NetGuestsBlast(uint8_t* base, uint32_t explosion, uint32_t obj);
 

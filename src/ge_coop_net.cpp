@@ -2490,6 +2490,17 @@ double TankAge() {
 }
 }  // namespace
 
+void NetThrownBlown(uint8_t* base, uint32_t id) {
+  if (!g_net || int32_t(id) < 0) return;
+  const uint32_t prop = FindThrown(base, id, LD32(base, kPropList), 0);
+  if (prop == 0 || LD32(base, prop + 32) == 0) return;
+  const uint32_t obj = LD32(base, prop + 8);
+  if (obj == 0 || (LD32(base, obj + 100) & 4)) return;
+  const uint32_t flags = __builtin_bswap32(LD32(base, obj + 100) | 4u);  // removed at its next update
+  std::memcpy(base + obj + 100, &flags, 4);
+  REXKRNL_INFO("GECOOP net: item id {:X} on {:08X} went off on its thrower's PC; removed here", id, LD32(base, prop + 32));
+}
+
 bool NetTankDrivenElsewhere() {
   return g_net && g.tank_in_valid && g.tank_in.driving != 0 && TankAge() < 0.5;
 }

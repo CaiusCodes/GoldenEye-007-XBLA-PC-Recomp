@@ -46,8 +46,18 @@ if 'modem' in steps:
     print('modem in hand (B):', hold(g, GUEST, 47, 'B'))
     warp(g, 60, face=(MONITOR[0], MONITOR[2]), turn=-7)  # in front of the monitor, on the floor below
     aim_up(g, GUEST, MONITOR, up=7)
+    print('throw from (%.0f %.0f %.0f)' % bondpos(g, GUEST), 'yaw %.2f pitch %.2f' % (yaw(g, GUEST), pitch(g, GUEST)))
     g.send('FIRE=1')
-    time.sleep(3)
+    t0, path = time.time(), []
+    while time.time() - t0 < 3:  # the modem's way through the air
+        q, n = g.u32(0x82F3038C), 0
+        while q and n < 3000:
+            if g.u8(q) == 4 and g.u32(q + 8) and g.u8(g.u32(q + 8) + 128) == 47:
+                at = tuple(round(g.f32(q + 12 + 4 * k)) for k in range(3))
+                if not path or path[-1][1] != at: path.append((round(time.time() - t0, 2), at))
+            q, n = g.u32(q + 40), n + 1
+        time.sleep(.01)
+    print('flight', path[:3], '...', path[-3:], 'aim after yaw %.2f pitch %.2f' % (yaw(g, GUEST), pitch(g, GUEST)))
     print('on the monitor here:', children(g, g.u32(tag_obj(5) + 16)))
     report('modem')
     shot('modem')

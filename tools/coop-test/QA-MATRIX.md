@@ -367,9 +367,18 @@ Bugs found and fixed on the way (root causes in the commits and in the comments 
 | Facility: a guest's decoder opened the door on his own PC only; Trevelyan's talk began again while a teammate waited at that door | 63e00a2 |
 | Cradle's closing scene: a black picture on one PC through the fall (fades went to the guard's target, not to the PC's own Bond); another scene on a guest who ends the mission; Trevelyan left the last platform | 63e00a2 |
 | Statue: Mishkin's men never came while a Bond waited near the start | 63e00a2 |
+| Bullets of a guard shooting at a GUEST counted twice on what stood behind him (a5ef0ad compared the wrong return address): Dam's mainframes gone in half a second, data backup failed in 3 of 4 Deck runs | 7c6ac92 (strayshots.py: 250 a bullet, 0.1 s apart, for guest and host) |
+| What a guest blew up exploded twice on every PC; things near took the damage of both and the guest's own word (747 for 313) | 7c6ac92 (strayshots.py blow: 250 to 313 for guest and host) |
 
 Without co-op, same build: solo Dam, Facility (solo.py), Runway earlier; a normal System Link match with four deaths and
 respawns (versus.py): PASS.
+| A remote mine stuck on an object stayed on the other PCs' screens for good after it went off: the match's report looks only at props lying in the level | the commit after 7c6ac92 (missions/lane5/detloop.py: 13 such mines in 80 rounds, none left) |
+
+Not a co-op fault: a guard's stray burst can still destroy Dam's mainframes or set off a barrel beside Dr. Doak, as in solo
+(objfac.py may put the guest on the barrel at pad 247). Shoot the guard first.
+
+Not a fault: a trigger pull does nothing while that Bond is being hit (player+508 >= 0). The solo game's rule, kept in co-op
+(player count 1 at 820BA958); it made 3 of 39 detonator pulls look lost, all three during a hit.
 
 Seen, small, open: drone guns aim at each PC's own Bond; hats shot off guards lie 65 to 419 units apart on Frigate; a
 bullet's tracer hung in the host's Depot scene once in six; Frigate's hostage 53 stood 408 higher on the host once; two

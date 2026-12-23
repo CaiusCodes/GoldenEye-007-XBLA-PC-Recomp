@@ -876,6 +876,16 @@ extern "C" REX_FUNC(sub_821427B8) {
   __imp__sub_821427B8(ctx, base);
 }
 
+// The match's report of an explosion (sub_8215E1C8, r3 = the message, +72 the
+// id of the thrown item that went off). The game takes that item away here,
+// but looks only at the props lying in the level: a mine stuck on an object
+// stayed on everyone else's screen for good (2026-12-24).
+extern "C" REX_FUNC(sub_8215E1C8) {
+  const uint32_t id = LD32(base, ctx.r3.u32 + 72);
+  __imp__sub_8215E1C8(ctx, base);
+  ge::coop::NetThrownBlown(base, id);
+}
+
 // An explosion hurts what is near it (sub_8213E648, r3 = its prop).
 static uint32_t g_blast = 0;
 extern "C" REX_FUNC(sub_8213E648) {
