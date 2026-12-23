@@ -2860,6 +2860,60 @@ extern "C" REX_FUNC(sub_82182480) {
   REXKRNL_INFO("GECOOP player {} {} at point {} (the match picked {})", who, start ? "starts" : "comes back", mine, picked);
 }
 
+// A place for a Bond who comes back, a step or two from a living teammate, for
+// where no level pad is open near him: a walkable way there and a little past
+// it (no wall, no rise or drop over 32 in 10 units, no more than 80 in all),
+// with room round it. Returns a pad made for it, 0 for none.
+static uint32_t SpotBeside(PPCContext& ctx, uint8_t* base, int who, uint32_t mate_prop) {
+  static uint32_t made = 0;  // a pad per player in guest memory, kept for every stage
+  if (made == 0) {
+    made = rex::system::kernel_state()->memory()->SystemHeapAlloc(4 * 44);
+    if (made == 0) return 0;
+    std::memset(base + made, 0, 4 * 44);
+  }
+  const uint32_t tile0 = LD32(base, mate_prop + 24);
+  if (tile0 == 0) return 0;
+  const float x0 = LDF(base, mate_prop + 12), y0 = LDF(base, mate_prop + 16), z0 = LDF(base, mate_prop + 20);
+  const float floor0 = FloorAt(ctx, base, tile0, x0, z0);
+  if (y0 < floor0 - 50.f || y0 > floor0 + 300.f) return 0;  // falling, or not on this floor
+  for (const float dist : {110.f, 150.f, 90.f, 200.f}) {
+    for (int k = 0; k < 16; ++k) {
+      const float a = float(k) * 0.392699f, ax = std::cos(a), az = std::sin(a);
+      float prev = floor0, floor_at = floor0;
+      bool ok = true;
+      for (float d = 10.f; d <= dist + 25.f && ok; d += 10.f) {
+        const float sx = x0 + ax * d, sz = z0 + az * d;
+        const uint32_t t = TileAlongLineXZ(ctx, base, tile0, x0, y0, z0, sx, sz);
+        const float fl = t != 0 ? FloorAt(ctx, base, t, sx, sz) : prev;
+        ok = t != 0 && std::fabs(fl - prev) < 32.f && std::fabs(fl - floor0) < 80.f;
+        if (d <= dist) floor_at = fl;
+        prev = fl;
+      }
+      if (!ok) continue;
+      const float x = x0 + ax * dist, z = z0 + az * dist;
+      const uint32_t tile = TileAlongLineXZ(ctx, base, tile0, x0, y0, z0, x, z);
+      if (tile == 0) continue;
+      bool clear_of_bonds = true;
+      for (int i = 0; i < 4 && clear_of_bonds; ++i) {
+        const uint32_t p = LD32(base, 0x82F1FA98 + 4 * i);
+        const uint32_t prop = p != 0 ? LD32(base, p + 428) : 0;
+        if (i == who || prop == 0) continue;
+        clear_of_bonds = std::hypot(x - LDF(base, prop + 12), z - LDF(base, prop + 20)) > 80.f;
+      }
+      if (!clear_of_bonds || !SpotFree(ctx, base, x, floor_at, z, tile, nullptr)) continue;
+      const uint32_t pad = made + 44 * uint32_t(who);
+      const auto putf = [&](uint32_t at, float v) { ST32(base, at, std::bit_cast<uint32_t>(v)); };
+      putf(pad, x), putf(pad + 4, floor_at), putf(pad + 8, z);
+      putf(pad + 12, 0.f), putf(pad + 16, 1.f), putf(pad + 20, 0.f);     // up
+      putf(pad + 24, -ax), putf(pad + 28, 0.f), putf(pad + 32, -az);     // looks at the teammate
+      ST32(base, pad + 36, LD32(base, LD32(base, 0x82F303B8u) + 36));    // a name, as every pad has
+      ST32(base, pad + 40, tile);
+      return pad;
+    }
+  }
+  return 0;
+}
+
 extern "C" REX_FUNC(sub_820AF838) {
   const uint32_t lr = uint32_t(ctx.lr);
   const uint32_t netplayer = ctx.r30.u32;  // sub_82159660's player being respawned
@@ -2914,6 +2968,15 @@ extern "C" REX_FUNC(sub_820AF838) {
       continue;
     }
     REXKRNL_INFO("GECOOP player {} respawns beside player {}: pad {:08X}, {:.0f} away", who, mate, pad, d);
+    ctx.r3.u64 = pad;
+    return;
+  }
+  // Cradle, Caverns and Frigate have hardly a pad near most places: a respawn
+  // there was the whole way back from the start (2026-12-23).
+  if (const uint32_t pad = SpotBeside(ctx, base, who, mate_prop); pad != 0) {
+    REXKRNL_INFO("GECOOP player {} respawns a step from player {}: at {:.0f}, {:.0f}, {:.0f}, no pad was open ({} pads, "
+                 "{} out of sight, {} on a Bond, {} with no room)",
+                 who, mate, LDF(base, pad), LDF(base, pad + 4), LDF(base, pad + 8), near.size(), blocked, crowded, taken);
     ctx.r3.u64 = pad;
     return;
   }
