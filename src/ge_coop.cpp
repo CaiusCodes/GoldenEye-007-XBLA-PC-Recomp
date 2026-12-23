@@ -1400,6 +1400,16 @@ extern "C" REX_FUNC(sub_820D5C08) {
                                        ctx.r9.u32);
 }
 
+// A bullet's test of one guard (sub_8211F7D0, r3 its prop): it reads the
+// model's size first, as those two do.
+extern "C" REX_FUNC(sub_8211F7D0) {
+  if (ge::coop::g_net) {
+    const uint32_t chr = LD32(base, ctx.r3.u32 + 8);
+    if (chr == 0 || LD32(base, chr + 28) == 0) return;
+  }
+  __imp__sub_8211F7D0(ctx, base);
+}
+
 // r3 the chr, r4 the path's start, r5 its direction, r7/r8 both in the view.
 extern "C" REX_FUNC(sub_820D5F58) {
   TestInDrawnView<__imp__sub_820D5F58>(ctx, base, LD32(base, ctx.r3.u32 + 24), ctx.r4.u32, ctx.r5.u32, ctx.r7.u32,
@@ -1418,6 +1428,25 @@ void ge_coop_ai_chr_on_screen(PPCRegister& r22, PPCRegister& r11) {
 }
 void ge_coop_ai_room_on_screen(PPCRegister& r3, PPCRegister& r11) {
   if (ge::coop::g_net && r11.u32 == 0 && ge::coop::NetClientSeesRoom(r3.u32)) r11.u64 = 1;
+}
+// "Is Bond dead" (AI command 0xEB, ge_config.toml). The levels' ending scripts
+// ask it while they wait for Bond at the exit, and give up for good on a yes:
+// solo's Bond never comes back. The scripts run on every PC and looked at that
+// PC's own Bond, so once every Bond had died and come back no PC had a script
+// left to end the mission (Jungle, 2026-12-23; 19 missions ask it), and one who
+// had died saw no closing scene. Yes only when no Bond is up and none can come
+// back: the mission has failed then (MissionEndFrame).
+void ge_coop_ai_bond_dead(PPCRegister& r11) {
+  if (!ge::coop::g_net || r11.u32 == 0) return;
+  uint8_t* base = REX_KERNEL_MEMORY()->virtual_membase();
+  if (!AllBondsDown(base)) {
+    r11.u64 = 0;
+    return;
+  }
+  for (int i = 0; i < 4; ++i)  // who is still in the match only the host knows
+    if (LD32(base, 0x82F1FA98 + 4 * i) != 0 && !ge::coop::OutOfRespawns(i) &&
+        (!ge::coop::NetIsHost() || ge::coop::NetPlayerPresent(base, i)))
+      r11.u64 = 0;
 }
 extern "C" REX_FUNC(sub_8212B7F0) {
   const uint32_t chr = ctx.r3.u32;

@@ -146,7 +146,11 @@ constexpr uint32_t kFirstMissionItem = 33, kLastMissionItem = 83;
 // Grenades, the three kinds of mine and the detonator, with their ammo types:
 // a mission has only so many of them, and some objectives need them.
 constexpr uint32_t kFirstExplosive = 26, kLastExplosive = 30;
-constexpr uint32_t kExplosiveAmmo[] = {5, 7, 8, 9};  // grenade, remote, proximity, timed
+// The ammo a Bond keeps when he comes back: grenade, remote, proximity, timed,
+// and the Golden Gun's. Egyptian has one Golden Gun and one set of bullets, and
+// they were gone for the team with the Bond who carried them (2026-12-23).
+constexpr uint32_t kKeptAmmo[] = {5, 7, 8, 9, 13};
+constexpr uint32_t kGoldenGun = 19, kGoldenAmmo = 4;  // its place in kKeptAmmo
 constexpr uint32_t kHandSize = 936, kHandItem = 2344, kHandMagazine = 2388;  // player: per hand
 // Object types (obj+3) a Bond picks up.
 constexpr uint8_t kObjKey = 4, kObjMagazine = 7, kObjWeapon = 8, kObjAmmo = 20, kObjArmour = 21;
@@ -170,6 +174,8 @@ struct Rules {
 };
 Rules g_rules;
 int g_respawns_used[4] = {};
+constexpr uint32_t kCameraMode = 0x82F1F920;  // one for every player: 4 first person
+constexpr uint32_t kClosingScene = 7;
 bool g_player_interact = false;  // inside a Bond's own use of an object (sub_820CF4F0)
 bool g_applying = false;         // working another PC's share here
 std::set<std::string> g_script_logged;
@@ -414,10 +420,16 @@ void RulesStageStart(uint8_t* base, bool net, const LobbyChoice& lobby) {
 }
 
 bool RemapRespawnText(uint8_t* base, uint32_t& id) {
-  if (!g_net || g_rules.respawns < 0) return false;
+  if (!g_net) return false;
   const int cur = int(LD32(base, kCurrentPlayerIndex));
   const uint32_t player = Player(base, cur);
   if (!IsLocal(base, player) || LD32(base, player + kDead) == 0) return false;
+  if (LD32(base, kCameraMode) == kClosingScene) {  // the mission is over: no line over its scene
+    if (!SetGameText(base, 0xF0B6u, " ")) return false;
+    id = 0xF0B6u;
+    return true;
+  }
+  if (g_rules.respawns < 0) return false;
   const int left = std::max(0, g_rules.respawns - g_respawns_used[cur]);
   const std::string text = left == 0 ? "no respawns left" : fmt::format("press start ({} left)", left);
   if (!SetGameText(base, 0xF0B6u, text)) return false;
@@ -734,23 +746,24 @@ extern "C" REX_FUNC(sub_820BF568) {
   const bool respawn = player != 0 && LD32(base, player + kDead) != 0;
   // What it carried that it keeps.
   std::vector<uint32_t> keep_props, keep_items;
-  uint32_t keep_ammo[std::size(kExplosiveAmmo)] = {};
+  uint32_t keep_ammo[std::size(kKeptAmmo)] = {};
   if (respawn) {
     for (const auto& [t, v] : Inventory(base, player)) {
       if (t == 2 && v != 0) keep_props.push_back(v);
       if (t == 1 && ((v >= kFirstMissionItem && v <= kLastMissionItem) ||
-                     (v >= kFirstExplosive && v <= kLastExplosive)))
+                     (v >= kFirstExplosive && v <= kLastExplosive) || v == kGoldenGun))
         keep_items.push_back(v);
     }
     // The explosives left, the one in the hand too (it is off the count).
     // Control's only mines went with the Bond that carried them, and its
     // mainframes could not be destroyed any more (2026-12-23).
-    for (size_t k = 0; k < std::size(kExplosiveAmmo); ++k) keep_ammo[k] = LD32(base, player + kAmmoHeld + 4 * kExplosiveAmmo[k]);
+    for (size_t k = 0; k < std::size(kKeptAmmo); ++k) keep_ammo[k] = LD32(base, player + kAmmoHeld + 4 * kKeptAmmo[k]);
     for (uint32_t hand = 0; hand < 2; ++hand) {
       const uint32_t item = LD32(base, player + kHandItem + kHandSize * hand);
       const int32_t loaded = int32_t(LD32(base, player + kHandMagazine + kHandSize * hand));
       constexpr int kOf[] = {0, 3, 2, 1};  // items 26-29: grenade, timed, proximity, remote
       if (item >= kFirstExplosive && item < kLastExplosive && loaded > 0) keep_ammo[kOf[item - kFirstExplosive]] += loaded;
+      if (item == kGoldenGun && loaded > 0) keep_ammo[kGoldenAmmo] += loaded;
     }
   }
   __imp__sub_820BF568(ctx, base);
@@ -773,12 +786,12 @@ extern "C" REX_FUNC(sub_820BF568) {
       kept += fmt::format(" w{}", item);
     }
   }
-  for (size_t k = 0; k < std::size(kExplosiveAmmo); ++k)
+  for (size_t k = 0; k < std::size(kKeptAmmo); ++k)
     if (keep_ammo[k] != 0 && keep_ammo[k] < 1000) {
-      const uint32_t at = player + kAmmoHeld + 4 * kExplosiveAmmo[k];
+      const uint32_t at = player + kAmmoHeld + 4 * kKeptAmmo[k];
       if (LD32(base, at) >= keep_ammo[k]) continue;
       ST32(base, at, keep_ammo[k]);
-      kept += fmt::format(" ammo{}x{}", kExplosiveAmmo[k], keep_ammo[k]);
+      kept += fmt::format(" ammo{}x{}", kKeptAmmo[k], keep_ammo[k]);
     }
   const bool local = IsLocal(base, player);
   // Every PC counts every Bond's (the other PCs' Bonds respawn here too): the
@@ -798,6 +811,10 @@ extern "C" REX_FUNC(sub_820BF568) {
 // check: no respawn once a Bond has used its respawns.
 extern "C" REX_FUNC(sub_820A0548) {
   const uint32_t lr = uint32_t(ctx.lr);
+  if (ge::coop::g_net && (lr == kRespawnStart || lr == kRespawnStartSolo) && LD32(base, kCameraMode) == kClosingScene) {
+    ctx.r3.u64 = 0;  // nor in the closing scene
+    return;
+  }
   if (ge::coop::g_net && g_rules.respawns >= 0 && (lr == kRespawnStart || lr == kRespawnStartSolo)) {
     const int cur = int(LD32(base, kCurrentPlayerIndex));
     if (cur >= 0 && cur < 4 && IsLocal(base, Player(base, cur)) && g_respawns_used[cur] >= g_rules.respawns) {
@@ -941,10 +958,50 @@ extern "C" REX_FUNC(sub_82126600) {
   ctx.f1.f64 = best;
 }
 
+// Egyptian's floor puzzle (level script 0x1001): the last tile (pad 166) opens
+// the Golden Gun's case, and a Bond in the room before it (pad 69) shuts it and
+// starts the puzzle again. Solo's Bond has left by then; a teammate waiting in
+// that room shut it at once, over and over, and the gun could not be taken
+// (2026-12-23). While the case is open, or opening, that room counts only once
+// no living Bond is with the puzzle or the gun.
+namespace {
+constexpr uint32_t kEgyptian = 32, kPuzzleDoorPad = 69, kPuzzlePad = 151, kPuzzleLastPad = 166;
+constexpr uint32_t kGunCaseTag = 1, kGoldenGunTag = 4;
+
+bool GoldenGunStillWanted(PPCContext& ctx, uint8_t* base) {
+  uint32_t obj[2];
+  for (int k = 0; k < 2; ++k) {
+    ge::coop::GuestFrame frame(ctx);
+    ctx.r3.u64 = k == 0 ? kGunCaseTag : kGoldenGunTag;
+    sub_820CBF58(ctx, base);  // the object with this tag
+    obj[k] = ctx.r3.u32;
+  }
+  if (obj[0] == 0 || obj[1] == 0 || base[obj[0] + 3] != 1) return false;
+  if (!(LDF(base, obj[0] + 180) > 0.0f) && int8_t(base[obj[0] + 188]) != 1) return false;  // shut, not opening
+  std::set<uint8_t> rooms;
+  for (const uint32_t pad : {kPuzzlePad, kPuzzleLastPad})
+    if (const uint32_t tile = LD32(base, LD32(base, 0x82F303B8u) + 44u * pad + 40)) rooms.insert(base[tile + 3]);
+  const uint32_t gun = LD32(base, obj[1] + 16);
+  if (gun == 0) return false;  // taken
+  if (const uint32_t tile = LD32(base, gun + 24)) rooms.insert(base[tile + 3]);
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t p = Player(base, i);
+    if (!Alive(base, p)) continue;
+    const uint32_t tile = LD32(base, LD32(base, p + kBondProp) + 24);
+    if (tile != 0 && rooms.count(base[tile + 3])) return true;
+  }
+  return false;
+}
+}  // namespace
+
 // IFBondInRoomWithPad (r3 chr, r4 pad) -> r3.
 extern "C" REX_FUNC(sub_821275D0) {
   if (!ge::coop::g_net || ctx.lr != kAiInRoomWithPad) {
     __imp__sub_821275D0(ctx, base);
+    return;
+  }
+  if (ctx.r4.u32 == kPuzzleDoorPad && LD32(base, 0x82423E00u) == kEgyptian && GoldenGunStillWanted(ctx, base)) {
+    ctx.r3.u64 = 0;
     return;
   }
   const uint32_t r3 = ctx.r3.u32, r4 = ctx.r4.u32;
@@ -999,6 +1056,21 @@ extern "C" REX_FUNC(sub_820A0D30) {
     }
   }
   ctx.r3.u64 = mine;
+}
+
+// Civilians killed (the current player's data, +108). The scripts that fail an
+// objective when too many are (Caverns, Facility) saw this PC's own kills only,
+// so a guest could shoot them all; the host has every Bond's count and its
+// flags are the ones that count (2026-12-23).
+extern "C" REX_FUNC(sub_820A66A0) {
+  if (!ge::coop::g_net) {
+    __imp__sub_820A66A0(ctx, base);
+    return;
+  }
+  uint32_t all = 0;
+  for (uint32_t i = 0; i < 4; ++i)
+    if (Player(base, int(i)) != 0) all += LD32(base, 0x82F1FAB0u + 112 * i + 108);
+  ctx.r3.u64 = all;
 }
 
 // getCurrentPlayerProp. IFBondYPosLessThan: the lowest living Bond.

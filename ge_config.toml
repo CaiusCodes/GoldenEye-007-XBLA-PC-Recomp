@@ -1065,3 +1065,10 @@ address = 0x82132BC0
 name = "ge_coop_ai_room_on_screen"
 registers = ["r3", "r11"]
 after_instruction = true
+# "Is Bond dead" (0xEB, r11 the player's +480 just read): in online co-op only
+# when no Bond is up and none can come back.
+[[midasm_hook]]
+address = 0x821359D4
+name = "ge_coop_ai_bond_dead"
+registers = ["r11"]
+after_instruction = true
