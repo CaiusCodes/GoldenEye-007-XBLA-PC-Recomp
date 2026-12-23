@@ -1094,3 +1094,9 @@ address = 0x821356B4
 name = "ge_coop_ai_scene_command"
 registers = ["r22", "r31"]
 after_instruction = false
+# A level script's "trigger explosions around Bond" (0xF6): the countdown is over
+[[midasm_hook]]
+address = 0x82135C28
+name = "ge_coop_ai_blown_up"
+registers = ["r31"]
+after_instruction = false

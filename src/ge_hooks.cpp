@@ -7535,6 +7535,7 @@ uint32_t g_hidden_consts_dev = 0;
 // Online co-op spectating in first person shows a teammate's view instead of
 // this PC's own (ge_coop_spectate.cpp).
 namespace ge::coop {
+extern bool g_net;  // ge_coop.cpp
 bool SpectateHideView(uint8_t* base, uint32_t player, bool hidden);
 void SpectateTurnEnd(uint8_t* base);
 int SpectateShownPlayer(uint8_t* base);
@@ -7582,7 +7583,8 @@ void ge_view_turn_begin() {
     ctx->f1.f64 = amount;
     ctx->f2.f64 = 0.0;
     ctx->f3.f64 = 0.0;
-    ctx->r6.s64 = -1;
+    // Nobody's in co-op; a normal match knows only a player's (its own here).
+    ctx->r6.s64 = ge::coop::g_net ? -1 : static_cast<int32_t>(LD32(base, 0x82F1FC70u));
     ctx->r7.s64 = 0;
     sub_820BED38(*ctx, base);
     *ctx = saved;

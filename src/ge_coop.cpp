@@ -1518,6 +1518,13 @@ void ge_coop_ai_scene_command(PPCRegister& r22, PPCRegister& r31) {
   uint8_t* base = REX_KERNEL_MEMORY()->virtual_membase();
   if (LD32(base, 0x82F1F920u) == 7) ge::coop::NetHostSceneCommand(base, r22.u32, r31.u32);
 }
+// Silo's and Bunker 2's countdowns end with explosions around Bond that never
+// stop: the mission is lost, solo ends it with his death. A Bond who came back
+// was blown up again and again, and the mission never failed (2026-12-23).
+void ge_coop_ai_blown_up(PPCRegister& r31) {
+  (void)r31;
+  if (ge::coop::g_net) ge::coop::RulesNoWayBack();
+}
 extern "C" REX_FUNC(sub_8212B7F0) {
   const uint32_t chr = ctx.r3.u32;
   int32_t pad = ctx.r4.s32;

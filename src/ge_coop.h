@@ -77,6 +77,7 @@ bool NetApplyGuard(PPCContext& ctx, uint8_t* base, uint32_t prop);
 // after every tick of a weapon lying about; NetItemUnplaced: an item another
 // PC threw, not heard of yet (the host's scripts leave it out until then).
 bool StickyItem(int32_t item);
+void RulesNoWayBack();  // the level blows up around the Bonds: nobody respawns any more
 void NetItemTick(uint8_t* base, uint32_t prop);
 bool NetItemUnplaced(uint8_t* base, uint32_t prop);
 // What a client's screen shows, for the host's scripts: NetKeepRooms (client)

@@ -2185,6 +2185,56 @@ uint32_t FindThrown(uint8_t* base, uint32_t id, uint32_t prop, int depth) {
   return 0;
 }
 
+// The match's message about a throw knows three items, the mines: any other
+// gadget (Silo's plastique, Frigate's tracker) came here as a timed mine, and
+// the scripts that ask for the item found none: on Agent Silo's countdown began
+// on the thrower's PC only (2026-12-23). The copy is made again as the item it
+// is, with the model and the time to arm of the throw's code (sub_820A8248).
+uint32_t RemakeThrown(PPCContext& frame_ctx, uint8_t* base, uint32_t prop, uint32_t item) {
+  const uint32_t old = LD32(base, prop + 8);
+  if (old == 0 || base[old + 128] == item) return prop;
+  int model;
+  uint8_t arm = 180;
+  switch (item) {
+    case 27: model = 201; break;
+    case 28: model = 200; break;
+    case 29: model = 199; break;
+    case 33: model = 226; break;
+    case 34: model = 273; arm = 1; break;
+    case 47: model = 245; arm = 1; break;
+    case 48: model = 246; arm = 1; break;
+    default: return prop;
+  }
+  GuestFrame call(frame_ctx);
+  PPCContext& ctx = frame_ctx;
+  ctx.r3.s64 = model;
+  ctx.r4.u64 = item;
+  sub_820E2BE8(ctx, base);  // makes a weapon object and its prop
+  const uint32_t obj = ctx.r3.u32, made = obj != 0 ? LD32(base, obj + 16) : 0;
+  if (made == 0) return prop;
+  base[obj + 130] = 0;
+  base[obj + 131] = arm;
+  const auto put32 = [&](uint32_t at, uint32_t v) {
+    v = __builtin_bswap32(v);
+    std::memcpy(base + at, &v, 4);
+  };
+  put32(obj + 100, (LD32(base, obj + 100) & 0x1FFFFu) | (LD32(base, old + 100) & ~0x1FFFFu));  // its thrower
+  std::memcpy(base + obj + 136, base + old + 136, 4);
+  std::memcpy(base + made + 64, base + prop + 64, 4);  // its id
+  std::memcpy(base + made + 12, base + prop + 12, 16);  // place and floor tile
+  put32(prop + 64, 0xFFFFFFFFu);
+  const int was = base[old + 128];
+  ctx.r3.u64 = made;
+  sub_820CCB68(ctx, base);  // into the prop list
+  ctx.r3.u64 = made;
+  sub_820CCA18(ctx, base);  // enabled
+  ctx.r3.u64 = old;
+  ctx.r4.u64 = 1;
+  sub_820E0358(ctx, base);  // the copy goes, its prop too
+  REXKRNL_INFO("GECOOP net: thrown item {} was a copy of item {} here; made again ({:08X} for {:08X})", item, was, made, prop);
+  return made;
+}
+
 // Put this PC's copy of a thrown item where the thrower's PC has it. False:
 // no copy here (yet).
 bool ApplyStuck(PPCContext& frame_ctx, uint8_t* base, const StuckEntry& e) {
@@ -2206,6 +2256,9 @@ bool ApplyStuck(PPCContext& frame_ctx, uint8_t* base, const StuckEntry& e) {
       frame_ctx.r3.u64 = prop;
       sub_820CCA18(frame_ctx, base);  // enabled
     }
+  }
+  else if (prop != 0) {
+    prop = RemakeThrown(frame_ctx, base, prop, e.weapon);
   }
   const uint32_t obj = prop != 0 ? LD32(base, prop + 8) : 0;
   if (obj == 0 || LD32(base, obj + 20) == 0) return false;

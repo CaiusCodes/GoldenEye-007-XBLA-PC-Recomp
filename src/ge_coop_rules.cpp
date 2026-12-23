@@ -175,6 +175,7 @@ struct Rules {
 };
 Rules g_rules;
 int g_respawns_used[4] = {};
+bool g_no_way_back = false;  // RulesNoWayBack
 constexpr uint32_t kCameraMode = 0x82F1F920;  // one for every player: 4 first person
 constexpr uint32_t kClosingScene = 7;
 bool g_player_interact = false;  // inside a Bond's own use of an object (sub_820CF4F0)
@@ -398,7 +399,13 @@ namespace ge::coop {
 
 bool CurrentPlayerLocal(uint8_t* base) { return IsLocal(base, LD32(base, kCurrentPlayer)); }
 
+void RulesNoWayBack() {
+  if (!g_no_way_back) REXKRNL_INFO("GECOOP rules: the level blows up around the Bonds: no respawns any more");
+  g_no_way_back = true;
+}
+
 bool OutOfRespawns(int player) {
+  if (g_net && g_no_way_back) return true;
   return g_net && g_rules.respawns >= 0 && player >= 0 && player < 4 && g_respawns_used[player] >= g_rules.respawns;
 }
 
@@ -410,6 +417,7 @@ void RulesStageStart(uint8_t* base, bool net, const LobbyChoice& lobby) {
   std::fill(std::begin(g_respawns_used), std::end(g_respawns_used), 0);
   g_script_logged.clear();
   g_gifts.clear();
+  g_no_way_back = false;
   g_rules = Rules{};
   if (!net) return;
   if (lobby.on) {
@@ -434,8 +442,8 @@ bool RemapRespawnText(uint8_t* base, uint32_t& id) {
     id = 0xF0B6u;
     return true;
   }
-  if (g_rules.respawns < 0) return false;
-  const int left = std::max(0, g_rules.respawns - g_respawns_used[cur]);
+  if (g_rules.respawns < 0 && !g_no_way_back) return false;
+  const int left = g_no_way_back ? 0 : std::max(0, g_rules.respawns - g_respawns_used[cur]);
   const std::string text = left == 0 ? "no respawns left" : fmt::format("press start ({} left)", left);
   if (!SetGameText(base, 0xF0B6u, text)) return false;
   id = 0xF0B6u;
@@ -878,9 +886,9 @@ extern "C" REX_FUNC(sub_820A0548) {
     ctx.r3.u64 = 0;  // nor in the closing scene
     return;
   }
-  if (ge::coop::g_net && g_rules.respawns >= 0 && (lr == kRespawnStart || lr == kRespawnStartSolo)) {
+  if (ge::coop::g_net && (lr == kRespawnStart || lr == kRespawnStartSolo)) {
     const int cur = int(LD32(base, kCurrentPlayerIndex));
-    if (cur >= 0 && cur < 4 && IsLocal(base, Player(base, cur)) && g_respawns_used[cur] >= g_rules.respawns) {
+    if (cur >= 0 && cur < 4 && IsLocal(base, Player(base, cur)) && ge::coop::OutOfRespawns(cur)) {
       ctx.r3.u64 = 0;
       return;
     }
