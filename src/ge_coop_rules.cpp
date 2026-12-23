@@ -25,8 +25,8 @@
 // Respawns. Unlimited by default; with a limit a Bond's START no longer
 // respawns it once it has used them all (the death handler's START check,
 // sub_820A0548 at 0x820BFD04 online / 0x820BFD2C), and the death screen's
-// "press start" says how many are left. Every Bond down still fails the
-// mission (ge_coop.cpp).
+// "press start" says how many are left. The mission
+// fails once every Bond is down and none has a respawn left (ge_coop.cpp).
 //
 // Pickups. Each PC has its own copy of the level's pickups, and only the
 // Bonds' own PC takes them (a Bond's pickup on another PC's copy is refused
@@ -781,7 +781,9 @@ extern "C" REX_FUNC(sub_820BF568) {
       kept += fmt::format(" ammo{}x{}", kExplosiveAmmo[k], keep_ammo[k]);
     }
   const bool local = IsLocal(base, player);
-  if (respawn && local && cur >= 0 && cur < 4) ++g_respawns_used[cur];
+  // Every PC counts every Bond's (the other PCs' Bonds respawn here too): the
+  // host ends the mission by them.
+  if (respawn && cur >= 0 && cur < 4) ++g_respawns_used[cur];
   REXKRNL_INFO("GECOOP {} player {} ({}): carries{}{}{}", respawn ? "respawn" : "spawn", cur,
                local ? "here" : "remote", InventoryText(base, player), kept.empty() ? "" : "; kept:", kept);
   if (respawn && local && g_rules.respawns >= 0) {

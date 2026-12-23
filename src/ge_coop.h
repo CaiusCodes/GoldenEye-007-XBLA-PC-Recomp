@@ -197,6 +197,7 @@ void TankLocalAfterTick(PPCContext& ctx, uint8_t* base);  // this PC's Bond got 
 // PC has it (prop matches: true once applied).
 bool NetTankDrivenElsewhere();
 bool NetApplyTank(uint8_t* base, uint32_t prop);
+bool NetPlayerPresent(uint8_t* base, int player);  // host: this PC's own Bond, or a client that still answers
 bool NetClientHostLost(uint8_t* base);  // client: the host has been silent 20 s; ends the mission once
 void NetHostMissionResult(int result);
 // The level's end asked on a client (an exit after the end fade, the scripts'

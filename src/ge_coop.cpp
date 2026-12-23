@@ -285,7 +285,17 @@ extern "C" REX_FUNC(sub_8217FF98) {
   __imp__sub_8217FF98(ctx, base);
 }
 
-// Failed: every Bond has been down for 3 s.
+// A Bond that is down can still come back: the lobby's Respawns row leaves it
+// one, and its player is still in the match (one who has left never will).
+static bool AnyBondCanReturn(uint8_t* base) {
+  for (int i = 0; i < 4; ++i)
+    if (LD32(base, 0x82F1FA98 + 4 * i) != 0 && !ge::coop::OutOfRespawns(i) && ge::coop::NetPlayerPresent(base, i))
+      return true;
+  return false;
+}
+
+// Failed: every Bond has been down for 3 s and none of them has a respawn left
+// (with unlimited respawns, never this way).
 static void MissionEndFrame(PPCContext& ctx, uint8_t* base) {
   static uint32_t down_since = 0;
   // A client whose host has gone: end the match here as a client does at the
@@ -317,12 +327,12 @@ static void MissionEndFrame(PPCContext& ctx, uint8_t* base) {
     return;
   }
   const uint32_t frame = LD32(base, 0x82F1E71Cu);
-  if (!AllBondsDown(base)) {
+  if (!AllBondsDown(base) || AnyBondCanReturn(base)) {
     down_since = 0;
     return;
   }
   if (down_since == 0 || down_since > frame) down_since = frame;
-  if (frame - down_since >= 180) EndCoopMission(ctx, base, "every Bond is down", 2);
+  if (frame - down_since >= 180) EndCoopMission(ctx, base, "every Bond is down, no respawns left", 2);
 }
 
 // The co-op mission's debrief. A solo mission ends on the debrief: menu 13,
@@ -1478,10 +1488,9 @@ extern "C" REX_FUNC(sub_820C9AF0) {
     // Online co-op deaths: the per-frame death handler (sub_820BF968) asks
     // after the death fade (0x820BFC3C) and when a Bond falls (0x820BFAAC,
     // death tune). One player: the mission is failed; more: wait for START
-    // and respawn, as in a match. A Bond respawns unless every Bond is down.
-    // Online the mission ends for every PC together: the host ends the
-    // match when every Bond is down (MissionEndFrame), not each PC's own
-    // mission-failed screen.
+    // and respawn, as in a match. Online the mission ends for every PC
+    // together: the host ends the match when every Bond is down with no
+    // respawns left (MissionEndFrame), not each PC's own mission-failed screen.
     if (ge::coop::g_net && (lr == 0x820BFC3Cu || lr == 0x820BFAACu)) solo = false;
     // A Bond's start (sub_820BF4A8, from the match's respawn): one player
     // skips the match's set-up of the Bond, and the match's code then crashed

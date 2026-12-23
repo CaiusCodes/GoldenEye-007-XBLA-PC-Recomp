@@ -4,8 +4,7 @@
 //
 // It starts a few seconds after the death, once the Bond is out of respawns
 // (the lobby's Respawns row) and while a teammate is alive; it ends when no
-// teammate is left (every Bond down fails the mission, ge_coop.cpp) or the
-// mission ends. Fire / aim (or the D-pad's left and right) pick the next /
+// teammate is up (it goes on when one respawns) or the mission ends. Fire / aim (or the D-pad's left and right) pick the next /
 // previous teammate, A (E) changes the view; the free camera moves with the
 // left stick (WASD) and turns with the right stick (the mouse), as does the
 // camera behind the teammate.

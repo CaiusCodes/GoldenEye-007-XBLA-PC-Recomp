@@ -530,6 +530,11 @@ bool Open() {
 #ifdef _WIN32
   u_long nb = 1;
   ioctlsocket(s, FIONBIO, &nb);
+  // No error to read for a packet sent to a PC whose game has closed (below).
+  BOOL report = FALSE;
+  DWORD got = 0;
+  WSAIoctl(s, _WSAIOW(IOC_VENDOR, 12) /* SIO_UDP_CONNRESET */, &report, sizeof(report), nullptr, 0, &got, nullptr,
+           nullptr);
 #else
   fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
 #endif
@@ -615,6 +620,11 @@ int ClientPlayer(const sockaddr_in& from) {
 
 void Receive(uint8_t* base) {
   std::array<uint8_t, 2048> buf;
+  // A packet sent to a PC whose game has closed comes back here on Windows as an
+  // error (WSAECONNRESET), one for each. Taken for "nothing more", it ended the
+  // reading on the first one, nearly every frame: with 3-4 players, once one of
+  // them had left, the host missed most of what the others did (2026-12-23).
+  [[maybe_unused]] int errors = 0;
   for (;;) {
     sockaddr_in from{};
 #ifdef _WIN32
@@ -625,6 +635,9 @@ void Receive(uint8_t* base) {
     const int n = recvfrom(g.sock, reinterpret_cast<char*>(buf.data()), int(buf.size()), 0,
                            reinterpret_cast<sockaddr*>(&from), &len);
     if (n < int(sizeof(Header))) {
+#ifdef _WIN32
+      if (n < 0 && WSAGetLastError() != WSAEWOULDBLOCK && ++errors < 2000) continue;
+#endif
       if (n < 0) return;  // nothing more (or an error: try again next frame)
       continue;
     }
@@ -1829,6 +1842,12 @@ bool NetApplyVehicle(uint8_t* base, uint32_t prop) {
 }
 
 int NetMissionResult() { return g_net ? g.result : 0; }
+
+bool NetPlayerPresent(uint8_t* base, int player) {
+  const uint32_t p = player >= 0 && player < 4 ? LD32(base, 0x82F1FA98u + 4u * uint32_t(player)) : 0;
+  if (p == 0) return false;
+  return player == LocalPlayerIndex(base) || g.clients.find(player) != g.clients.end();
+}
 
 // A client that has heard nothing from the host for 20 s in a mission (the
 // host left or crashed): its guards stand still and the mission can no longer
