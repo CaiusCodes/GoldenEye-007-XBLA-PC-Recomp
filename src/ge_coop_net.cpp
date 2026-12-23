@@ -1802,7 +1802,19 @@ void NetObjectDamaged(uint8_t* base, uint32_t obj, double damage, const uint8_t*
     return;
   }
   if (!NetIsClient() || g.applying_object) return;
-  if (!ObjectProp(base, prop) || int32_t(LD32(base, prop + 56)) < 0 || InDamageTable(base, prop)) return;
+  if (!ObjectProp(base, prop)) return;
+  if (int32_t(LD32(base, prop + 56)) < 0) {
+    static int logged = 0;
+    if (logged++ < 20)
+      REXKRNL_WARN("GECOOP net: hit on object {:08X} (type {}) has no number for the host; it stays here only", prop,
+                   base[obj + 3]);
+    return;
+  }
+  // The objects of the game's own damage table too: its message (a client's
+  // sub_821822C8) says how damaged the object is now, and an object that just
+  // broke says 0, which the host never takes as more than it has. The host's
+  // copy stayed whole and the objective open (Surface 2's cameras, Train's
+  // brakes, 2026-12-23), so that message is not sent in co-op.
   ObjHitEntry e{};
   e.seq = g.next_obj_seq++;
   e.prop = prop;

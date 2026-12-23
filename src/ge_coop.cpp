@@ -645,6 +645,14 @@ extern "C" REX_FUNC(sub_820E3598) {
   ge::coop::NetObjectDamaged(base, obj, damage, pos_at != 0 ? pos : nullptr, weapon, player);
 }
 
+// The match's message about an object damaged here (sub_821822C8, from the
+// function above). A co-op client's hits go to the host as they are
+// (NetObjectDamaged); the host's own go out through the match's table.
+extern "C" REX_FUNC(sub_821822C8) {
+  if (ge::coop::g_net && ge::coop::NetIsClient()) return;
+  __imp__sub_821822C8(ctx, base);
+}
+
 // Animation frame lookup (sub_8211B010: r3 frame, r4 animation). Online on a
 // client a model reached it with no animation (Surface 2); find out from where.
 extern "C" REX_FUNC(sub_8211B010) {
