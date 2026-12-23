@@ -49,6 +49,11 @@ set(GE_SOURCES
     src/ge_cloud_colour.cpp
     src/ge_level_doorways.cpp
     src/ge_setup.cpp
+    src/ge_coop.cpp
+    src/ge_coop_net.cpp
+    src/ge_coop_impair.cpp
+    src/ge_coop_rules.cpp
+    src/ge_coop_spectate.cpp
 )
 # The native renderer (Plume, XenosRecomp, Microsoft's shader compiler), the
 # GPU detection behind Render Scale "Auto" and the LAN adapter names / firewall

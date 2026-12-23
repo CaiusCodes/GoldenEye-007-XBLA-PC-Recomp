@@ -3682,6 +3682,7 @@ bool ge_menu_cursor_from_pointer(uint8_t* base) {
   return true;
 }
 
+namespace ge::coop { bool SpectateMouse(float dx, float dy); }  // ge_coop_spectate.cpp
 void ge_mouse_camera(uint8_t* base) {
   // Persistent state (= GoldeneyeGame member vars in xenia).
   static uint32_t prev_pause = 0, prev_disabled = 0, prev_aim_mode = 0;
@@ -3712,6 +3713,11 @@ void ge_mouse_camera(uint8_t* base) {
     STF32(base, GE_MENU_XY, menuX);
     STF32(base, GE_MENU_XY + 4, menuY);
   }
+
+  // Online co-op spectating: the mouse turns the camera behind a teammate and
+  // the free camera (ge_coop_spectate.cpp).
+  if (base[0x830CAEA0u] != 0 && ge::coop::SpectateMouse(mdx * sensitivity, (invert_y ? -mdy : mdy) * sensitivity))
+    return;
 
   // Target the LOCAL player. Online uses Xbox System Link, where each console
   // controls its OWN Bond at a session-global index (host = players[0], clients =
@@ -5307,6 +5313,7 @@ float g_test_menu_x = 0.f, g_test_menu_y = 0.f;
 bool g_test_kill_other = false;
 bool g_test_die = false;  // test pipe: "DIE" kills this PC's player (ge_view_turn_begin)
 int g_test_hurt = 0;  // test pipe: "HURT=n" hits this PC's player for n/100 (ge_view_turn_begin)
+float g_test_harm = 0.f;  // test pipe: "HARM=x" damages this PC's player as a guard's shot would (online: told to all)
 int g_test_fire = 0;  // test pipe: "FIRE=n" pulls the right trigger n times (12 polls each)
 int g_test_mouse_dx = 0, g_test_mouse_dy = 0, g_test_mouse_polls = 0;  // test pipe: "MOUSE=dx,dy,polls"
 
@@ -5426,7 +5433,7 @@ void ge_script_read_new_lines() {
         }
         if (word.rfind("POKE8=", 0) == 0) {  // test: POKE8=address,value (hex) writes one guest byte
           unsigned addr = 0, value = 0;
-          if (std::sscanf(word.c_str() + 6, "%x,%x", &addr, &value) == 2 && addr >= 0x82000000u && addr < 0x84000000u) {
+          if (std::sscanf(word.c_str() + 6, "%x,%x", &addr, &value) == 2 && addr >= 0x40000000u && addr < 0x84000000u) {  // heap (player structs) too
             rex::system::kernel_state()->memory()->virtual_membase()[addr] = uint8_t(value);
             REXKRNL_INFO("GESCRIPT poke {:08X} = {:02X}", addr, value);
           }
@@ -5447,6 +5454,10 @@ void ge_script_read_new_lines() {
         }
         if (word.rfind("HURT=", 0) == 0) {  // test: a hit of n/100 on this PC's player (damage HUD)
           g_test_hurt = std::atoi(word.c_str() + 5);
+          continue;
+        }
+        if (word.rfind("HARM=", 0) == 0) {  // test: this PC's player takes damage (1 = full health)
+          g_test_harm = static_cast<float>(std::atof(word.c_str() + 5));
           continue;
         }
         if (word == "KILLOTHER") {  // test: the other PC's player dies here (as a kill would)
@@ -5544,6 +5555,13 @@ void ge_script_read_new_lines() {
         else if (word == "SDOWN") press.ly = -32767;
         else if (word == "SLEFT") press.lx = -32767;
         else if (word == "SRIGHT") press.lx = 32767;
+        else if (word.rfind("L=", 0) == 0) {  // test: move stick "L=x,y,polls" (s16 values)
+          int x = 0, y = 0, n = 6;
+          if (std::sscanf(word.c_str() + 2, "%d,%d,%d", &x, &y, &n) < 2) continue;
+          press.lx = static_cast<int16_t>(std::clamp(x, -32767, 32767));
+          press.ly = static_cast<int16_t>(std::clamp(y, -32767, 32767));
+          press.hold = std::clamp(n, 1, 6000);
+        }
         else if (word.rfind("R=", 0) == 0) {  // test: look stick "R=x,y,polls" (s16 values)
           int x = 0, y = 0, n = 6;
           if (std::sscanf(word.c_str() + 2, "%d,%d,%d", &x, &y, &n) < 2) continue;
@@ -7500,11 +7518,42 @@ void ge_lan_default_layout(PPCRegister& r11) {
 // tint and death fade per player) is marked the same way (0x82189328 /
 // 0x8218937C). Clears and game logic are untouched.
 namespace ge { bool g_hidden_view = false; }
+// A hidden view's turn still runs the game's draw code, which leaves its
+// shader constants in the guest device. Level geometry sets none of its own
+// shine constants (ps c13/c14 keep the last model's material), so this PC's
+// next picture lit its walls with whatever the other player's view drew last,
+// which changes as that player moves. The device's shader constants and bools
+// (+1920 to +10132) are put back as they were when a hidden turn ends.
+REXCVAR_DEFINE_BOOL(ge_lan_keep_hidden_consts, true, "Debug",
+                    "Network matches: a hidden view's shader constants are put back when its turn ends");
+namespace {
+constexpr uint32_t kGuestDevicePtr = 0x8309342Cu;
+constexpr uint32_t kDevConstBegin = 1920, kDevConstEnd = 10132;
+uint8_t g_hidden_consts[kDevConstEnd - kDevConstBegin];
+uint32_t g_hidden_consts_dev = 0;
+}  // namespace
+// Online co-op spectating in first person shows a teammate's view instead of
+// this PC's own (ge_coop_spectate.cpp).
+namespace ge::coop {
+bool SpectateHideView(uint8_t* base, uint32_t player, bool hidden);
+void SpectateTurnEnd(uint8_t* base);
+int SpectateShownPlayer(uint8_t* base);
+}  // namespace ge::coop
 void ge_view_turn_begin() {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   const uint32_t player = LD32(base, 0x82F1FAACu);  // current player
   ge::g_hidden_view = base[GE_NET_FLAG] != 0 && player != 0 &&
                       static_cast<int32_t>(LD32(base, player + 8528u)) == -1;
+  if (base[GE_NET_FLAG] != 0 && player != 0)
+    ge::g_hidden_view = ge::coop::SpectateHideView(base, player, ge::g_hidden_view);
+  g_hidden_consts_dev = 0;
+  if (ge::g_hidden_view && REXCVAR_GET(ge_lan_keep_hidden_consts)) {
+    const uint32_t dev = LD32(base, kGuestDevicePtr);
+    if (dev != 0) {
+      std::memcpy(g_hidden_consts, base + dev + kDevConstBegin, sizeof(g_hidden_consts));
+      g_hidden_consts_dev = dev;
+    }
+  }
   if (g_test_die && player != 0 && static_cast<int32_t>(LD32(base, player + 8528u)) == 0 &&
       LD32(base, player + 480u) == 0) {  // test only: health 0, then the game's death routine
     g_test_die = false;
@@ -7525,6 +7574,19 @@ void ge_view_turn_begin() {
     sub_820BF428(*ctx, base);
     *ctx = saved;
   }
+  if (g_test_harm > 0.f && player != 0 && static_cast<int32_t>(LD32(base, player + 8528u)) == 0 &&
+      LD32(base, player + 480u) == 0) {  // test only: the game's damage call, as for a fall (nobody's)
+    const float amount = g_test_harm;
+    g_test_harm = 0.f;
+    const PPCContext saved = *ctx;
+    ctx->f1.f64 = amount;
+    ctx->f2.f64 = 0.0;
+    ctx->f3.f64 = 0.0;
+    ctx->r6.s64 = -1;
+    ctx->r7.s64 = 0;
+    sub_820BED38(*ctx, base);
+    *ctx = saved;
+  }
   if (g_test_kill_other && ge::g_hidden_view && LD32(base, player + 480u) == 0) {
     g_test_kill_other = false;
     STF32(base, player + 484u, 0.f);
@@ -7534,7 +7596,14 @@ void ge_view_turn_begin() {
     *ctx = saved;
   }
 }
-void ge_view_turn_end() { ge::g_hidden_view = false; }
+void ge_view_turn_end() {
+  ge::g_hidden_view = false;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  if (g_hidden_consts_dev != 0 && LD32(base, kGuestDevicePtr) == g_hidden_consts_dev)
+    std::memcpy(base + g_hidden_consts_dev + kDevConstBegin, g_hidden_consts, sizeof(g_hidden_consts));
+  g_hidden_consts_dev = 0;
+  if (base[GE_NET_FLAG] != 0) ge::coop::SpectateTurnEnd(base);
+}
 
 // After the scene loop (0x8209EE08: sub_82099CD0 / sub_821974B8) and after the
 // overlay loop (0x82189388) the game runs a full-screen effects pass (screen
@@ -7548,6 +7617,15 @@ void ge_lan_effects_player() {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
   if (base[GE_NET_FLAG] == 0) return;
   const uint32_t current = LD32(base, 0x82F1FAACu);
+  if (const int shown = ge::coop::SpectateShownPlayer(base); shown >= 0) {  // a teammate's view is shown
+    const uint32_t p = LD32(base, 0x82F1FA98u + static_cast<uint32_t>(shown) * 4);
+    if (p != 0 && p != current) {
+      ST32(base, 0x82F1FAACu, p);
+      ST32(base, 0x82F1FC70u, static_cast<uint32_t>(shown));
+      ST32(base, 0x82F1FC74u, 0x82F1FAB0u + static_cast<uint32_t>(shown) * 112);
+    }
+    return;
+  }
   if (current == 0 || static_cast<int32_t>(LD32(base, current + 8528u)) != -1) return;
   for (uint32_t i = 0; i < 4; ++i) {
     const uint32_t p = LD32(base, 0x82F1FA98u + i * 4);

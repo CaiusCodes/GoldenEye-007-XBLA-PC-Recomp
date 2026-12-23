@@ -31,6 +31,7 @@
 #include <thread>
 #include <vector>
 
+#include "ge_coop.h"  // the co-op lobby choice (ReadLobbyChoice)
 #include "ge_gpu_detect.h"
 #include "ge_init.h"  // PPCRegister/PPCContext + generated function decls
 
@@ -1377,6 +1378,10 @@ namespace ge { bool SetGameText(uint8_t* base, uint32_t id, const std::string& t
 
 // String lookup (sub_82136AD8 entry): our ids come from guest memory.
 bool ge_str_lookup(PPCRegister& r3) {
+  {  // a co-op mission's end screen (ge_coop.cpp)
+    uint32_t id = r3.u32;
+    if (ge::coop::RemapEndText(rex::system::kernel_state()->memory()->virtual_membase(), id)) r3.u64 = id;
+  }
   if (r3.u32 == 0x9D8Fu) {  // "View Layout:" on the multiplayer pages
     uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
     if (ge::SetGameText(base, 0xF0C7u, "Screen Layout:")) r3.u64 = 0xF0C7u;
@@ -3033,6 +3038,16 @@ bool ge_lobby_start_request() {
     REXKRNL_INFO("GELOBBY START: {} player(s) not ready", waiting);
     return true;
   }
+  {  // a co-op mission (the shared number holds the co-op choice) plays its own music
+    const uint32_t hp = HostPlayer(*ctx, base);
+    if (hp && (LD32(base, hp + kTrackVar + 12u) & 0xF000u) == 0x4000u) {
+      g_match_track = -1;
+      g_countdown_ms = GetTickCount64();
+      SetHostReady(*ctx, base, true);
+      REXKRNL_INFO("GELOBBY countdown started (co-op mission)");
+      return true;
+    }
+  }
   int tracks = 0;
   while (tracks < 250 && LD16(base, kRandomMusicList + tracks * 2u) != 0) ++tracks;
   g_match_track = tracks > 0 ? static_cast<int>(GetTickCount64() % static_cast<uint64_t>(tracks)) : -1;
@@ -3247,3 +3262,322 @@ extern "C" REX_FUNC(sub_82144920) {
   g_sounds_played.fetch_add(1, std::memory_order_relaxed);
   __imp__sub_82144920(ctx, base);
 }
+
+// ======================================== Online co-op: the lobby choice ===
+// The System Link settings page (menu 29: update sub_82100738; its rows are
+// drawn by sub_82100E00 with r4 = 1) and the lobby that follows (menu 31: the
+// same rows with r4 = 0, read-only).
+//
+// The host's page gets a row "Co-op Missions: Off". Selecting it turns co-op
+// on; the page then shows Max Players, Co-op Missions: On, Mission (the 20 solo
+// missions: select or right for the next, left for the one before) and
+// Difficulty, in place of Scenario, Game Length, Level, Weapons and the match
+// options, which a co-op mission does not use. Co-op sets Scenario to Normal and
+// Game Length to No Limit, so no match clock or kill limit can end a mission.
+//
+// The other PCs learn the choice from the host's player in the match: its
+// shared number (player+1804, value at +12, set with sub_82177480), the one
+// that carries the match music during the LAN lobby's countdown (above). While
+// co-op is on it holds 0x4000 | respawns << 9 | mission << 4 | separate
+// pickups << 2 | difficulty (respawns: the index in kCoopRespawns, 0 =
+// unlimited; 0 in a field is the default, as before those rows). Music track numbers
+// are under 1000 and a co-op match sends none (each mission has its own music),
+// so the two never meet. The stage start reads it on every PC (ge_coop.cpp).
+namespace {
+struct CoopMission {
+  const char* name;
+  uint32_t stage;
+};
+constexpr CoopMission kCoopMissions[] = {
+    {"Dam", 33},      {"Facility", 34}, {"Runway", 35},  {"Surface", 36},  {"Bunker", 9},
+    {"Silo", 20},     {"Frigate", 26},  {"Surface 2", 43}, {"Bunker 2", 27}, {"Statue", 22},
+    {"Archives", 24}, {"Streets", 29},  {"Depot", 30},   {"Train", 25},    {"Jungle", 37},
+    {"Control", 23},  {"Caverns", 39},  {"Cradle", 41},  {"Aztec", 28},    {"Egyptian", 32},
+};
+constexpr int kCoopMissionCount = static_cast<int>(sizeof(kCoopMissions) / sizeof(kCoopMissions[0]));
+constexpr const char* kCoopDifficulties[] = {"Agent", "Secret Agent", "00 Agent"};
+constexpr int kCoopDifficultyCount = 3;
+// Respawns per Bond (-1 unlimited); a Bond with none left stays down.
+struct CoopRespawns {
+  const char* name;
+  int count;
+};
+constexpr CoopRespawns kCoopRespawns[] = {{"Unlimited", -1}, {"None", 0}, {"1", 1}, {"2", 2},
+                                          {"3", 3},          {"5", 5},    {"10", 10}};
+constexpr int kCoopRespawnCount = static_cast<int>(sizeof(kCoopRespawns) / sizeof(kCoopRespawns[0]));
+constexpr const char* kCoopPickups[] = {"Shared", "Separate"};
+constexpr uint32_t kCoopVarTag = 0x4000u, kCoopVarTagMask = 0xF000u;
+constexpr uint32_t kMatchMaxPlayers = 0x82F61080u;  // synced to the other PCs by the lobby
+constexpr uint32_t kMatchScenario = 0x82F61084u;
+constexpr uint32_t kMatchLength = 0x8272B420u;      // game length row (0 = No Limit)
+constexpr uint32_t kLobbyHover = 0x82F610D0u;       // settings page: the game's hovered row
+constexpr float kLobbyRowY0 = 115.0f, kLobbyRowStep = 20.0f;
+constexpr float kLobbyLabelX = 50.0f, kLobbyValueX = 160.0f;
+constexpr float kLobbyRowsRight = 388.0f;  // right of it: the NEXT / PREVIOUS tabs
+constexpr float kLobbyRowsTop = 95.0f;     // above it: the players' name tabs
+constexpr int kCoopOffRow = 6;             // "Co-op Missions: Off": under "N More Options Selected"
+constexpr uint32_t kTxtCoopFirst = 0xF0A0u;  // 0xF0A0..0xF0AF: the co-op rows' texts
+constexpr uint32_t kTxtMaxPlayers = 0x9D37u;  // the game's "Max Players:"
+
+bool g_coop_on = false;  // the host's choice (kept for the next match)
+int g_coop_mission = 0, g_coop_difficulty = 0;
+int g_coop_respawns = 0;            // index in kCoopRespawns
+bool g_coop_separate_pickups = false;
+uint32_t g_coop_seen = 0;  // the host's shared number as this PC last read it
+
+enum CoopAction { kActNone, kActMaxPlayers, kActToggle, kActMission, kActDifficulty, kActRespawns, kActPickups };
+struct CoopRow {
+  std::string label;   // empty: the game's own text kTxtMaxPlayers
+  std::string value;
+  CoopAction action;
+};
+
+uint32_t CoopVarValue() {
+  return g_coop_on ? kCoopVarTag | static_cast<uint32_t>(g_coop_respawns) << 9 |
+                         static_cast<uint32_t>(g_coop_mission) << 4 | (g_coop_separate_pickups ? 4u : 0u) |
+                         static_cast<uint32_t>(g_coop_difficulty)
+                   : 0u;
+}
+bool CoopVarOn(uint32_t v) { return (v & kCoopVarTagMask) == kCoopVarTag; }
+int CoopVarMission(uint32_t v) { return std::clamp(static_cast<int>((v >> 4) & 0x1F), 0, kCoopMissionCount - 1); }
+int CoopVarDifficulty(uint32_t v) { return std::clamp(static_cast<int>(v & 0x3), 0, kCoopDifficultyCount - 1); }
+int CoopVarRespawns(uint32_t v) { return std::clamp(static_cast<int>((v >> 9) & 0x7), 0, kCoopRespawnCount - 1); }
+bool CoopVarSeparatePickups(uint32_t v) { return (v & 4u) != 0; }
+
+bool InNetSession(PPCContext& ctx, uint8_t* base) {
+  sub_82160588(ctx, base);
+  return ctx.r3.u32 != 0;
+}
+uint32_t ReadHostVar(PPCContext& ctx, uint8_t* base, bool& ok) {
+  const uint32_t hp = HostPlayer(ctx, base);
+  ok = hp != 0;
+  return hp ? LD32(base, hp + kTrackVar + 12u) : 0u;
+}
+
+std::vector<CoopRow> BuildCoopRows(bool editable, uint32_t v, uint32_t max_players) {
+  std::vector<CoopRow> rows;
+  const bool on = CoopVarOn(v);
+  if (editable && !on) {
+    rows.push_back({"Co-op Missions:", "Off", kActToggle});
+    return rows;
+  }
+  if (!on) return rows;
+  const std::string mission = kCoopMissions[CoopVarMission(v)].name;
+  const std::string difficulty = kCoopDifficulties[CoopVarDifficulty(v)];
+  const std::string respawns = kCoopRespawns[CoopVarRespawns(v)].name;
+  const std::string pickups = kCoopPickups[CoopVarSeparatePickups(v) ? 1 : 0];
+  if (editable) {
+    rows.push_back({"", std::to_string(max_players), kActMaxPlayers});
+    rows.push_back({"Co-op Missions:", "On", kActToggle});
+    rows.push_back({"Mission:", mission, kActMission});
+    rows.push_back({"Difficulty:", difficulty, kActDifficulty});
+    rows.push_back({"Respawns:", respawns, kActRespawns});
+    rows.push_back({"Pickups:", pickups, kActPickups});
+  } else {
+    rows.push_back({"Co-op Mission:", mission, kActNone});
+    rows.push_back({"Difficulty:", difficulty, kActNone});
+    rows.push_back({"Respawns:", respawns, kActNone});
+    rows.push_back({"Pickups:", pickups, kActNone});
+  }
+  return rows;
+}
+
+// Row y of row i of a list: the off row sits under the game's rows.
+float CoopRowY(bool on, int i) {
+  return kLobbyRowY0 + kLobbyRowStep * static_cast<float>(on ? i : kCoopOffRow + i);
+}
+
+// The row the cursor points at, as the game's page decides it: a row reaches
+// from the previous row's text to its own text's bottom (row y + 20).
+int CoopRowAtCursor(uint8_t* base, bool on, int count) {
+  const float x = LDF32(base, kCursorX), y = LDF32(base, kCursorY);
+  if (x > kLobbyRowsRight || y < kLobbyRowsTop) return -1;
+  for (int i = 0; i < count; ++i) {
+    const float row = CoopRowY(on, i);
+    const float top = (on && i == 0) ? kLobbyRowsTop : row;
+    if (y > top && y <= row + kLobbyRowStep) return i;
+  }
+  return -1;
+}
+
+void DrawCoopRows(PPCContext& ctx, uint8_t* base, const std::vector<CoopRow>& rows, bool on, int hover,
+                  uint32_t alpha) {
+  if (!EnsureGuestBlocks(base)) return;
+  GuestFrame frame(ctx);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const CoopRow& r = rows[i];
+    const uint32_t label_id = kTxtCoopFirst + static_cast<uint32_t>(i) * 2;
+    if (!r.label.empty()) SetCustomText(base, label_id, r.label);
+    SetCustomText(base, label_id + 1, r.value);
+    const uint32_t label = LookupText(ctx, base, r.label.empty() ? kTxtMaxPlayers : label_id);
+    const float y = CoopRowY(on, static_cast<int>(i));
+    if (static_cast<int>(i) == hover) {  // as the page highlights its rows (sub_8213E018 there)
+      int w = 0, h = 0;
+      MeasureText(ctx, base, frame.sp, label, w, h);
+      DrawBox(ctx, base, 50, 48.0f, y - 1.0f, 53.0f + static_cast<float>(w), y + 14.0f);
+    }
+    DrawText(ctx, base, frame.sp, label, kLobbyLabelX, y, alpha);
+    DrawText(ctx, base, frame.sp, LookupText(ctx, base, label_id + 1), kLobbyValueX, y, alpha);
+  }
+}
+
+// The host's shared number, which the other PCs read (left alone while co-op
+// is off). A match resets it: the lobby after one sets it again.
+void PublishCoopChoice(PPCContext& ctx, uint8_t* base) {
+  bool ok = false;
+  const uint32_t cur = ReadHostVar(ctx, base, ok);
+  const uint32_t want = CoopVarValue();
+  if (ok && (g_coop_on ? cur != want : CoopVarOn(cur))) {
+    SetTrackVar(ctx, base, want);
+    // The shared number takes values in its range only (sub_82177480 checks
+    // it): log the range with what now reads back.
+    const uint32_t hp = HostPlayer(ctx, base);
+    const uint32_t desc = hp ? LD32(base, hp + kTrackVar + 20u) : 0u;
+    REXKRNL_INFO("GECOOP lobby: co-op {} ({}, {}, respawns {}, pickups {}): sent {:04X}, reads {:04X} (range {}..{})",
+                 g_coop_on ? "on" : "off", kCoopMissions[g_coop_mission].name, kCoopDifficulties[g_coop_difficulty],
+                 kCoopRespawns[g_coop_respawns].name, kCoopPickups[g_coop_separate_pickups ? 1 : 0], want,
+                 hp ? LD32(base, hp + kTrackVar + 12u) : 0u, desc ? int32_t(LD32(base, desc + 32u)) : 0,
+                 desc ? int32_t(LD32(base, desc + 36u)) : 0);
+  }
+}
+
+// Co-op on: a Normal match with no time or kill limit (sub_820F6680 sets the
+// scenario and its rules, as the Scenario list does).
+void KeepCoopMatchRules(PPCContext& ctx, uint8_t* base) {
+  if (LD32(base, kMatchScenario) != 0) {
+    ctx.r3.u64 = 0;
+    sub_820F6680(ctx, base);
+  }
+  if (LD32(base, kMatchLength) != 0) ST32(base, kMatchLength, 0);
+}
+}  // namespace
+
+// Rows of the System Link settings page and lobby (r3 = the hovered row,
+// r4 = editable). Outside a network session (split screen) they stay as they were.
+extern "C" REX_FUNC(sub_82100E00) {
+  const PPCContext entry = ctx;
+  const bool editable = (ctx.r4.u32 & 0xFFu) != 0;
+  const bool net = InNetSession(ctx, base);
+  const bool host = net && IsHost(ctx, base);
+  uint32_t v = 0;
+  if (host) {
+    v = CoopVarValue();
+    PublishCoopChoice(ctx, base);  // the lobby page (menu 31) too
+  } else if (net) {
+    bool ok = false;
+    const uint32_t read = ReadHostVar(ctx, base, ok);
+    if (ok && read != g_coop_seen && (CoopVarOn(read) || CoopVarOn(g_coop_seen))) {
+      REXKRNL_INFO("GECOOP lobby: the host's choice is now co-op {} ({}, {}, respawns {}, pickups {})",
+                   CoopVarOn(read) ? "on" : "off", kCoopMissions[CoopVarMission(read)].name,
+                   kCoopDifficulties[CoopVarDifficulty(read)], kCoopRespawns[CoopVarRespawns(read)].name,
+                   kCoopPickups[CoopVarSeparatePickups(read) ? 1 : 0]);
+    }
+    if (ok) g_coop_seen = read;
+    v = g_coop_seen;
+  }
+  const uint32_t max_players = LD32(base, kMatchMaxPlayers);
+  ctx = entry;
+  if (!net || (!CoopVarOn(v) && !(editable && host))) {
+    __imp__sub_82100E00(ctx, base);
+    return;
+  }
+  const std::vector<CoopRow> rows = BuildCoopRows(editable && host, v, max_players);
+  const bool on = CoopVarOn(v);
+  if (!on) __imp__sub_82100E00(ctx, base);  // the game's rows, then the off row under them
+  const int hover = editable ? CoopRowAtCursor(base, on, static_cast<int>(rows.size())) : -1;
+  DrawCoopRows(ctx, base, rows, on, hover, editable ? 255u : 112u);
+  ctx = entry;
+}
+
+// The settings page's update. On the host the co-op rows take select (and
+// left / right) where they are; with co-op on, select anywhere in the rows
+// stays with them (the game's rows there are not shown). The page's own update
+// then skips that frame, so it does not act on the same press.
+extern "C" REX_FUNC(sub_82100738) {
+  const PPCContext entry = ctx;
+  const bool net = InNetSession(ctx, base);
+  const bool host = net && IsHost(ctx, base);
+  if (!host) {
+    ctx = entry;
+    __imp__sub_82100738(ctx, base);
+    return;
+  }
+  if (g_coop_on) KeepCoopMatchRules(ctx, base);
+  PublishCoopChoice(ctx, base);
+  const std::vector<CoopRow> rows = BuildCoopRows(true, CoopVarValue(), LD32(base, kMatchMaxPlayers));
+  const int row = CoopRowAtCursor(base, g_coop_on, static_cast<int>(rows.size()));
+  const float x = LDF32(base, kCursorX), y = LDF32(base, kCursorY);
+  const bool in_rows = g_coop_on ? (x <= kLobbyRowsRight && y >= kLobbyRowsTop) : row >= 0;
+  int step = 0;
+  bool select = false;
+  if (in_rows) {
+    select = ButtonPressed(ctx, base, kSelectMask);
+    if (row >= 0 && !select) step = ButtonPressed(ctx, base, 0x0202) ? -1 : ButtonPressed(ctx, base, 0x0101) ? 1 : 0;
+  }
+  if (!select && step == 0) {
+    ctx = entry;
+    __imp__sub_82100738(ctx, base);
+    if (g_coop_on || row >= 0) ST32(base, kLobbyHover, 0xFFFFFFFFu);  // no game row lit under ours
+    ctx = entry;
+    return;
+  }
+  if (row >= 0) {
+    const int dir = step != 0 ? step : 1;
+    switch (rows[row].action) {
+      case kActToggle:
+        g_coop_on = !g_coop_on;
+        if (g_coop_on) KeepCoopMatchRules(ctx, base);
+        break;
+      case kActMaxPlayers: {
+        const uint32_t n = LD32(base, kMatchMaxPlayers);
+        ST32(base, kMatchMaxPlayers, dir > 0 ? (n >= 4 ? 2 : n + 1) : (n <= 2 ? 4 : n - 1));
+        break;
+      }
+      case kActMission:
+        g_coop_mission = (g_coop_mission + dir + kCoopMissionCount) % kCoopMissionCount;
+        break;
+      case kActDifficulty:
+        g_coop_difficulty = (g_coop_difficulty + dir + kCoopDifficultyCount) % kCoopDifficultyCount;
+        break;
+      case kActRespawns:
+        g_coop_respawns = (g_coop_respawns + dir + kCoopRespawnCount) % kCoopRespawnCount;
+        break;
+      case kActPickups:
+        g_coop_separate_pickups = !g_coop_separate_pickups;
+        break;
+      case kActNone:
+        break;
+    }
+    if (rows[row].action != kActNone) PlaySelectSound(ctx, base);
+  }
+  ST32(base, kLobbyHover, 0xFFFFFFFFu);
+  ctx = entry;
+}
+
+namespace ge::coop {
+LobbyChoice ReadLobbyChoice(PPCContext& ctx, uint8_t* base) {
+  const PPCContext entry = ctx;
+  LobbyChoice c;
+  if (InNetSession(ctx, base)) {
+    uint32_t v;
+    if (IsHost(ctx, base)) {
+      v = CoopVarValue();
+    } else {
+      // What the lobby last showed here: by the stage start the host's number
+      // may be gone (seen: 0 there while the lobby said co-op).
+      bool ok = false;
+      const uint32_t read = ReadHostVar(ctx, base, ok);
+      v = ok && CoopVarOn(read) ? read : g_coop_seen;
+      g_coop_seen = 0;  // the next lobby reads it again
+    }
+    c.on = CoopVarOn(v);
+    c.mission = CoopVarMission(v);
+    c.stage = kCoopMissions[c.mission].stage;
+    c.difficulty = CoopVarDifficulty(v);
+    c.respawns = kCoopRespawns[CoopVarRespawns(v)].count;
+    c.shared_pickups = !CoopVarSeparatePickups(v);
+  }
+  ctx = entry;
+  return c;
+}
+}  // namespace ge::coop

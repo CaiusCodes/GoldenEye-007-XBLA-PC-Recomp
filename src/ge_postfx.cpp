@@ -219,6 +219,9 @@ uint64_t NativePicturesShown();  // ge_native_gpu.cpp: new pictures sent to the 
 bool NativeFrameRateOn();        // ge_native_gpu.cpp: Frame Rate above 60 now
 bool CenterDotVisible();  // ge_hooks.cpp: Show Crosshair is on and Bond is in control
 bool MenuCrosshairInWindow(float w, float h, float& x, float& y, float& unit_px);  // ge_hooks.cpp
+namespace coop {
+bool SpectateHint(std::string& title, std::string& line);  // ge_coop_spectate.cpp: who this PC watches
+}
 
 namespace {
 // "STARTING MATCH" across the middle of the screen while a multiplayer match
@@ -278,6 +281,28 @@ void DrawFps(float W, float H) {
   dl->AddText(font, size, pos, IM_COL32(236, 222, 180, 255), line);
 }
 
+// Online co-op spectating: who is watched and the buttons, near the bottom of
+// the picture, as the game's own messages sit.
+void DrawSpectate(float W, float H) {
+  std::string title, line;
+  if (!ge::coop::SpectateHint(title, line)) return;
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  ImFont* font = g_overlay_font ? g_overlay_font : ImGui::GetFont();
+  const float big_size = std::max(16.0f, H * 0.032f), small_size = std::max(12.0f, H * 0.021f);
+  const ImVec2 ts = font->CalcTextSizeA(big_size, FLT_MAX, 0.0f, title.c_str());
+  const ImVec2 ls = font->CalcTextSizeA(small_size, FLT_MAX, 0.0f, line.c_str());
+  const float pad = small_size * 0.6f;
+  const float y1 = H * 0.955f, y0 = y1 - ts.y - ls.y - pad * 2.5f;
+  const float half = std::max(ts.x, ls.x) * 0.5f + pad * 2.0f;
+  dl->AddRectFilled(ImVec2(W * 0.5f - half, y0), ImVec2(W * 0.5f + half, y1), IM_COL32(0, 0, 0, 150), pad);
+  const float shadow = std::max(1.0f, big_size * 0.06f);
+  const ImVec2 tp((W - ts.x) * 0.5f, y0 + pad);
+  dl->AddText(font, big_size, ImVec2(tp.x + shadow, tp.y + shadow), IM_COL32(0, 0, 0, 200), title.c_str());
+  dl->AddText(font, big_size, tp, IM_COL32(236, 222, 180, 255), title.c_str());
+  dl->AddText(font, small_size, ImVec2((W - ls.x) * 0.5f, tp.y + ts.y + pad * 0.5f), IM_COL32(220, 220, 220, 235),
+              line.c_str());
+}
+
 // Show Crosshair: a small white dot at the centre of the picture, with a faint
 // dark edge so it shows on snow and sky. Shots go there when not aiming only
 // while the gun is not swaying: with Weapon Sway on (ge_gun_sway), turning
@@ -298,6 +323,7 @@ void BackdropBars::OnDraw(ImGuiIO& io) {
   DrawMatchStarting(W, H);
   DrawFps(W, H);
   DrawCenterDot(W, H);
+  DrawSpectate(W, H);
   const float window = W / H;
   // Where the presenter shows the front end's picture (16:9, or the
   // present_aspect_x/y override), centred with bars on the long side.

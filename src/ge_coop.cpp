@@ -1,0 +1,2214 @@
+// ge_coop.cpp
+//
+// Co-op campaign spike (test-only, branch coop-spike): start a solo mission
+// with more than one Bond on one PC, and find out what in the game breaks.
+//
+// How the game picks its players: the stage start (sub_820AE118, N64 boss.c)
+// works out a player count and hands it to sub_820CB848 (N64
+// init_player_data_ptrs_construct_viewports), which makes the player structs
+// (table 0x82F1FA98[4]) and their viewports. In a solo mission the count is 1,
+// unless the debug word at 0x82F1F104 (never written by the game) holds a
+// count: then that is used, with the solo setup, objectives and briefing.
+// ge_coop_players writes it.
+//
+// The game's player count (sub_820C9AF0, N64 getPlayerCount) is read at 130
+// places. In some it is a loop bound (tick, draw and sound each player), in
+// others "more than one player" means "multiplayer rules" (weapon sets in
+// place of the solo weapons, no dual wield, respawns, scores, the MP end of
+// game). With ge_coop_rules on, the places that compare it with 1 are told 1
+// in a co-op mission (solo rules), the others get the real count. Each place
+// is logged the first time it asks (GECOOP lines) so the spike can see which
+// matter. ge_coop_real_sites / ge_coop_solo_sites move places between the two
+// lists without a rebuild.
+
+#include <algorithm>
+#include <cstdint>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "ge_coop.h"
+#include "ge_init.h"  // PPCRegister/PPCContext + generated function decls
+#include <rex/cvar.h>
+#include <rex/logging/api.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/xmemory.h>
+
+REXCVAR_DEFINE_INT32(ge_coop_players, 1, "Debug",
+                     "Test-only co-op spike: Bonds in a solo mission (1 = normal game)")
+    .range(1, 4);
+REXCVAR_DEFINE_BOOL(ge_coop_rules, true, "Debug",
+                    "Test-only co-op spike: places that compare the player count with 1 see 1 (solo rules)");
+REXCVAR_DEFINE_BOOL(ge_coop_lobby_characters, true, "Debug",
+                    "Online co-op: each Bond looks like the character its player picked on the lobby's player "
+                    "card (Bond wears the mission's costume); off: every Bond wears the mission's costume");
+REXCVAR_DEFINE_STRING(ge_coop_real_sites, "", "Debug",
+                      "Test-only co-op spike: call sites (hex return addresses) that get the real player count");
+REXCVAR_DEFINE_STRING(ge_coop_solo_sites, "", "Debug",
+                      "Test-only co-op spike: call sites (hex return addresses) that see 1 player");
+REXCVAR_DEFINE_INT32(ge_coop_net_stage, 0, "Debug",
+                     "Test-only co-op network spike: a System Link match loads this stage (33 = Dam) with solo rules")
+    .range(0, 60);
+REXCVAR_DEFINE_INT32(ge_coop_test_difficulty, -1, "Debug",
+                     "Co-op online, tests only: the difficulty (0-3) of a mission started by ge_coop_net_stage")
+    .range(-1, 3);
+REXCVAR_DEFINE_BOOL(ge_coop_net_spawns, true, "Debug",
+                    "Test-only co-op network spike: add nearby pads as extra spawn points when a solo mission has one");
+REXCVAR_DEFINE_BOOL(ge_coop_guard_once, true, "Debug",
+                    "Co-op online: tick each guard once per frame (on the local Bond's pass)");
+REXCVAR_DEFINE_BOOL(ge_coop_guard_targets, true, "Debug",
+                    "Co-op online: on the host, each guard thinks with the nearest Bond as the player");
+REXCVAR_DEFINE_INT32(ge_coop_test_target, -1, "Debug",
+                     "Co-op online, tests only: every guard on the host targets this player (-1: the nearest Bond)")
+    .range(-1, 3);
+REXCVAR_DEFINE_BOOL(ge_coop_count_ticks, false, "Debug",
+                    "Test-only co-op spike: log how often guards and objects are ticked per frame");
+REXCVAR_DEFINE_BOOL(ge_coop_skip_intro, false, "Debug",
+                    "Co-op online: start a mission in first person, without its intro (local co-op always does)");
+REXCVAR_DEFINE_BOOL(ge_coop_test_end_complete, false, "Debug",
+                    "Co-op online, tests only: the level's end counts as a completed mission");
+REXCVAR_DEFINE_INT32(ge_coop_layout, 2, "Debug",
+                     "Test-only co-op spike: screen layout in a co-op mission (MP menu value: 1/2 two views, 0/4 four)")
+    .range(0, 4);
+
+namespace ge::coop {
+bool g_net = false;  // online co-op: a System Link match running a solo mission
+}  // namespace ge::coop
+
+namespace {
+
+inline uint32_t LD32(uint8_t* b, uint32_t ga) {
+  uint32_t v;
+  std::memcpy(&v, b + ga, 4);
+  return __builtin_bswap32(v);
+}
+
+std::map<uint32_t, int> g_guard_target;  // online host: guard chr -> the player index it targets
+// Inside a guard's AI or gunfire (AsTarget), on any PC.
+int g_guard_code = 0;
+// Client: inside a guard's gunfire shown for the host (its shots do no damage
+// here, and its hits on other guards are not sent).
+int g_shown_fire = 0;
+inline void ST32(uint8_t* b, uint32_t ga, uint32_t val) {
+  const uint32_t v = __builtin_bswap32(val);
+  std::memcpy(b + ga, &v, 4);
+}
+
+constexpr uint32_t kStageNum = 0x82423E00;       // current stage (90 = title / menus)
+constexpr uint32_t kSelectedDifficulty = 0x82F1E724;  // 0 Agent .. 3 007 (AI test getter sub_8209F598)
+constexpr uint32_t kGameMode = 0x8272B36C;       // 2 = multiplayer
+constexpr uint32_t kDebugPlayerCount = 0x82F1F104;  // read only by the stage start
+constexpr uint32_t kPlayerTable = 0x82F1FA98;    // player struct pointers [4]
+constexpr uint32_t kNetGameActive = 0x8307C894;  // sub_82160588: a network match is on
+
+// Call sites (the return address of the bl) that compare the count with 1.
+constexpr uint32_t kRuleSites[] = {
+    0x8209F764, 0x8209FA20, 0x820A1E28, 0x820A2788, 0x820A4CF4, 0x820A6704,
+    0x820A6964, 0x820A6A5C, 0x820A6FB4, 0x820A75C4, 0x820A86D0, 0x820AB528,
+    0x820AB68C, 0x820AB7AC, 0x820AB97C, 0x820ABF9C, 0x820ABFB8, 0x820AC020,
+    0x820AC28C, 0x820AC2A8, 0x820ACD6C, 0x820ADE9C, 0x820AFC5C, 0x820B0838,
+    0x820B08F8, 0x820B3ED8, 0x820B4168, 0x820B42C8, 0x820B4340, 0x820B43C4,
+    0x820B4ECC, 0x820B5AC4, 0x820B5C40, 0x820B5E14, 0x820B5F1C, 0x820B6398,
+    0x820B9E20, 0x820B9E9C, 0x820BA958, 0x820BB9F8, 0x820BBAA0, 0x820BBB0C,
+    0x820BDE2C, 0x820BDE4C, 0x820BEDBC, 0x820BEE30, 0x820BEEA0, 0x820BEEE4,
+    0x820BF004, 0x820BF514, 0x820BF628, 0x820BFA64, 0x820BFAAC, 0x820BFC3C,
+    0x820C0638, 0x820C0850, 0x820C0D9C, 0x820C13F0, 0x820C1474, 0x820C2408,
+    0x820CBA00, 0x820CBD78, 0x820CE3F0, 0x820CF730, 0x820D0B88, 0x820D14B8,
+    0x820D1A84, 0x820D250C, 0x820D2A78, 0x820D2EB8, 0x820DBF80, 0x820DC09C,
+    0x820E19D8, 0x820E21D4, 0x820E9180, 0x8211323C, 0x82117CAC, 0x82121F9C,
+    0x82128704, 0x82129328, 0x82137DCC, 0x821380B4, 0x82139A48, 0x8213E87C,
+};
+
+bool g_coop_active = false;  // this stage was started as a co-op solo mission (or network spike)
+std::mutex g_site_mutex;
+std::set<uint32_t> g_sites_seen;
+std::string g_real_text, g_solo_text;
+std::set<uint32_t> g_real_extra, g_solo_extra;
+
+void ParseSites(const std::string& text, std::set<uint32_t>& out) {
+  out.clear();
+  size_t i = 0;
+  while (i < text.size()) {
+    size_t j = text.find_first_of(", ;", i);
+    if (j == std::string::npos) j = text.size();
+    if (j > i) {
+      unsigned v = 0;
+      if (std::sscanf(text.substr(i, j - i).c_str(), "%x", &v) == 1) out.insert(v);
+    }
+    i = j + 1;
+  }
+}
+
+// Every Bond in the stage is dead or dying (player+480).
+bool g_mission_ended = false;  // online co-op: the host has ended this stage's match
+
+bool AllBondsDown(uint8_t* base) {
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t p = LD32(base, 0x82F1FA98 + 4 * i);
+    if (p != 0 && LD32(base, p + 480) == 0) return false;
+  }
+  return true;
+}
+
+bool IsRuleSite(uint32_t lr) {
+  return std::binary_search(std::begin(kRuleSites), std::end(kRuleSites), lr);
+}
+
+}  // namespace
+
+static void DebriefReset();  // the co-op mission's debrief, below
+static void IntroReset();    // the co-op mission's intro, below
+static void IntroFrame(uint8_t* base);
+static void IntroKeepCameras(uint8_t* base);
+
+// Stage start: ask for the co-op count before the players are made.
+extern "C" REX_FUNC(sub_820AE118) {
+  const int want = REXCVAR_GET(ge_coop_players);
+  const uint32_t stage_in = LD32(base, kStageNum);
+  const bool solo = LD32(base, kGameMode) != 2;
+  const bool coop = want > 1 && stage_in != 90 && solo;
+  // Online co-op: a System Link match whose host chose Co-op Missions in the
+  // lobby loads that mission with solo rules (ge_coop_net_stage: any match,
+  // for tests).
+  const int net_stage = REXCVAR_GET(ge_coop_net_stage);
+  const bool net_game = !solo && stage_in != 90 && LD32(base, kNetGameActive) != 0;
+  ge::coop::LobbyChoice lobby;
+  if (net_game) lobby = ge::coop::ReadLobbyChoice(ctx, base);
+  const bool net = net_game && (net_stage > 0 || lobby.on);
+  if (net) ST32(base, kStageNum, net_stage > 0 ? uint32_t(net_stage) : lobby.stage);
+  // The mission's difficulty (g_SelectedDifficulty: the AI's difficulty tests,
+  // the setup's per-difficulty objects and objectives, the guards' accuracy
+  // and damage). A match leaves it as it was; put that back after co-op.
+  static int32_t saved_difficulty = -2;  // -2: nothing saved
+  const int test_difficulty = REXCVAR_GET(ge_coop_test_difficulty);
+  if (net && (net_stage <= 0 || test_difficulty >= 0)) {
+    if (saved_difficulty == -2) saved_difficulty = int32_t(LD32(base, kSelectedDifficulty));
+    ST32(base, kSelectedDifficulty, uint32_t(net_stage > 0 ? test_difficulty : lobby.difficulty));
+  } else if (!net && saved_difficulty != -2) {
+    ST32(base, kSelectedDifficulty, uint32_t(saved_difficulty));
+    saved_difficulty = -2;
+  }
+  if (net_game)
+    REXKRNL_INFO("GECOOP lobby choice: co-op {}, mission {} (stage {}), difficulty {}", lobby.on ? "on" : "off",
+                 lobby.mission, lobby.stage, lobby.difficulty);
+  const uint32_t stage = LD32(base, kStageNum);
+  ST32(base, kDebugPlayerCount, coop ? uint32_t(want) : 0u);
+  ge::coop::RulesStageStart(base, net, lobby);
+  ge::coop::SpectateStageStart();
+  // The whole stage load (setup, objects, guards) runs inside this call.
+  g_coop_active = coop || net;
+  g_mission_ended = false;
+  if (net) {
+    DebriefReset();  // one left over from a match that never reached it
+    IntroReset();
+  }
+  ge::coop::g_net = net;
+  if (coop || net) {
+    std::lock_guard lock(g_site_mutex);
+    g_sites_seen.clear();
+    REXKRNL_INFO("GECOOP stage {} start (asked for {}): {}", stage, stage_in,
+                 net ? "network match with solo rules" : "local co-op");
+  }
+  __imp__sub_820AE118(ctx, base);
+  int made = 0;
+  for (uint32_t i = 0; i < 4; ++i) made += LD32(base, kPlayerTable + 4 * i) != 0;
+  g_coop_active = (coop || net) && made > 1;
+  if (coop || net)
+    REXKRNL_INFO("GECOOP stage {} loaded: {} players, co-op {}", stage, made, g_coop_active ? "on" : "off");
+  g_guard_target.clear();
+  if (net) {  // doors: how many the session's door table (64 at most) keeps in step
+    std::set<int32_t> ids;
+    uint32_t doors = 0, prop;
+    {
+      ge::coop::GuestFrame call(ctx);
+      sub_820CCA38(ctx, base);  // every prop
+      prop = ctx.r3.u32;
+    }
+    uint32_t mortal = 0;
+    for (int n = 0; prop != 0 && n < 8000; ++n, prop = LD32(base, prop + 40)) {
+      if (base[prop] == 1 && LD32(base, prop + 8) != 0) {  // object: can it be damaged (sub_820DAE70)
+        const uint32_t next = LD32(base, prop + 40);
+        ge::coop::GuestFrame call(ctx);
+        ctx.r3.u64 = LD32(base, prop + 8);
+        sub_820DAE70(ctx, base);
+        mortal += ctx.r3.u32 != 0;
+        (void)next;
+      }
+      if (base[prop] != 2) continue;
+      ++doors;
+      ids.insert(int32_t(LD32(base, prop + 56)));
+    }
+    REXKRNL_INFO("GECOOP stage {} doors: {} ({} ids), {} in the network door table; objects that can be damaged: "
+                 "{}, {} in the network damage table",
+                 stage, doors, ids.size(), LD32(base, 0x830796A8 + 256), mortal, LD32(base, 0x83087900));
+  }
+  ge::coop::NetStageStart(base);
+}
+
+// Online co-op's mission end. The host ends the match as its match handler
+// (sub_82180628) does at a network match's end: match state 8 (sub_8217F0D0,
+// which the session sends to the other PCs; their handler sub_82180188 then
+// ends theirs) and the match's end (sub_82139AD8; the level tick's own time
+// and kill limits are off in a network match). Every PC then shows Game Over
+// and leaves for the lobby together. Once per stage (g_mission_ended).
+static void EndCoopMission(PPCContext& ctx, uint8_t* base, const char* why, int result) {
+  if (g_mission_ended || !ge::coop::NetIsHost()) return;
+  g_mission_ended = true;
+  ge::coop::NetHostMissionResult(result);  // 1 complete, 2 failed: the end screen's title on every PC
+  REXKRNL_INFO("GECOOP mission over ({}): the host ends the match for every PC", why);
+  ge::coop::GuestFrame call(ctx);
+  ctx.r3.u64 = 8;
+  sub_8217F0D0(ctx, base);
+  ctx.r3.u64 = 0;
+  sub_82139AD8(ctx, base);
+}
+
+// The host's "is the match over?" (sub_8217FF98, from its match handler
+// sub_82180628 in the playing state): the match's game length (a time limit,
+// table 0x8272B8B8 by option 0x8272B420, real time since the match began; or
+// a kill limit) or a forced end (byte 0x830878F4). A co-op mission ends by its
+// own rules only (EndCoopMission): with the match's default game length of
+// 10 minutes every co-op mission ended after 10 minutes on every PC (Game
+// Over, tested 2026-12-20 on Dam). A forced end still ends it.
+extern "C" REX_FUNC(sub_8217FF98) {
+  if (ge::coop::g_net && base[0x830878F4u] == 0) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_8217FF98(ctx, base);
+}
+
+// Failed: every Bond has been down for 3 s.
+static void MissionEndFrame(PPCContext& ctx, uint8_t* base) {
+  static uint32_t down_since = 0;
+  // A client whose host has gone: end the match here as a client does at the
+  // host's end (sub_82180188: own state 8, then the end), so its player gets
+  // the end screen and START back to the menus instead of a mission whose
+  // guards no longer move.
+  if (!g_mission_ended && ge::coop::NetClientHostLost(base)) {
+    g_mission_ended = true;
+    ge::coop::GuestFrame call(ctx);
+    ctx.r3.u64 = 8;
+    sub_8217F0D0(ctx, base);
+    ctx.r3.u64 = 0;
+    sub_82139AD8(ctx, base);
+    return;
+  }
+  if (!ge::coop::NetIsHost() || g_mission_ended) return;
+  // A client's game asked for the level's end (its Bond's exit): the host's
+  // objectives decide the result, as the host's own call does.
+  if (const int by = ge::coop::NetLevelLeftBy(); by >= 0) {
+    bool complete;
+    {
+      ge::coop::GuestFrame call(ctx);
+      sub_820CC338(ctx, base);  // every objective of this difficulty complete
+      complete = ctx.r3.u32 != 0 || REXCVAR_GET(ge_coop_test_end_complete);
+    }
+    REXKRNL_INFO("GECOOP player {} ended the level on its PC", by);
+    EndCoopMission(ctx, base, complete ? "mission complete" : "level left with objectives not complete",
+                   complete ? 1 : 2);
+    return;
+  }
+  const uint32_t frame = LD32(base, 0x82F1E71Cu);
+  if (!AllBondsDown(base)) {
+    down_since = 0;
+    return;
+  }
+  if (down_since == 0 || down_since > frame) down_since = frame;
+  if (frame - down_since >= 180) EndCoopMission(ctx, base, "every Bond is down", 2);
+}
+
+// The co-op mission's debrief. A solo mission ends on the debrief: menu 13,
+// the report (the mission's status, each objective's), then menu 14, the
+// statistics (time, best time, accuracy, a new cheat). Its end also records
+// the mission in the player's save (sub_82108D50, from the mission's end
+// sub_820AE4D0: the time as the best for that difficulty, the easier ones
+// marked done, the stage's cheat when its target time is beaten; the next
+// mission and difficulty unlock from those times). A System Link match ends
+// on its score screen instead, and START there leaves the level
+// (sub_820AE4C0); at menu 12's exit (the menu loop sub_82107970, the level
+// no longer running) a match asks for the menu it was started from
+// (0x8272B398, the lobby) and flags the lobby's state (byte 0x8272B3BC), where
+// a solo game asks for menu 13. Online co-op ends as a solo mission does, on
+// every PC and for every player: once the match is over and the result known
+// (the score screen up), the PC leaves the level itself; at menu 12's exit
+// the game mode is solo for the debrief, the menus' mission row and
+// difficulty (0x8272B374/78) are the mission's, a completed mission is
+// recorded in this PC's save (its own level timer, which every PC counts
+// from the same start), and the debrief's way on (NEXT to the next mission's
+// briefing, menu 11) goes back to the lobby as the match's exit does. A
+// client shows the host's objective statuses (kept at the end). A client
+// whose host is gone (result 3) keeps the score screen: there is no lobby.
+REXCVAR_DEFINE_BOOL(ge_coop_debrief, true, "Debug",
+                    "Co-op online: a mission's end shows the solo debrief and records the mission in the save");
+namespace {
+constexpr uint32_t kMenuCurrent = 0x8272B35Cu, kMenuRequested = 0x8272B360u;
+constexpr uint32_t kMenuMission = 0x8272B374u, kMenuDifficulty = 0x8272B378u;
+constexpr uint32_t kLobbyReturnMenu = 0x8272B398u, kLobbyState = 0x8272B3BCu;
+constexpr uint32_t kLevelRunning = 0x83063790u;   // sub_8213D730
+constexpr uint32_t kMissionTable = 0x8272B570u;   // 28-byte rows: +8 stage, +20 the save's stage index
+constexpr uint32_t kMatchStateAddr = 0x830878DCu;  // 11: the match is over (score screen)
+constexpr uint32_t kObjectiveLast = 0x82424BB8u;   // objectives - 1
+constexpr uint32_t kLeaveAfterFrames = 60;          // the end's fade has finished by then
+struct Debrief {
+  int state = 0;  // 0 none, 1 the match is over (leaving the level), 2 the debrief is up, 3 leaving it
+  int result = 0;
+  uint32_t stage = 0;
+  int difficulty = 0;
+  int status_count = 0;
+  int status[10] = {};
+  uint32_t frames = 0;
+  bool entry0_saved = false;  // a client: player 0's statistics, replaced by its own Bond's for the debrief
+  uint8_t entry0[112] = {};
+};
+Debrief g_debrief;
+constexpr uint32_t kPlayerData = 0x82F1FAB0u;  // the players' statistics, 112 bytes each (N64 player data)
+
+int MissionRow(uint8_t* base, uint32_t stage) {
+  for (int row = 0; row < 40; ++row)
+    if (LD32(base, kMissionTable + 28u * uint32_t(row) + 8u) == stage) return row;
+  return -1;
+}
+}  // namespace
+
+static void DebriefReset() { g_debrief = {}; }
+
+static void DebriefFrame(PPCContext& ctx, uint8_t* base) {
+  const int result = ge::coop::NetMissionResult();
+  if (!REXCVAR_GET(ge_coop_debrief) || (result != 1 && result != 2) || LD32(base, kMatchStateAddr) != 11) return;
+  if (g_debrief.state == 0) {
+    g_debrief = {};
+    g_debrief.state = 1;
+    g_debrief.result = result;
+    g_debrief.stage = LD32(base, kStageNum);
+    g_debrief.difficulty = int32_t(LD32(base, kSelectedDifficulty));
+    const int count = std::min(int32_t(LD32(base, kObjectiveLast)) + 1, 10);
+    for (int i = 0; i < count; ++i) {
+      ge::coop::GuestFrame call(ctx);
+      ctx.r3.s64 = i;
+      sub_820CC0D0(ctx, base);  // a client: the host's status
+      g_debrief.status[i] = ctx.r3.s32;
+    }
+    g_debrief.status_count = std::max(count, 0);
+    REXKRNL_INFO("GECOOP debrief: mission {} (stage {}, difficulty {}), {} objectives, time {} frames",
+                 result == 1 ? "complete" : "failed", g_debrief.stage, g_debrief.difficulty, g_debrief.status_count,
+                 LD32(base, 0x82F1F41Cu));
+  }
+  if (g_debrief.state == 1 && ++g_debrief.frames == kLeaveAfterFrames) {
+    // The statistics page shows player 0's. A client's Bond is another: its
+    // shots are counted on its own PC, its hits and kills on guards on the
+    // host (which applies them), sent at the end (words 1-12: hits by body
+    // part, kills, kills of each player). Put that together in player 0's
+    // place for the debrief.
+    int me = -1;
+    for (int i = 0; i < 4 && me < 0; ++i) {
+      const uint32_t p = LD32(base, kPlayerTable + 4u * uint32_t(i));
+      if (p != 0 && int32_t(LD32(base, p + 8528u)) >= 0) me = i;
+    }
+    if (me > 0) {
+      uint8_t mine[112];
+      std::memcpy(mine, base + kPlayerData + 112u * uint32_t(me), sizeof(mine));
+      const uint8_t* host = ge::coop::NetHostStats(me);
+      if (host != nullptr) std::memcpy(mine + 4, host + 4, 12 * 4);
+      std::memcpy(g_debrief.entry0, base + kPlayerData, sizeof(g_debrief.entry0));
+      std::memcpy(base + kPlayerData, mine, sizeof(mine));
+      g_debrief.entry0_saved = true;
+      REXKRNL_INFO("GECOOP debrief: player {}'s statistics shown ({} shots, kills {}){}", me, LD32(base, kPlayerData),
+                   LD32(base, kPlayerData + 28u), host != nullptr ? "" : "; the host's count of its hits never came");
+    }
+    REXKRNL_INFO("GECOOP debrief: leaving the level for the debrief");
+    ge::coop::GuestFrame call(ctx);
+    sub_820AE4C0(ctx, base);  // as START on the score screen
+  }
+}
+
+// The menu loop (every frame, in the menus and in a level: menu 12).
+extern "C" REX_FUNC(sub_82107970) {
+  if (g_debrief.state == 1 && LD32(base, kMenuCurrent) == 12 && LD32(base, kLevelRunning) == 0) {
+    g_debrief.state = 2;
+    const int row = MissionRow(base, g_debrief.stage);
+    ST32(base, kGameMode, 1);
+    ST32(base, kMenuMission, uint32_t(row));
+    ST32(base, kMenuDifficulty, uint32_t(g_debrief.difficulty));
+    REXKRNL_INFO("GECOOP debrief: menu 12's exit as a solo game's (mission row {}, difficulty {}, back to menu {})",
+                 row, g_debrief.difficulty, int32_t(LD32(base, kLobbyReturnMenu)));
+    if (g_debrief.result == 1 && row >= 0) {
+      ge::coop::GuestFrame call(ctx);
+      sub_82108D50(ctx, base);  // record it in this PC's save, as a solo mission's end does
+      REXKRNL_INFO("GECOOP debrief: mission recorded in this PC's save");
+    }
+  }
+  // Leaving the debrief: the game mode goes back to a match's as the lobby is
+  // entered (its menu changes at the loop's start: the request becomes the
+  // next menu after the fade, menu 24); the debrief's own pages and their exit
+  // read a solo game's data (with the match's mode the game crashed there).
+  if (g_debrief.state == 3) {
+    const int32_t lobby = int32_t(LD32(base, kLobbyReturnMenu)) > 0 ? int32_t(LD32(base, kLobbyReturnMenu)) : 31;
+    if (int32_t(LD32(base, 0x8272B364u)) == lobby || int32_t(LD32(base, kMenuCurrent)) == lobby) {
+      ST32(base, kGameMode, 2);
+      ST32(base, kMenuMission, 0xFFFFFFFFu);
+      ST32(base, kMenuDifficulty, 0xFFFFFFFFu);
+      base[kLobbyState] = 1;
+      if (g_debrief.entry0_saved) std::memcpy(base + kPlayerData, g_debrief.entry0, sizeof(g_debrief.entry0));
+      REXKRNL_INFO("GECOOP debrief: back to the lobby (menu {})", lobby);
+      g_debrief = {};
+    }
+  }
+  // The debrief's "Mission status" checks every objective of the level's
+  // difficulty (sub_820CC338, g_SelectedDifficulty), which the menus' stage
+  // start put back to what it was before the match: the mission's while the
+  // debrief is up (as after a solo mission, it stays so in the menus).
+  if (g_debrief.state == 2) ST32(base, kSelectedDifficulty, uint32_t(g_debrief.difficulty));
+  __imp__sub_82107970(ctx, base);
+  if (g_debrief.state != 2) return;
+  // The debrief's way on (NEXT on its last page: the next mission's briefing,
+  // asked for at 0x8272B360, after a fade, or at once at 0x8272B364): back to
+  // the lobby, as the match's own exit.
+  constexpr uint32_t kMenuNext = 0x8272B364u;
+  const int32_t menu = int32_t(LD32(base, kMenuCurrent));
+  const int32_t requested = int32_t(LD32(base, kMenuRequested));
+  const int32_t next = int32_t(LD32(base, kMenuNext));
+  {
+    static int32_t last[3] = {-9, -9, -9};
+    if (last[0] != menu || last[1] != requested || last[2] != next) {
+      REXKRNL_INFO("GECOOP debrief: menu {} requested {} next {}", menu, requested, next);
+      last[0] = menu, last[1] = requested, last[2] = next;
+    }
+  }
+  if (menu == 13 || menu == 14) g_debrief.frames = 0x10000u;  // the debrief is up
+  if (g_debrief.frames != 0x10000u) return;
+  const int32_t lobby = int32_t(LD32(base, kLobbyReturnMenu)) > 0 ? int32_t(LD32(base, kLobbyReturnMenu)) : 31;
+  const auto onward = [&](int32_t m) { return m >= 0 && m != 13 && m != 14 && m != lobby; };
+  const bool asked = onward(requested) || (onward(next) && next != menu) || onward(menu);
+  if (!asked) return;
+  // Through the request (after the fade), as the match's own exit asks for
+  // the lobby; the next mission's briefing is cancelled.
+  if (onward(next) && next != menu) ST32(base, kMenuNext, 0xFFFFFFFFu);
+  ST32(base, kMenuRequested, uint32_t(lobby));
+  REXKRNL_INFO("GECOOP debrief: done (menu {}, requested {}, next {}), asking for the lobby menu {}", menu,
+               requested, next, lobby);
+  g_debrief.state = 3;
+}
+
+// The mission's own end (sub_820AE4D0, the boss's return to the title: the AI's
+// EndLevel command, an exit's fade): it marks a completed mission and asks for
+// stage 90 on this PC alone. Online co-op ends the match for every PC instead,
+// from the host, which runs the level's scripts; a client's own call is not
+// the mission's end. Test: ge_coop_test_end_level on a PC calls it there.
+extern "C" REX_FUNC(sub_820AE4D0) {
+  if (!ge::coop::g_net) {
+    __imp__sub_820AE4D0(ctx, base);
+    return;
+  }
+  bool complete;
+  {
+    ge::coop::GuestFrame call(ctx);
+    sub_820CC338(ctx, base);  // every objective of this difficulty complete
+    complete = ctx.r3.u32 != 0 || REXCVAR_GET(ge_coop_test_end_complete);
+  }
+  if (!ge::coop::NetIsHost()) {
+    static uint32_t logged_frame = 0;
+    if (LD32(base, 0x82F1E71Cu) - logged_frame > 60) {
+      logged_frame = LD32(base, 0x82F1E71Cu);
+      REXKRNL_INFO("GECOOP the level's end asked on a client (objectives here {}): sent to the host",
+                   complete ? "complete" : "not complete");
+    }
+    ge::coop::NetClientLevelEnd();
+    return;
+  }
+  EndCoopMission(ctx, base, complete ? "mission complete" : "level left with objectives not complete", complete ? 1 : 2);
+}
+
+// Doors. A network match keeps its doors in step itself: a player's use of a
+// door (sub_820DF1B8) goes to the session's door table (0x830796A8: up to 64
+// door ids, prop+56, linked doors sharing one; filled at the stage's start by
+// sub_8215CBA0), whose state every PC applies each frame (sub_8215D2F8), the
+// host's own doors too. A door that a guard (sub_821258F0) or the level's
+// script (the AI's door commands) opens with doorActivate (sub_820DE8C0)
+// changed on the host alone, and the table then closed it again. Online
+// co-op sends those through the table too, from the host, as a player's use
+// does (sub_8215CCB8: the table, 1 open / 0 close, the door id, the door's
+// open-away bit, sub_820D8650 of the door). A door not in the table opens here
+// only, as before.
+extern "C" REX_FUNC(sub_820DE8C0) {
+  constexpr uint32_t kDoorTable = 0x830796A8;
+  const uint32_t door = ctx.r3.u32;
+  const int32_t state = ctx.r4.s32;  // 1 opening, 2 closing
+  const uint32_t prop = door != 0 ? LD32(base, door + 16) : 0;
+  const int32_t id = prop != 0 ? int32_t(LD32(base, prop + 56)) : -1;
+  bool listed = false;
+  if (ge::coop::NetIsHost() && (state == 1 || state == 2) && id >= 0)
+    for (uint32_t i = 0; i < 64 && !listed; ++i) listed = int32_t(LD32(base, kDoorTable + 4 * i)) == id;
+  if (!listed) {
+    __imp__sub_820DE8C0(ctx, base);
+    return;
+  }
+  ge::coop::GuestFrame call(ctx);
+  ctx.r3.u64 = door;
+  sub_820D8650(ctx, base);
+  const uint32_t side = ctx.r3.u32;
+  ctx.r3.u64 = kDoorTable;
+  ctx.r4.u64 = state == 1 ? 1 : 0;
+  ctx.r5.s64 = id;
+  ctx.r6.u64 = (LD32(base, door + 8) >> 29) & 1;
+  ctx.r7.u64 = side;
+  sub_8215CCB8(ctx, base);
+}
+
+// Objectives (sub_820CC0D0, N64 objectiveGetStatus: 0 incomplete, 1 complete,
+// 2 failed). Online the host works them out with every Bond counting: a
+// mission item any Bond carries (sub_820C1630, bondinvHasPropInInv, reads the
+// current player's inventory), the key analyzer any Bond used (sub_820A4238),
+// plus the rooms, photographs and deposits the clients report (ge_coop_net).
+// The clients show the host's statuses (pause menu, mission end).
+namespace {
+bool g_obj_eval = false;  // the host is working out an objective's status
+}  // namespace
+
+extern "C" REX_FUNC(sub_820CC0D0) {
+  if (g_debrief.state == 2 && ctx.r3.s32 >= 0 && ctx.r3.s32 < g_debrief.status_count) {
+    ctx.r3.u64 = uint32_t(g_debrief.status[ctx.r3.s32]);  // the mission's end, the host's
+    return;
+  }
+  if (ge::coop::NetIsClient()) {
+    const int status = ge::coop::NetObjectiveStatus(ctx.r3.s32);
+    if (status >= 0) {
+      ctx.r3.u64 = uint32_t(status);
+      return;
+    }
+  }
+  const bool host = ge::coop::NetIsHost();
+  const bool was = g_obj_eval;
+  g_obj_eval = host;
+  __imp__sub_820CC0D0(ctx, base);
+  g_obj_eval = was;
+}
+
+// Also the level script's "has Bond collected this object" (AI command 86,
+// the call returning to 0x82133164), on every PC: any Bond counts.
+extern "C" REX_FUNC(sub_820C1630) {
+  const uint32_t prop = ctx.r3.u32;
+  const bool script = ge::coop::g_net && ctx.lr == 0x82133164u;
+  __imp__sub_820C1630(ctx, base);
+  if ((!g_obj_eval && !script) || ctx.r3.u32 != 0) return;
+  bool held = ge::coop::NetRemoteHolds(prop);
+  for (int i = 0; i < 4 && !held; ++i) {
+    const uint32_t player = LD32(base, 0x82F1FA98 + 4 * i);
+    if (player == 0) continue;
+    const uint32_t head = LD32(base, player + 4744);
+    uint32_t e = head;
+    for (int n = 0; e != 0 && n < 200 && !held; ++n) {
+      held = LD32(base, e) == 2 && LD32(base, e + 4) == prop;
+      e = LD32(base, e + 12);
+      if (e == head) break;
+    }
+  }
+  if (held) {
+    ctx.r3.u64 = 1;
+    static int logged = 0;
+    if (script && logged++ < 20)
+      REXKRNL_INFO("GECOOP script: object {:08X} counts as collected (another Bond has it)", prop);
+  }
+}
+
+extern "C" REX_FUNC(sub_820A4238) {
+  __imp__sub_820A4238(ctx, base);
+  if (!g_obj_eval || ctx.r3.u32 != 0) return;
+  bool used = ge::coop::NetRemoteKeyAnalyzer();
+  for (int i = 0; i < 4 && !used; ++i) {
+    const uint32_t player = LD32(base, 0x82F1FA98 + 4 * i);
+    used = player != 0 && LD32(base, player + 4376) != 0;
+  }
+  if (used) ctx.r3.u64 = 1;
+}
+
+// Object damage (sub_820E3598, N64 objApplyDamage: r3 obj, f1 damage, r5 where
+// it was hit, r6 weapon, r7 player). Online, objects outside the game's own
+// damage table are kept in step by ge_coop_net.
+extern "C" REX_FUNC(sub_820E3598) {
+  if (!ge::coop::g_net) {
+    __imp__sub_820E3598(ctx, base);
+    return;
+  }
+  const uint32_t obj = ctx.r3.u32;
+  const double damage = ctx.f1.f64;
+  const uint32_t pos_at = ctx.r5.u32;
+  const int32_t weapon = ctx.r6.s32, player = ctx.r7.s32;
+  uint8_t pos[12];
+  if (pos_at != 0) std::memcpy(pos, base + pos_at, 12);
+  __imp__sub_820E3598(ctx, base);
+  ge::coop::NetObjectDamaged(base, obj, damage, pos_at != 0 ? pos : nullptr, weapon, player);
+}
+
+// Animation frame lookup (sub_8211B010: r3 frame, r4 animation). Online on a
+// client a model reached it with no animation (Surface 2); find out from where.
+extern "C" REX_FUNC(sub_8211B010) {
+  if (ctx.r4.u32 == 0) {
+    static int logged = 0;
+    if (logged++ < 20)
+      REXKRNL_WARN("GECOOP no animation: sub_8211B010 frame {} called from {:08X} (r31 {:08X} r30 {:08X} r29 {:08X})",
+                   ctx.r3.s32, uint32_t(ctx.lr), ctx.r31.u32, ctx.r30.u32, ctx.r29.u32);
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_8211B010(ctx, base);
+}
+
+// The end screen. A network match's end (sub_82139AD8) shows each player's
+// rank ("Rank: 1st".."Rank: 4th", texts A011-A014), "GAME OVER" (A016) and
+// the scores over the game; a co-op mission's says whether the mission was
+// completed in their place. ge_coop_dump_text logs the game's texts.
+REXCVAR_DEFINE_STRING(ge_coop_dump_text, "", "Debug",
+                      "Co-op online, tests only: log the game's texts with these ids (hex first-last)");
+namespace ge {
+bool SetGameText(uint8_t* base, uint32_t id, const std::string& text);
+}
+namespace ge::coop {
+bool RemapEndText(uint8_t* base, uint32_t& id) {
+  if (id == 0xA022u) return RemapRespawnText(base, id);
+  if ((id < 0xA011u || id > 0xA014u) && id != 0xA016u) return false;
+  const int result = NetMissionResult();
+  if (result == 0) return false;
+  const bool title = id == 0xA016u;
+  // 1 complete, 2 failed, 3 host lost (a client's own end, NetClientHostLost).
+  const uint32_t mine = result == 3 ? 0xF0B4u + (title ? 1u : 0u)
+                                    : 0xF0B0u + (result == 1 ? 0u : 1u) + (title ? 2u : 0u);
+  // The title is centred: two leading spaces keep the longer one clear of the
+  // screen's "<" (it touched the M).
+  const char* text = result == 3   ? (title ? "  CONNECTION LOST" : "Host left")
+                     : result == 1 ? (title ? "  MISSION COMPLETE" : "Mission Complete")
+                                   : (title ? "MISSION FAILED" : "Mission Failed");
+  if (!ge::SetGameText(base, mine, text)) return false;
+  id = mine;
+  return true;
+}
+}  // namespace ge::coop
+
+static void DumpTexts(PPCContext& ctx, uint8_t* base) {
+  const std::string want = REXCVAR_GET(ge_coop_dump_text);
+  if (want.empty()) return;
+  REXCVAR_SET(ge_coop_dump_text, std::string());
+  unsigned first = 0, last = 0;
+  if (std::sscanf(want.c_str(), "%x-%x", &first, &last) != 2 || last < first || last - first > 0x800) return;
+  for (unsigned id = first; id <= last; ++id) {
+    uint32_t at;
+    {
+      ge::coop::GuestFrame call(ctx);
+      ctx.r3.u64 = id;
+      sub_82136AD8(ctx, base);
+      at = ctx.r3.u32;
+    }
+    if (at == 0) continue;
+    std::string text;
+    for (int i = 0; i < 80; ++i) {
+      const uint16_t c = uint16_t(base[at + 2 * i] << 8 | base[at + 2 * i + 1]);
+      if (c == 0) break;
+      text += c < 128 ? char(c) : '?';
+    }
+    if (!text.empty()) REXKRNL_INFO("GECOOP text {:04X}: {}", id, text);
+  }
+}
+
+// Level frame (sub_8209EC28: every player's tick and draw). Online co-op sends
+// and receives the guard updates once it has run.
+extern "C" REX_FUNC(sub_8209EC28) {
+  DumpTexts(ctx, base);
+  __imp__sub_8209EC28(ctx, base);
+  if (ge::coop::g_net) {
+    ge::coop::NetFrame(ctx, base);
+    IntroFrame(base);
+    ge::coop::RulesFrame(ctx, base);
+    MissionEndFrame(ctx, base);
+    DebriefFrame(ctx, base);
+    ge::coop::SpectateFrame(ctx, base);
+  }
+}
+
+// A chr near this one becomes its "preset" (sub_82126D20: r3 the chr, f1 how
+// near; returns 1 with chr+278 set). It looks through the chr slots and takes
+// any living chr in the box in the same or a neighbouring room. The level
+// scripts' allies ask it: Natalya in Jungle takes a chr near her for her
+// target, and the AI's chr-hits-chr command (in sub_82131968, from 0x821324FC)
+// shoots the preset with her gun. A solo Bond has no chr in the slots, but a
+// match's players do (chrnum 5042 on), so in co-op Natalya took the nearest
+// Bond for her target and shot him dead at the mission's start (each hit a
+// full health bar), then went on shooting the body every few seconds (j saw
+// her gun flash nonstop, 2026-12-23). In a co-op mission the Bonds' chrs are
+// left out: shown as dead (action 5) to this search, put back after.
+extern "C" REX_FUNC(sub_82126D20) {
+  if (!g_coop_active) {
+    __imp__sub_82126D20(ctx, base);
+    return;
+  }
+  uint32_t chrs[4] = {};
+  uint8_t actions[4] = {};
+  int n = 0;
+  for (uint32_t i = 0; i < 4; ++i) {
+    const uint32_t player = LD32(base, kPlayerTable + 4 * i);
+    const uint32_t prop = player ? LD32(base, player + 428) : 0;
+    const uint32_t chr = prop ? LD32(base, prop + 8) : 0;
+    if (chr == 0) continue;
+    chrs[n] = chr;
+    actions[n] = base[chr + 7];
+    base[chr + 7] = 5;  // ACT_DEAD: skipped
+    ++n;
+  }
+  __imp__sub_82126D20(ctx, base);
+  for (int k = 0; k < n; ++k) base[chrs[k] + 7] = actions[k];
+}
+
+// The game's damage function for a chr (sub_82128FA8: chr, hit part, direction
+// vector, weapon, shooter-is-a-player). Online, a client's hit on a guard goes
+// to the host, which owns the guards; returning 0 here (as for a guard that
+// takes no damage) skips what the caller does after a hit that counts, such as
+// shooting the gun out of the guard's hand: the host does that. The impact
+// and blood, drawn before this call, still show at once.
+extern "C" REX_FUNC(sub_82128FA8) {
+  if (ge::coop::g_net) {
+    static int logged = 0;
+    if (logged < 40) {
+      ++logged;
+      const uint32_t prop = LD32(base, ctx.r3.u32 + 24);
+      REXKRNL_INFO("GECOOP damage: chr {:08X} prop {:08X} type {} part {} weapon {} player {} (from {:08X})", ctx.r3.u32,
+                   prop, prop ? base[prop] : 0, ctx.r4.s32, ctx.r6.s32, ctx.r7.s32, uint32_t(ctx.lr));
+    }
+  }
+  if (ge::coop::g_net && ge::coop::NetIsClient()) {
+    if (g_shown_fire > 0) {  // a host guard's shot shown here: the host did the damage
+      ctx.r3.u64 = 0;
+      return;
+    }
+    const uint32_t prop = LD32(base, ctx.r3.u32 + 24);  // chr->prop
+    if (prop != 0 && base[prop] == 3) {                 // a guard (a Bond's body is type 6)
+      ge::coop::NetClientHit(base, prop, ctx.r4.s32, ctx.r5.u32, ctx.r6.s32, ctx.r7.s32);
+      ctx.r3.u64 = 0;
+      return;
+    }
+  }
+  __imp__sub_82128FA8(ctx, base);
+}
+
+// A chr is removed (sub_8211DE90, r3 = its prop): a dead guard's body has
+// faded, or the level script removed the guard. The host tells the clients.
+extern "C" REX_FUNC(sub_8211DE90) {
+  const uint32_t prop = ctx.r3.u32;
+  if (ge::coop::g_net && prop != 0 && base[prop] == 3) ge::coop::NetHostRemoved(base, prop);
+  __imp__sub_8211DE90(ctx, base);
+}
+
+// A model is unlinked before it is freed (sub_820DC5F0, r3 the model: walks
+// its nodes from its file, +8). Online, a model already freed (+8 cleared:
+// something wrote over it) would crash the game there; skip it and say so.
+extern "C" REX_FUNC(sub_820DC5F0) {
+  if (ge::coop::g_net && (ctx.r3.u32 == 0 || LD32(base, ctx.r3.u32 + 8) == 0)) {
+    static int logged = 0;
+    if (logged++ < 20)
+      REXKRNL_WARN("GECOOP model {:08X} unlinked after it was freed (from {:08X}); skipped", ctx.r3.u32,
+                   uint32_t(ctx.lr));
+    return;
+  }
+  __imp__sub_820DC5F0(ctx, base);
+}
+
+// Guards made during play. chrAllocate (sub_82120E20: r3 the body's model
+// header, r4 position, f1 facing, r6 floor tile, r7 AI list; returns the new
+// chr's prop) makes every chr: the stage's own at its load, and later the
+// clones and reinforcements the guards' and vehicles' scripts spawn
+// (chrSpawnAtCoord sub_821272D0). The host numbers the later ones; a client
+// makes its own copy of each when the host's updates name one it lacks.
+extern "C" REX_FUNC(sub_82120E20) {
+  __imp__sub_82120E20(ctx, base);
+  if (ge::coop::g_net && ctx.r3.u32 != 0) ge::coop::NetChrAllocated(base, ctx.r3.u32);
+}
+
+// chrSpawnAtCoord (sub_821272D0, called by chrSpawnAtPad sub_821273E8 and
+// chrSpawnAtChr sub_82127498: the scripts' spawn and clone commands). The
+// level's own scripts run on every PC, so a client's script spawned guards of
+// its own beside its copies of the host's (Surface 2). Online only the host
+// spawns; on a client the spawn fails (0), and its copies come from the host.
+extern "C" REX_FUNC(sub_821272D0) {
+  if (ge::coop::g_net && ge::coop::NetIsClient()) {
+    static int logged = 0;
+    if (logged++ < 20) REXKRNL_INFO("GECOOP client: a script's guard spawn (body {}) left to the host", ctx.r3.s32);
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_821272D0(ctx, base);
+}
+
+// What happens to a guard's guns, hat and carried items. On the host each is
+// recorded for the clients (ge_coop_net.cpp replays the same call on their
+// copy of the guard); calls made inside another of these (a drop that drops
+// several things) are part of the outer one.
+namespace {
+int g_event_depth = 0;
+struct EventDepth {
+  EventDepth() { ++g_event_depth; }
+  ~EventDepth() { --g_event_depth; }
+};
+bool RecordGuardEvent(uint8_t* base, uint32_t chr) {
+  if (g_event_depth != 0 || chr == 0 || !ge::coop::NetIsHost()) return false;
+  const uint32_t prop = LD32(base, chr + 24);
+  return prop != 0 && base[prop] == 3;
+}
+}  // namespace
+
+// chrGiveWeapon (r3 chr, r4 model, r5 item, r6 flags; returns the gun's prop).
+extern "C" REX_FUNC(sub_820E2FF8) {
+  const uint32_t chr = ctx.r3.u32;
+  const int32_t model = ctx.r4.s32, item = ctx.r5.s32, flags = ctx.r6.s32;
+  const bool record = RecordGuardEvent(base, chr);
+  {
+    EventDepth depth;
+    __imp__sub_820E2FF8(ctx, base);
+  }
+  if (record && ctx.r3.u32 != 0) ge::coop::NetHostGuardEvent(base, chr, ge::coop::kEvGiveWeapon, model, item, flags);
+}
+
+// hatCreateForChr (r3 chr, r4 model, r5 flags).
+extern "C" REX_FUNC(sub_820E3EA0) {
+  const uint32_t chr = ctx.r3.u32;
+  const int32_t model = ctx.r4.s32, flags = ctx.r5.s32;
+  const bool record = RecordGuardEvent(base, chr);
+  {
+    EventDepth depth;
+    __imp__sub_820E3EA0(ctx, base);
+  }
+  if (record && ctx.r3.u32 != 0) ge::coop::NetHostGuardEvent(base, chr, ge::coop::kEvGiveHat, model, flags, 0);
+}
+
+// chrDropItems (r3 chr): a guard that dies or gives up drops what it carries
+// (its guns fall on its next tick: hidden flag 1).
+extern "C" REX_FUNC(sub_8211F190) {
+  const uint32_t chr = ctx.r3.u32;
+  const bool record = RecordGuardEvent(base, chr);
+  {
+    EventDepth depth;
+    __imp__sub_8211F190(ctx, base);
+  }
+  if (record) ge::coop::NetHostGuardEvent(base, chr, ge::coop::kEvDropItems, 0, 0, 0);
+}
+
+// chrDropItem (r3 chr, r4 model, r5 weapon): the script makes a guard drop an
+// item it did not hold (a key, a card).
+extern "C" REX_FUNC(sub_82127680) {
+  const uint32_t chr = ctx.r3.u32;
+  const int32_t model = ctx.r4.s32, weapon = ctx.r5.s32;
+  const bool record = RecordGuardEvent(base, chr);
+  {
+    EventDepth depth;
+    __imp__sub_82127680(ctx, base);
+  }
+  if (record && ctx.r3.u32 != 0) ge::coop::NetHostGuardEvent(base, chr, ge::coop::kEvDropItem, model, weapon, 0);
+}
+
+// propobjSetDropped (r3 prop, r4 mode): how a held gun or hat leaves a guard
+// (a gun shot out of a hand, a surrender, a hat knocked off). Only a guard's
+// held guns (chr+352 right, +356 left) and hat (chr+472) are recorded here.
+extern "C" REX_FUNC(sub_820E0E18) {
+  const uint32_t item = ctx.r3.u32;
+  const int32_t mode = ctx.r4.s32;
+  uint32_t owner = 0;
+  int slot = -1;
+  if (g_event_depth == 0 && item != 0 && ge::coop::NetIsHost()) {
+    uint32_t prop = LD32(base, 0x82F3038Cu);  // active props
+    for (int n = 0; prop != 0 && n < 2000 && slot < 0; ++n, prop = LD32(base, prop + 40)) {
+      if (base[prop] != 3) continue;
+      const uint32_t chr = LD32(base, prop + 8);
+      if (chr == 0) continue;
+      if (LD32(base, chr + 352) == item) slot = 0;
+      else if (LD32(base, chr + 356) == item) slot = 1;
+      else if (LD32(base, chr + 472) == item) slot = 2;
+      if (slot >= 0) owner = chr;
+    }
+  }
+  {
+    EventDepth depth;
+    __imp__sub_820E0E18(ctx, base);
+  }
+  if (slot >= 0) ge::coop::NetHostGuardEvent(base, owner, ge::coop::kEvSetDropped, slot, mode, 0);
+}
+
+// The AI interpreter (sub_82131968: r3 the chr or object, r4 3 for a chr, 1
+// for a vehicle or aircraft). A vehicle's or aircraft's script moves it,
+// spawns guards and sets the level's flags: online it runs on the host only
+// (the clients show the host's vehicles, NetApplyVehicle). Chrs' scripts are
+// stopped on the clients by the sub_8212FFE8 override.
+extern "C" REX_FUNC(sub_82131968) {
+  if (ctx.r4.u32 == 1 && ge::coop::g_net && !ge::coop::NetIsHost()) return;
+  __imp__sub_82131968(ctx, base);
+}
+
+// The object tick (sub_820E4080, r3 = prop). Client: a vehicle or aircraft
+// takes the host's position, facing, speeds and animation first, then ticks
+// with the game clock at 0 (as the guards do) so that it moves no further on
+// its own: it is drawn, and its collision and rooms follow, where the host
+// has it, and its engine sound plays as there.
+extern "C" REX_FUNC(sub_820E4080) {
+  const uint32_t prop = ctx.r3.u32;
+  // Streets' tank driven on another PC: where that PC has it, its matrix,
+  // collision and rooms worked out again as the driver's movement does.
+  if (ge::coop::g_net && prop != 0 && ge::coop::NetApplyTank(base, prop)) {
+    const uint32_t obj = LD32(base, prop + 8);
+    {
+      ge::coop::GuestFrame call(ctx);
+      ctx.r3.u64 = obj;
+      sub_820D4D08(ctx, base);
+    }
+    {
+      ge::coop::GuestFrame call(ctx);
+      ctx.r3.u64 = obj;
+      sub_820D0458(ctx, base);
+    }
+  }
+  if (ge::coop::g_net && ge::coop::NetIsClient() && prop != 0 && ge::coop::NetApplyVehicle(base, prop)) {
+    constexpr uint32_t kClock[3] = {0x82F1E710, 0x82F1E714, 0x82F1E720};
+    uint32_t saved[3];
+    for (int k = 0; k < 3; ++k) {
+      std::memcpy(&saved[k], base + kClock[k], 4);
+      std::memset(base + kClock[k], 0, 4);
+    }
+    __imp__sub_820E4080(ctx, base);
+    for (int k = 0; k < 3; ++k) std::memcpy(base + kClock[k], &saved[k], 4);
+    return;
+  }
+  __imp__sub_820E4080(ctx, base);
+}
+
+// The frame's player order (0x82F1FC78), shuffled every frame (sub_820C9FC8,
+// N64 randomizePlayerOrder). Work the game does once a frame is done for the
+// player that comes first (sub_820CA060 == 0: the level's fog for the frame
+// among it), and in a solo game that is always the one player. In an online
+// co-op game every PC simulates all the Bonds, so about every other frame the
+// fog was worked out for a teammate somewhere else and this PC's picture got
+// that player's fog: the walls and floor brightened and dimmed from frame to
+// frame while the players were apart (j saw it 2026-12-20; both PCs, both
+// renderers). The player this PC shows now always comes first.
+namespace ge::coop { int SpectateShownPlayer(uint8_t* base); }  // ge_coop_spectate.cpp
+REXCVAR_DEFINE_BOOL(ge_coop_shown_first, true, "Debug",
+                    "Online co-op: the player this PC shows comes first in the frame's player order");
+extern "C" REX_FUNC(sub_820C9FC8) {
+  __imp__sub_820C9FC8(ctx, base);
+  if (!g_coop_active || !ge::coop::g_net || !REXCVAR_GET(ge_coop_shown_first)) return;
+  int shown = ge::coop::SpectateShownPlayer(base);  // a teammate's view while spectating
+  for (int i = 0; shown < 0 && i < 4; ++i) {
+    const uint32_t p = LD32(base, kPlayerTable + 4u * static_cast<uint32_t>(i));
+    if (p != 0 && static_cast<int32_t>(LD32(base, p + 8528u)) != -1) shown = i;  // this PC's own view
+  }
+  if (shown < 0) return;
+  constexpr uint32_t kOrder = 0x82F1FC78u;
+  for (uint32_t k = 1; k < 4; ++k) {
+    if (static_cast<int32_t>(LD32(base, kOrder + 4u * k)) != shown) continue;
+    ST32(base, kOrder + 4u * k, LD32(base, kOrder));
+    ST32(base, kOrder, static_cast<uint32_t>(shown));
+    break;
+  }
+}
+
+// The game's player count. ctx.lr is the caller's return address.
+extern "C" REX_FUNC(sub_820C9AF0) {
+  const uint32_t lr = static_cast<uint32_t>(ctx.lr);
+  __imp__sub_820C9AF0(ctx, base);
+  if (!g_coop_active) return;
+  const int real = ctx.r3.s32;
+  if (real <= 1) return;
+  bool solo = REXCVAR_GET(ge_coop_rules) && IsRuleSite(lr);
+  // A Bond's body and head (sub_820B5A38, for the current player). One player:
+  // Bond in the mission's costume, so with 3 or 4 players every Bond looked the
+  // same. More: the character the player picked on the lobby's player card
+  // (sub_820EB968/sub_820EBA28: [0x8272B3EC + 4 * player], -1 = the player's
+  // own number; the match's character table 0x8272BA80, 0 = Bond), made as a
+  // match makes it (0x820B5C40: sub_82135F20, like a guard, hands not locked).
+  // A player who picked Bond keeps the solo path: the mission's costume.
+  if (ge::coop::g_net && (lr == 0x820B5AC4u || lr == 0x820B5C40u)) {
+    const uint32_t player = LD32(base, 0x82F1FC70u);
+    int32_t character = player < 4 ? static_cast<int32_t>(LD32(base, 0x8272B3ECu + 4u * player)) : 0;
+    if (character < 0) character = static_cast<int32_t>(player);
+    const bool costume = !REXCVAR_GET(ge_coop_lobby_characters) || character == 0;
+    solo = costume;
+    if (lr == 0x820B5AC4u)
+      REXKRNL_INFO("GECOOP player {} looks like character {}{}", player, character,
+                   costume ? " (Bond: the mission's costume)" : "");
+  }
+  {
+    std::lock_guard lock(g_site_mutex);
+    const std::string real_text = REXCVAR_GET(ge_coop_real_sites);
+    if (real_text != g_real_text) {
+      g_real_text = real_text;
+      ParseSites(real_text, g_real_extra);
+    }
+    const std::string solo_text = REXCVAR_GET(ge_coop_solo_sites);
+    if (solo_text != g_solo_text) {
+      g_solo_text = solo_text;
+      ParseSites(solo_text, g_solo_extra);
+    }
+    if (g_real_extra.count(lr)) solo = false;
+    if (g_solo_extra.count(lr)) solo = true;
+    // Online co-op deaths: the per-frame death handler (sub_820BF968) asks
+    // after the death fade (0x820BFC3C) and when a Bond falls (0x820BFAAC,
+    // death tune). One player: the mission is failed; more: wait for START
+    // and respawn, as in a match. A Bond respawns unless every Bond is down.
+    // Online the mission ends for every PC together: the host ends the
+    // match when every Bond is down (MissionEndFrame), not each PC's own
+    // mission-failed screen.
+    if (ge::coop::g_net && (lr == 0x820BFC3Cu || lr == 0x820BFAACu)) solo = false;
+    // A Bond's start (sub_820BF4A8, from the match's respawn): one player
+    // skips the match's set-up of the Bond, and the match's code then crashed
+    // (sub_8217E658: the player's body missing; seen in the first spike). The
+    // test rig has always made this site real (--ge_coop_real_sites=820BF514);
+    // a lobby-started mission now does the same.
+    if (ge::coop::g_net && lr == 0x820BF514u) solo = false;
+    // The intro's end (sub_820B5EF0, camera mode 4): one player removes the
+    // body the intro showed Bond in; a match keeps it, for the other players
+    // to see (removed, the game crashed drawing it: sub_8217E658).
+    if (ge::coop::g_net && lr == 0x820B5F1Cu) solo = false;
+    // START (sub_820B99E8, Bond's input): one player opens the watch, which
+    // stops the game; online it would stop the host's guards for everyone, and
+    // in a match stage it crashed (sub_8211D430, the watch animation). Online
+    // co-op takes the match's pause instead.
+    if (ge::coop::g_net && lr == 0x820B9E20u) solo = false;
+    // Another Bond's body (playerTick sub_820B4D48): one player hides it
+    // (the onscreen flag cleared, never drawn), so co-op Bonds could not see
+    // each other. More: the match's walk, fire and death animations for it.
+    if (ge::coop::g_net && lr == 0x820B4ECCu) solo = false;
+    // A Bond's gun in its body's hand (the gun tick sub_820AAE00). One player:
+    // the gun is first-person only. More: when a gun is drawn the Bond's body
+    // is given the weapon object to hold (sub_820C9F38, sites 0x820AC2A8 and
+    // 0x820ACD6C), and it is taken away when the gun is put down (sub_820C9F20,
+    // 0x820AC020); co-op Bonds were seen empty-handed by the others.
+    if (ge::coop::g_net && (lr == 0x820AC2A8u || lr == 0x820ACD6Cu || lr == 0x820AC020u)) solo = false;
+    if (g_sites_seen.insert(lr).second)
+      REXKRNL_INFO("GECOOP count asked at {:08X} ({}): {} -> {}", lr, IsRuleSite(lr) ? "rule" : "loop/other",
+                   real, solo ? 1 : real);
+  }
+  if (solo) ctx.r3.s64 = 1;
+}
+
+// Split screen. Solo missions keep the multiplayer screen layout (0x8272B424,
+// read by sub_820EB800 / sub_820EB810) and the multiplayer player count
+// (sub_820F6290, 1 outside multiplayer) out of the picture: sub_820CAB70 gives
+// each player a viewport (player+8528) only for the first sub_820F6290()
+// players, and the view size functions pick the split from the layout.
+extern "C" REX_FUNC(sub_820EB800) {
+  __imp__sub_820EB800(ctx, base);
+  if (g_coop_active && !ge::coop::g_net) ctx.r3.s64 = REXCVAR_GET(ge_coop_layout);
+}
+extern "C" REX_FUNC(sub_820EB810) {
+  __imp__sub_820EB810(ctx, base);
+  if (g_coop_active && !ge::coop::g_net) {
+    const int layout = REXCVAR_GET(ge_coop_layout);
+    ctx.r3.s64 = layout < 1 || layout > 3 ? 4 : (layout < 3 ? 2 : 1);
+  }
+}
+extern "C" REX_FUNC(sub_820F6290) {
+  const uint32_t lr = static_cast<uint32_t>(ctx.lr);
+  __imp__sub_820F6290(ctx, base);
+  if (g_coop_active && !ge::coop::g_net && lr == 0x820CAB8C) {
+    int made = 0;
+    for (uint32_t i = 0; i < 4; ++i) made += LD32(base, kPlayerTable + 4 * i) != 0;
+    ctx.r3.s64 = made;
+  }
+}
+
+// Camera mode (sub_820B5F70, N64 bondviewSetCameraMode; one global mode at
+// 0x82F1F920 for all players, while what each mode sets up is for the current
+// player). The intro camera is one camera driven by whichever player ticks it;
+// for now a co-op mission skips it and starts each player in first person.
+// The intro modes are also where a solo mission sets up the level's sky, fog
+// and Frigate's sea (sub_82117C90(stage, 0), the water record at 0x828587F0);
+// mode 4 does it only when more than one player is counted, and that count
+// site (0x820B6398) is a solo-rules site, so a co-op mission kept the title
+// screen's fog and Frigate had no sea. Set it up here as the intro would.
+extern "C" REX_FUNC(sub_820B5F70) {
+  // The setup asks for the intro (mode 1) at the end of each player's call,
+  // after a later player's call has started the fixed cameras' list again.
+  if (ctx.r3.s32 == 1) IntroKeepCameras(base);
+  bool skipped = false;
+  if (g_coop_active && (!ge::coop::g_net || REXCVAR_GET(ge_coop_skip_intro)) && (ctx.r3.s32 == 1 || ctx.r3.s32 == 3)) {
+    REXKRNL_INFO("GECOOP camera mode {} -> 4 (first person) for player {}", ctx.r3.s32, LD32(base, 0x82F1FC70));
+    ctx.r3.s64 = 4;
+    skipped = true;
+  }
+  __imp__sub_820B5F70(ctx, base);
+  if (skipped) {
+    sub_820AE360(ctx, base);  // the stage
+    ctx.r4.s64 = 0;
+    sub_82117C90(ctx, base);
+  }
+}
+
+// The mission's intro in online co-op (j 2026-12-20: "could all players see
+// the same cut scenes at the same time?"). A solo mission opens on its intro:
+// camera mode 1, the fly-by (one of the setup's fixed cameras, the mission's
+// name over it), mode 2, a fade, mode 3, the swirl round Bond, then mode 4,
+// first person. START in the fly-by goes on to the fade; START in the swirl
+// asks for its end (0x82F1F928 = 1; first person after a fade). The level
+// timer counts from mode 4. The camera mode and the intro's counters are one
+// set for all players (0x82F1F920..0x82F1F953), and every Bond's bondview tick
+// (sub_820BDC80) runs them: a match ticks every Bond on every PC, so the intro
+// ran once per Bond each frame and its swirl ran off into the sky. And the
+// setup (sub_820BFF40, once per player, each call starting the lists again)
+// keeps the fixed cameras for player 0 only, so a match had none and started
+// on the swirl (and it spoilt the swirl: IntroKeepCameras). Online co-op plays
+// the intro on every PC for its own Bond: player 0's fixed cameras are kept,
+// the same one on every PC (the list's first, where a solo game picks one at
+// random), so the fly-bys are the same length; the other Bonds' ticks run in
+// first person, with the intro's globals and the level timer put back after;
+// and the PCs keep in step: each tells the others how far its intro is, and
+// one that is behind presses START for its Bond as its player would, so one
+// player's START skips for everyone and nobody plays on while others watch.
+// The match's spawn facing (FaceStartPad, ge_coop_rules.cpp), the intro's end
+// (the count site 0x820B5F1C) and the match's pause menu (sub_8213BF80) are
+// set to the solo intro's too.
+namespace {
+constexpr uint32_t kCameraMode = 0x82F1F920u;
+constexpr uint32_t kIntroGlobals = 0x82F1F920u, kIntroGlobalsSize = 0x34u;
+constexpr uint32_t kFixedCamList = 0x82F1F93Cu, kFixedCamCount = 0x82F1F940u, kFixedCam = 0x82F1F944u;
+constexpr uint32_t kSwirlSkip = 0x82F1F928u;   // 1 once START asked for the swirl's end
+constexpr uint32_t kSwirlPoint = 0x824240B8u;  // the swirl point it is at
+constexpr uint32_t kLevelTimer = 0x82F1F41Cu;
+constexpr uint32_t kIntroFrame = 0x82F1E71Cu;
+constexpr uint32_t kStartButton = 0x1000u;  // the bondview tick's buttons (r5): N64 START
+constexpr uint32_t kSwirl = 0x82F1F934u;  // the first swirl point (intro record type 3, 32 bytes each)
+constexpr uint32_t kSwirlMax = 32;
+struct Intro {
+  bool kept = false;  // player 0's fixed cameras (list, count, the one shown)
+  uint32_t cams[3] = {};
+  uint32_t swirl = 0, swirl_points = 0;  // player 0's swirl points, as its setup left them
+  uint8_t swirl_data[kSwirlMax * 32] = {};
+  int last_progress = -1;
+  uint32_t pressed_at = 0;   // the level frame of the last START pressed for this PC's Bond
+  uint32_t others_done = 0;  // frames another PC has been past its intro while this one is in the swirl
+} g_intro;
+
+bool IntroPlays() { return g_coop_active && ge::coop::g_net && !REXCVAR_GET(ge_coop_skip_intro); }
+
+int ThisPcBond(uint8_t* base) {
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t p = LD32(base, kPlayerTable + 4u * uint32_t(i));
+    if (p != 0 && int32_t(LD32(base, p + 8528u)) >= 0) return i;  // has a viewport here
+  }
+  return -1;
+}
+
+// 0 not started, 1 fly-by, 2 its fade, 3 swirl, 4 swirl ending (START), 5 over.
+int IntroProgress(uint8_t* base) {
+  switch (LD32(base, kCameraMode)) {
+    case 0: return 0;
+    case 1: return 1;
+    case 2: return 2;
+    case 3: return LD32(base, kSwirlSkip) != 0 ? 4 : 3;
+    default: return 5;
+  }
+}
+}  // namespace
+
+static void TankReset();
+static void IntroReset() {
+  g_intro = {};
+  ge::coop::NetIntroReset();
+  TankReset();
+}
+
+// The setup of each player's start (sub_820BFF40, the override below; it asks
+// for mode 1 at its end): keep player 0's fixed cameras for the later players'
+// calls. The setup also turns each swirl point's numbers from 16.16 fixed
+// point into floats in place, in every player's call: the second call made
+// them far too big (a point's 100 frames became 17096), so the swirl ran off
+// and never ended. Put back what player 0's call made.
+static void IntroKeepCameras(uint8_t* base) {
+  if (!g_coop_active || !ge::coop::g_net) return;
+  if (LD32(base, 0x82F1FC70u) == 0) {
+    const uint32_t list = LD32(base, kFixedCamList);
+    if (g_intro.kept && g_intro.cams[0] == list) return;
+    g_intro.kept = true;
+    g_intro.cams[0] = list;
+    g_intro.cams[1] = LD32(base, kFixedCamCount);
+    g_intro.cams[2] = list;  // the same on every PC
+    ST32(base, kFixedCam, list);
+    g_intro.swirl = LD32(base, kSwirl);
+    g_intro.swirl_points = 0;
+    if (g_intro.swirl != 0)
+      while (g_intro.swirl_points < kSwirlMax && LD32(base, g_intro.swirl + 32u * g_intro.swirl_points) == 3)
+        ++g_intro.swirl_points;
+    std::memcpy(g_intro.swirl_data, base + g_intro.swirl, 32u * g_intro.swirl_points);
+    REXKRNL_INFO("GECOOP intro: {} fixed cameras, showing {:08X}; {} swirl points at {:08X}", g_intro.cams[1], list,
+                 g_intro.swirl_points, g_intro.swirl);
+  } else if (g_intro.kept) {
+    ST32(base, kFixedCamList, g_intro.cams[0]);
+    ST32(base, kFixedCamCount, g_intro.cams[1]);
+    ST32(base, kFixedCam, g_intro.cams[2]);
+    if (g_intro.swirl != 0 && LD32(base, kSwirl) == g_intro.swirl)
+      std::memcpy(base + g_intro.swirl, g_intro.swirl_data, 32u * g_intro.swirl_points);
+  }
+}
+
+// Every frame (the frame hook): tell the others how far this PC's intro is.
+static void IntroFrame(uint8_t* base) {
+  if (!IntroPlays()) return;
+  const int progress = IntroProgress(base);
+  if (progress != g_intro.last_progress) {
+    REXKRNL_INFO("GECOOP intro: this PC's at {} (camera mode {}, frame {})", progress, LD32(base, kCameraMode),
+                 LD32(base, kIntroFrame));
+    g_intro.last_progress = progress;
+  }
+  ge::coop::NetIntroReport(base, progress);
+}
+
+namespace ge::coop {
+void IntroTickBegin(PPCContext& ctx, uint8_t* base, IntroTick& t) {
+  t.swapped = false;
+  if (!IntroPlays()) return;
+  const uint32_t mode = LD32(base, kCameraMode);
+  if (mode < 1 || mode > 3) return;
+  const int me = ThisPcBond(base);
+  if (me < 0) return;
+  if (int(LD32(base, 0x82F1FC70u)) != me) {
+    // Another PC's Bond: in first person; the intro stays this PC's Bond's.
+    std::memcpy(t.globals, base + kIntroGlobals, kIntroGlobalsSize);
+    t.timer = LD32(base, kLevelTimer);
+    t.point = LD32(base, kSwirlPoint);
+    ST32(base, kCameraMode, 4);
+    t.swapped = true;
+    return;
+  }
+  // This PC's Bond: keep up with the others.
+  bool skipped = false;
+  const int others = NetIntroOthers(skipped);
+  const uint32_t frame = LD32(base, kIntroFrame);
+  if (mode == 3 && others >= 5) ++g_intro.others_done;
+  const char* why = nullptr;
+  if (mode == 1 && others >= 2) why = "another PC is past the fly-by";
+  else if (mode == 3 && LD32(base, kSwirlSkip) == 0 && skipped) why = "a player skipped the swirl";
+  else if (mode == 3 && LD32(base, kSwirlSkip) == 0 && g_intro.others_done > 60) why = "another PC's intro is over";
+  if (why != nullptr && frame - g_intro.pressed_at >= 10) {
+    ctx.r5.u64 |= kStartButton;
+    g_intro.pressed_at = frame;
+    REXKRNL_INFO("GECOOP intro: START for this PC's Bond in camera mode {} ({}, frame {})", mode, why, frame);
+  }
+}
+
+bool IntroBlocksPause(uint8_t* base) {
+  if (!IntroPlays()) return false;
+  const uint32_t mode = LD32(base, kCameraMode);
+  return mode >= 1 && mode <= 3 && int(LD32(base, 0x82F1FC70u)) == ThisPcBond(base);
+}
+
+void IntroTickEnd(uint8_t* base, const IntroTick& t) {
+  if (!t.swapped) return;
+  std::memcpy(base + kIntroGlobals, t.globals, kIntroGlobalsSize);
+  ST32(base, kLevelTimer, t.timer);
+  ST32(base, kSwirlPoint, t.point);
+}
+}  // namespace ge::coop
+
+// Streets' tank. Bond gets in by standing on it (sub_820B82A0: the tank his
+// movement ran into, 0x82F1F8D8, and the one he stands on, 0x82F1F8DC) and
+// pressing Use (bondmove sub_820B99E8: move mode 0x82F1F8D4 = 1); the tank's
+// speed, turret and the rest follow it (0x82F1F8A0, 0x82F1F8D4..0x82F1F917).
+// That state is one set for all players, but a match ticks every Bond on every
+// PC: another PC's Bond's tick put it back each frame (the guest could not get
+// in), and a Bond standing on the tank on another PC left this PC's Bond on it
+// (Use would have put him in). Each other Bond's tick now runs with that Bond's
+// own copy, this PC's Bond's put back after.
+namespace {
+constexpr uint32_t kTankGlobals = 0x82F1F8D4u, kTankGlobalsSize = 0x44u;
+constexpr uint32_t kTankA0 = 0x82F1F8A0u;
+constexpr uint32_t kMoveMode = 0x82F1F8D4u, kTankTouched = 0x82F1F8D8u, kTankUnder = 0x82F1F8DCu;
+struct TankCopy {
+  bool valid = false;
+  uint8_t globals[kTankGlobalsSize] = {};
+  uint32_t a0 = 0;
+} g_tank[4];
+}  // namespace
+
+static bool g_tank_local_in = false;  // this PC's Bond was in the tank after its last tick
+
+static void TankReset() {
+  for (auto& t : g_tank) t = {};
+  g_tank_local_in = false;
+}
+
+namespace ge::coop {
+void TankTickBegin(uint8_t* base, TankTick& t) {
+  t.swapped = false;
+  if (!g_coop_active || !g_net) return;
+  const int me = ThisPcBond(base);
+  const uint32_t cur = LD32(base, 0x82F1FC70u);
+  if (me < 0 || cur > 3 || int(cur) == me) return;
+  std::memcpy(t.globals, base + kTankGlobals, kTankGlobalsSize);
+  t.a0 = LD32(base, kTankA0);
+  TankCopy& c = g_tank[cur];
+  if (!c.valid) {  // first tick: on foot
+    std::memcpy(c.globals, t.globals, kTankGlobalsSize);
+    c.a0 = 0;
+    ST32(c.globals, kMoveMode - kTankGlobals, 0);
+    ST32(c.globals, kTankTouched - kTankGlobals, 0);
+    ST32(c.globals, kTankUnder - kTankGlobals, 0);
+    c.valid = true;
+  }
+  std::memcpy(base + kTankGlobals, c.globals, kTankGlobalsSize);
+  ST32(base, kTankA0, c.a0);
+  t.player = int(cur);
+  t.swapped = true;
+}
+
+// After this PC's Bond's tick: once he has got in, his gun is the tank's
+// cannon (item 32, the shells he took from the tank). Getting in gives him the
+// item but left the pistol in his hand in co-op, firing it from the turret;
+// next weapon found the cannon. Getting out puts his best gun back itself
+// (bondmove does when the hand holds item 32).
+void TankLocalAfterTick(PPCContext& ctx, uint8_t* base) {
+  if (!g_coop_active || !g_net) return;
+  const int me = ThisPcBond(base);
+  if (me < 0 || int(LD32(base, 0x82F1FC70u)) != me) return;
+  const uint32_t player = LD32(base, kPlayerTable + 4u * uint32_t(me));
+  const bool in = player != 0 && LD32(base, kMoveMode) == 1 && LD32(base, kTankUnder) != 0;
+  if (in && !g_tank_local_in && LD32(base, player + 2344u) != 32) {
+    for (const auto [hand, item] : {std::pair<uint32_t, uint32_t>{1, 0}, {0, 32}}) {
+      GuestFrame call(ctx);
+      ctx.r3.u64 = hand;
+      ctx.r4.u64 = item;
+      sub_820A0CF8(ctx, base);
+    }
+    REXKRNL_INFO("GECOOP tank: player {} got in; the cannon asked for (gun in hand now {})", me,
+                 int32_t(LD32(base, player + 2344u)));
+  }
+  g_tank_local_in = in;
+}
+
+void TankTickEnd(uint8_t* base, const TankTick& t) {
+  if (!t.swapped) return;
+  TankCopy& c = g_tank[t.player];
+  std::memcpy(c.globals, base + kTankGlobals, kTankGlobalsSize);
+  c.a0 = LD32(base, kTankA0);
+  std::memcpy(base + kTankGlobals, t.globals, kTankGlobalsSize);
+  ST32(base, kTankA0, t.a0);
+}
+}  // namespace ge::coop
+
+// Bond's movement (sub_820B82A0): while another PC's Bond drives the tank,
+// nobody here stands on it, so Use cannot put a second driver in.
+extern "C" REX_FUNC(sub_820B82A0) {
+  __imp__sub_820B82A0(ctx, base);
+  if (ge::coop::g_net && g_coop_active && ge::coop::NetTankDrivenElsewhere()) {
+    ST32(base, kTankUnder, 0);
+    ST32(base, 0x82F1F90Cu, 0);  // standing over it
+  }
+}
+
+// The match's pause menu for the current player (sub_8213BF80, after its
+// bondview tick): START during the intro skips it, as solo; the match would
+// also open its pause menu on that press. Not while this PC's intro runs.
+extern "C" REX_FUNC(sub_8213BF80) {
+  if (ge::coop::g_net && ge::coop::IntroBlocksPause(base)) return;
+  __imp__sub_8213BF80(ctx, base);
+}
+
+// Measurement: how often each guard (chrTick, sub_8211E840, prop type 3) and
+// object (sub_8213EA30) is ticked per level frame (0x82F1E71C), and for which
+// current player (0x82F1FC70). Logged every 600 level frames in a co-op mission.
+namespace {
+uint32_t g_tick_frame = 0;
+uint64_t g_chr_calls[4] = {}, g_obj_calls[4] = {};
+std::set<uint32_t> g_chr_props;
+uint32_t g_tick_frames = 0;
+std::map<uint64_t, uint32_t> g_ctl_callers;  // (lr << 8 | player) -> calls since the last report
+
+void CountTick(uint8_t* base, uint32_t prop, bool chr) {
+  const uint32_t frame = LD32(base, 0x82F1E71C);
+  if (frame != g_tick_frame) {
+    g_tick_frame = frame;
+    if (++g_tick_frames >= 600) {
+      const double n = double(g_tick_frames);
+      REXKRNL_INFO("GECOOP ticks per level frame over {} frames: {} guards; guard ticks P1 {:.1f} P2 {:.1f} "
+                   "P3 {:.1f} P4 {:.1f}; object ticks P1 {:.1f} P2 {:.1f}",
+                   g_tick_frames, g_chr_props.size(), g_chr_calls[0] / n, g_chr_calls[1] / n, g_chr_calls[2] / n,
+                   g_chr_calls[3] / n, g_obj_calls[0] / n, g_obj_calls[1] / n);
+      {
+        std::lock_guard lock(g_site_mutex);
+        std::string callers;
+        for (auto& [key, calls] : g_ctl_callers)
+          callers += fmt::format(" {:08X}/p{}:{:.2f}", uint32_t(key >> 8), int(key & 0xFF), calls / n);
+        REXKRNL_INFO("GECOOP controller asked per level frame:{}", callers);
+        g_ctl_callers.clear();
+      }
+      g_tick_frames = 0;
+      std::memset(g_chr_calls, 0, sizeof g_chr_calls);
+      std::memset(g_obj_calls, 0, sizeof g_obj_calls);
+      g_chr_props.clear();
+    }
+  }
+  const uint32_t cur = LD32(base, 0x82F1FC70) & 3;
+  if (chr) {
+    g_chr_calls[cur]++;
+    g_chr_props.insert(prop);
+  } else {
+    g_obj_calls[cur]++;
+  }
+}
+}  // namespace
+
+// Guards (chrTick, sub_8211E840) are ticked inside propsTick, which the level
+// frame runs once per player. With several Bonds that ticks every guard (AI
+// script via sub_8212FFE8 -> sub_82131968, animation, movement) once per Bond.
+// Online each PC draws only its own Bond's view, so a guard gets its one tick
+// on the local Bond's pass (that pass also prepares the guard for drawing) and
+// is skipped on the other Bonds' passes (5 = propsTick moves on). A Bond that
+// spectates in first person shows its teammate's view: the guards tick on that
+// view's pass instead (ge_coop_spectate.cpp).
+extern "C" REX_FUNC(sub_8211E840) {
+  if (ge::coop::g_net) {
+    const uint32_t cur = LD32(base, 0x82F1FAAC);  // current player
+    if (cur != 0 && ge::coop::SpectateSkipChrTick(base, cur, ctx.r3.u32, REXCVAR_GET(ge_coop_guard_once))) {
+      ctx.r3.s64 = 5;
+      return;
+    }
+  }
+  if (REXCVAR_GET(ge_coop_count_ticks)) CountTick(base, ctx.r3.u32, true);
+  if (ge::coop::g_net && ge::coop::NetTakeRemoval(ctx.r3.u32)) {
+    // Client: the host removed this guard. Remove it as the end of chrTick
+    // does (sub_8211DE90, then 1: the prop is gone), in its own tick and
+    // without the rest of one: with its updates stopped, a tick of its own
+    // would run with the real clock.
+    const uint32_t prop = ctx.r3.u32;
+    const uint32_t chr = LD32(base, prop + 8);
+    if (base[prop] == 3 && chr != 0 && LD32(base, chr + 28) != 0) {
+      base[chr + 0x13] |= 0x20;
+      sub_8211DE90(ctx, base);
+      ctx.r3.s64 = 1;
+      return;
+    }
+  }
+  if (ge::coop::g_net && ge::coop::NetApplyGuard(base, ctx.r3.u32)) {
+    // Client: the guard now has the host's pose and animation frame for this
+    // frame. Tick it with the game clock at 0 (ClockTimer 0x82F1E710 and its
+    // float copies) so it is prepared for drawing exactly as sent: no
+    // animation step of its own (which could run past the end of an
+    // animation the host has already left), no movement, no timers.
+    constexpr uint32_t kClock[3] = {0x82F1E710, 0x82F1E714, 0x82F1E720};
+    uint32_t saved[3];
+    for (int k = 0; k < 3; ++k) {
+      std::memcpy(&saved[k], base + kClock[k], 4);
+      std::memset(base + kClock[k], 0, 4);
+    }
+    __imp__sub_8211E840(ctx, base);
+    for (int k = 0; k < 3; ++k) std::memcpy(base + kClock[k], &saved[k], 4);
+    return;
+  }
+  if (ge::coop::NetIsClient()) {
+    // A guard the host has sent nothing for, whose animation was never set up
+    // here (its AI only runs on the host): its tick would read the missing
+    // animation (sub_8211B638 -> sub_8211B010, Surface 2). Leave it until the
+    // host sends it.
+    const uint32_t prop = ctx.r3.u32;
+    const uint32_t chr = LD32(base, prop + 8);
+    const uint32_t model = chr != 0 ? LD32(base, chr + 28) : 0;
+    if (model != 0 && (base[chr + 0x13] & 0x20)) {
+      // Being removed (hidden flag 0x20) with nothing from the host: remove
+      // it as the end of chrTick does (sub_8211DE90, then 1: the prop is
+      // gone), without a tick of its own.
+      ctx.r3.u64 = prop;
+      sub_8211DE90(ctx, base);
+      ctx.r3.s64 = 1;
+      return;
+    }
+    if (model != 0 && LD32(base, model + 0x20) == 0) {
+      static std::set<uint32_t> logged;
+      if (logged.size() < 64 && logged.insert(prop).second)
+        REXKRNL_INFO("GECOOP client: guard {:08X} (chr {}) has no animation and nothing from the host yet; not ticked",
+                     prop, LD32(base, chr) >> 16);
+      ctx.r3.s64 = 5;
+      return;
+    }
+  }
+  __imp__sub_8211E840(ctx, base);
+}
+
+// A guard's AI script and action (sub_8212FFE8, N64 chrlvTick part: runs the
+// AI list via sub_82131968, then the action's tick: walk, shoot, react...).
+// Online, only the host thinks for guards; a client shows the host's guards.
+//
+// On the host, each guard thinks with one Bond as "the player": the game's AI
+// only knows the current player (0x82F1FAAC: who it sees, chases, shoots), so
+// the current player is switched to the guard's target for its AI and action
+// and switched back after (sub_820C9B40 sets it). The target is the nearest
+// living Bond; a guard keeps its target until another Bond is clearly nearer.
+namespace {
+float LDFc(uint8_t* b, uint32_t ga) {
+  const uint32_t v = LD32(b, ga);
+  float f;
+  std::memcpy(&f, &v, 4);
+  return f;
+}
+
+int PickTarget(uint8_t* base, uint32_t chr) {
+  const uint32_t prop = LD32(base, chr + 24);
+  const float gx = LDFc(base, prop + 12), gz = LDFc(base, prop + 20);
+  float dist[4];
+  int best = -1;
+  for (int i = 0; i < 4; ++i) {
+    dist[i] = -1.f;
+    const uint32_t player = LD32(base, 0x82F1FA98 + 4 * i);
+    const uint32_t bond = player != 0 ? LD32(base, player + 428) : 0;
+    if (bond == 0 || LD32(base, player + 480) != 0) continue;  // none, or dead
+    const float dx = LDFc(base, bond + 12) - gx, dz = LDFc(base, bond + 20) - gz;
+    dist[i] = dx * dx + dz * dz;
+    if (best < 0 || dist[i] < dist[best]) best = i;
+  }
+  const int forced = REXCVAR_GET(ge_coop_test_target);
+  if (forced >= 0 && dist[forced] >= 0.f) best = forced;
+  auto it = g_guard_target.find(chr);
+  if (forced < 0 && best >= 0 && it != g_guard_target.end() && it->second != best && dist[it->second] >= 0.f &&
+      dist[best] > 0.49f * dist[it->second])  // keep the old target unless the new one is 30% nearer
+    best = it->second;
+  if (best >= 0) {
+    auto [slot, fresh] = g_guard_target.try_emplace(chr, best);
+    if (fresh || slot->second != best) {
+      static int logged = 0;
+      if (logged++ < 40)
+        REXKRNL_INFO("GECOOP guard {:08X} now targets player {} ({:.0f} away)", prop, best, std::sqrt(dist[best]));
+    }
+    slot->second = best;
+  }
+  return best;
+}
+}  // namespace
+
+// Runs Fn with player `target` as the current player (sub_820C9B40), then
+// switches back. target < 0 or the current one: just runs Fn.
+template <void (*Fn)(PPCContext&, uint8_t*)>
+void AsPlayer(PPCContext& ctx, uint8_t* base, int target) {
+  const uint32_t cur = LD32(base, 0x82F1FC70);
+  if (target < 0 || target >= 4 || LD32(base, 0x82F1FA98 + 4 * target) == 0 || uint32_t(target) == cur) {
+    Fn(ctx, base);
+    return;
+  }
+  {
+    ge::coop::GuestFrame frame(ctx);
+    ctx.r3.u64 = uint32_t(target);
+    sub_820C9B40(ctx, base);
+  }
+  Fn(ctx, base);
+  {
+    ge::coop::GuestFrame frame(ctx);  // keeps what Fn returned
+    ctx.r3.u64 = cur;
+    sub_820C9B40(ctx, base);
+  }
+}
+
+int g_guard_ai_depth = 0;  // inside a guard's AI script (sub_8212FFE8 for a type-3 prop)
+
+// Messages from the level's script: the AI interpreter's TextPrintBottom and
+// TextPrintTop (sub_82131968) look up the text (sub_82136AD8, the id in the
+// command's bytes 1-2, r31 still at the command) and show it with
+// sub_820B4260 (bottom: the current player's message line) or sub_820B4630
+// (top: one line for the screen). Online, a bottom line went to whoever was
+// the current player: on the host a guard's script runs as the guard's
+// target, often another PC's Bond, so it was shown to nobody. The level's own
+// scripts (chrs with no prop) run on every PC; the guards' scripts run on the
+// host only, so the host sends their texts to the clients. Every PC shows a
+// bottom line for its own Bond.
+namespace {
+constexpr uint32_t kAiTextBottomReturn = 0x82134D68, kAiTextTopReturn = 0x82134D88;
+int LocalBond(uint8_t* base) {
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t p = LD32(base, 0x82F1FA98 + 4 * i);
+    if (p != 0 && int32_t(LD32(base, p + 8528)) >= 0) return i;  // has a viewport on this PC
+  }
+  return -1;
+}
+}  // namespace
+
+namespace ge::coop {
+bool CoopMissionEnded() { return g_mission_ended; }
+
+void ShowScriptText(PPCContext& ctx, uint8_t* base, uint32_t id, bool top) {
+  GuestFrame frame(ctx);
+  ctx.r3.u64 = id;
+  sub_82136AD8(ctx, base);
+  if (ctx.r3.u32 == 0) return;
+  if (top) __imp__sub_820B4630(ctx, base);
+  else AsPlayer<__imp__sub_820B4260>(ctx, base, LocalBond(base));
+}
+}  // namespace ge::coop
+
+extern "C" REX_FUNC(sub_820B4260) {
+  if (ge::coop::g_net && ctx.lr == kAiTextBottomReturn) {
+    const uint32_t id = uint32_t(base[ctx.r31.u32 + 1]) << 8 | base[ctx.r31.u32 + 2];
+    if (g_guard_ai_depth > 0 && ge::coop::NetIsHost()) ge::coop::NetHostText(base, id, false);
+    ge::coop::ShowScriptText(ctx, base, id, false);
+    return;
+  }
+  __imp__sub_820B4260(ctx, base);
+}
+
+extern "C" REX_FUNC(sub_820B4630) {
+  if (ge::coop::g_net && ctx.lr == kAiTextTopReturn && g_guard_ai_depth > 0 && ge::coop::NetIsHost()) {
+    const uint32_t id = uint32_t(base[ctx.r31.u32 + 1]) << 8 | base[ctx.r31.u32 + 2];
+    ge::coop::NetHostText(base, id, true);
+  }
+  __imp__sub_820B4630(ctx, base);
+}
+
+// Runs Fn (a guard's AI/action tick, or its gunfire) with the guard's target
+// as the current player. pick: choose the target now (the AI tick, once per
+// frame); otherwise use the one chosen this frame.
+template <void (*Fn)(PPCContext&, uint8_t*)>
+void AsTarget(PPCContext& ctx, uint8_t* base, bool pick) {
+  const uint32_t chr = ctx.r3.u32;
+  const uint32_t prop = LD32(base, chr + 24);
+  int target = -1;
+  if (prop != 0 && base[prop] == 3) {
+    if (pick) {
+      target = PickTarget(base, chr);
+    } else if (auto it = g_guard_target.find(chr); it != g_guard_target.end()) {
+      target = it->second;
+    }
+  }
+  ++g_guard_code;
+  struct Leave {
+    ~Leave() { --g_guard_code; }
+  } leave;
+  AsPlayer<Fn>(ctx, base, target);
+}
+
+extern "C" REX_FUNC(sub_8212FFE8) {
+  const uint32_t prop = LD32(base, ctx.r3.u32 + 24);  // chr->prop
+  const bool guard = prop != 0 && base[prop] == 3;    // a guard (not a Bond's body, not a level script's chr)
+  if (ge::coop::g_net && ge::coop::NetIsClient() && guard) return;
+  struct GuardAi {
+    bool on;
+    explicit GuardAi(bool g) : on(g) { g_guard_ai_depth += on; }
+    ~GuardAi() { g_guard_ai_depth -= on; }
+  } in_guard_ai(guard);
+  if (ge::coop::g_net && REXCVAR_GET(ge_coop_guard_targets)) {
+    AsTarget<__imp__sub_8212FFE8>(ctx, base, true);
+    return;
+  }
+  __imp__sub_8212FFE8(ctx, base);
+}
+
+// A guard's gunfire this frame (sub_8212E1C8, end of chrTick: fires the guns
+// the action asked for and works out the hits on "the player"). On the host it
+// runs with the guard's target as the current player, like its AI.
+//
+// The hands a guard fires are recorded for the clients first. A client fires
+// them again for its copy of the guard (the shots the host sent, set as fire
+// bits by NetApplyGuard), at the Bond the host's guard shot at: flash, sound,
+// tracer and bullet marks show on every PC; the damage stays the host's.
+extern "C" REX_FUNC(sub_8212E1C8) {
+  const uint32_t chr = ctx.r3.u32;
+  const uint32_t prop = LD32(base, chr + 24);
+  const bool guard = prop != 0 && base[prop] == 3;
+  if (ge::coop::g_net && guard && ge::coop::NetIsClient()) {
+    // A guard only fires while it has seen its target in the last 2 seconds
+    // (chr+0xE8, the frame it last saw it, against the frame counter
+    // 0x82F1E718); its AI keeps that up on the host, not here. The host's
+    // guard fired, so it saw its target.
+    if (base[chr + 0x13] & 0x0C) std::memcpy(base + chr + 0xE8, base + 0x82F1E718, 4);
+    ++g_shown_fire;
+    struct Leave {
+      ~Leave() { --g_shown_fire; }
+    } leave;
+    AsPlayer<__imp__sub_8212E1C8>(ctx, base, ge::coop::NetClientFireTarget(prop));
+    return;
+  }
+  if (ge::coop::g_net && guard) {
+    const auto it = g_guard_target.find(chr);
+    ge::coop::NetHostGuardFire(base, chr, it != g_guard_target.end() ? it->second : -1);
+  }
+  if (ge::coop::g_net && !ge::coop::NetIsClient() && REXCVAR_GET(ge_coop_guard_targets)) {
+    AsTarget<__imp__sub_8212E1C8>(ctx, base, false);
+    return;
+  }
+  __imp__sub_8212E1C8(ctx, base);
+}
+
+// A guard's bullet that hits a Bond (sub_8212D5F0) asks whether that Bond's
+// player is on this PC (sub_820CA520, the call returning to 0x8212DFC4) and
+// drops the hit if not: in a versus game each PC only hurts its own player.
+// In co-op the guards run on the host, so there the answer is yes for every
+// player, and the hit reaches the damage function below, which sends it on.
+extern "C" REX_FUNC(sub_820CA520) {
+  const uint32_t lr = uint32_t(ctx.lr);
+  __imp__sub_820CA520(ctx, base);
+  if (lr == 0x8212DFC4u && g_guard_code > 0 && ge::coop::g_net && !ge::coop::NetIsClient() &&
+      (ctx.r3.u32 & 0xFF) == 0)
+    ctx.r3.u64 = 1;
+}
+
+// A Bond takes damage (sub_820BED38: the current player; f1 amount, f2/f3 the
+// direction it came from, r6 the player it is credited to, r7). On the host a
+// guard's hit on another PC's Bond goes to that PC (ge_coop_net.cpp), which
+// applies it to its own Bond with this same function; the host's copy of that
+// Bond is left alone.
+extern "C" REX_FUNC(sub_820BED38) {
+  if (ge::coop::g_net) {
+    const int32_t player = int32_t(LD32(base, 0x82F1FC70));
+    // A guard's hit is credited to nobody (-1). Online, credit it to the Bond
+    // that took it: the match code then tells the other PCs about the Bond's
+    // health and death (it only does for a hit credited to a player).
+    if (ctx.r6.s32 < 0) ctx.r6.s64 = player;
+    static int logged = 0;
+    if (logged < 60) {
+      ++logged;
+      REXKRNL_INFO("GECOOP bond damage: player {} takes {:.3f} (credited {}, from {:08X})", player, ctx.f1.f64,
+                   ctx.r6.s32, uint32_t(ctx.lr));
+    }
+    if (g_guard_code > 0 &&
+        ge::coop::NetHostBondDamage(base, player, ctx.f1.f64, ctx.f2.f64, ctx.f3.f64, ctx.r6.s32, ctx.r7.s32))
+      return;
+    if (g_shown_fire > 0) return;  // client: a host guard's shot shown here; the host sends its damage
+    // Damage this PC worked out for another PC's Bond (its copy here caught a
+    // gun emplacement's shell, an explosion, a shot): that Bond's own PC works
+    // out its own damage, and the host sends its guards' hits (above). Taken
+    // here too, the match code passed it on as that Bond's real damage: on
+    // Runway the guest's PC killed the host's Bond, far from any of it, and
+    // with the guest down too the mission ended (2026-12-20). Co-op has no
+    // friendly fire.
+    if (!ge::coop::CurrentPlayerLocal(base)) {
+      static int dropped = 0;
+      if (dropped++ < 20)
+        REXKRNL_INFO("GECOOP bond damage: player {}'s {:.3f} (from {:08X}) left to its own PC", player, ctx.f1.f64,
+                     uint32_t(ctx.lr));
+      return;
+    }
+  }
+  __imp__sub_820BED38(ctx, base);
+}
+extern "C" REX_FUNC(sub_8213EA30) {
+  if (REXCVAR_GET(ge_coop_count_ticks)) CountTick(base, ctx.r3.u32, false);
+  __imp__sub_8213EA30(ctx, base);
+}
+
+// Network spike: begin-life (sub_820BFF40, N64 bondviewPlayerBeginLife) lists the
+// setup's spawn pads at 0x82F1F150 (count 0x82F1F89C); the System Link spawn
+// picker (sub_82182480) chooses from that list. A solo setup has one spawn, so
+// add nearby pads (pad table [0x82F303B8], 44-byte pads: pos, up, look, plink, stan).
+namespace {
+float LDF(uint8_t* b, uint32_t ga) {
+  const uint32_t v = LD32(b, ga);
+  float f;
+  std::memcpy(&f, &v, 4);
+  return f;
+}
+void STF(uint8_t* b, uint32_t ga, float f) {
+  uint32_t v;
+  std::memcpy(&v, &f, 4);
+  ST32(b, ga, v);
+}
+
+// A clear line along the floor from one place to another (the game's line
+// check sub_82112020, as guards use to see Bond) that ends on the floor tile
+// `to_stan`: nothing such as a rock or a wall in between. from/to: x, y, z of
+// guest floats; from_stan: the floor tile at `from`.
+bool ClearLine(PPCContext& ctx, uint8_t* base, uint32_t from, uint32_t from_stan, uint32_t to, uint32_t to_stan) {
+  if (from_stan == 0 || to_stan == 0) return false;
+  ge::coop::GuestFrame frame(ctx);
+  const uint32_t args = frame.args;
+  ST32(base, args, from_stan);  // updated to the tile where the line ends
+  ctx.r3.u64 = args;
+  ctx.f1.f64 = LDF(base, from);
+  ctx.f2.f64 = LDF(base, from + 8);
+  ctx.f3.f64 = LDF(base, to);
+  ctx.f4.f64 = LDF(base, to + 8);
+  ctx.f5.f64 = ctx.f6.f64 = LDF(base, from + 4);
+  ctx.f7.f64 = ctx.f8.f64 = LDF(base, to + 4);
+  ctx.r8.u64 = 283;
+  sub_82112020(ctx, base);
+  return ctx.r3.s32 != 0 && LD32(base, args) == to_stan;
+}
+
+// The level's pads (pad table [0x82F303B8], 44 bytes each: position, look,
+// up, link (+36; the table ends with a null one), floor tile (+40)) within
+// min..max units of a place and from dy_below under it to dy_above over it,
+// nearest first.
+// The floor tile at the end of a clear straight line from a pad to (x, z) at
+// the pad's height, or 0 when a wall is in the way.
+uint32_t TileAlongLine(PPCContext& ctx, uint8_t* base, uint32_t from, uint32_t from_stan, float x, float z) {
+  if (from_stan == 0) return 0;
+  ge::coop::GuestFrame frame(ctx);
+  const uint32_t args = frame.args;
+  ST32(base, args, from_stan);
+  ctx.r3.u64 = args;
+  ctx.f1.f64 = LDF(base, from);
+  ctx.f2.f64 = LDF(base, from + 8);
+  ctx.f3.f64 = x;
+  ctx.f4.f64 = z;
+  ctx.f5.f64 = ctx.f6.f64 = ctx.f7.f64 = ctx.f8.f64 = LDF(base, from + 4);
+  ctx.r8.u64 = 283;
+  sub_82112020(ctx, base);
+  return ctx.r3.s32 != 0 ? LD32(base, args) : 0u;
+}
+
+// The same from a place on a tile instead of a pad.
+uint32_t TileAlongLineXZ(PPCContext& ctx, uint8_t* base, uint32_t from_stan, float x0, float y0, float z0, float x,
+                         float z) {
+  if (from_stan == 0) return 0;
+  ge::coop::GuestFrame frame(ctx);
+  const uint32_t args = frame.args;
+  ST32(base, args, from_stan);
+  ctx.r3.u64 = args;
+  ctx.f1.f64 = x0;
+  ctx.f2.f64 = z0;
+  ctx.f3.f64 = x;
+  ctx.f4.f64 = z;
+  ctx.f5.f64 = ctx.f6.f64 = ctx.f7.f64 = ctx.f8.f64 = y0;
+  ctx.r8.u64 = 283;
+  sub_82112020(ctx, base);
+  return ctx.r3.s32 != 0 ? LD32(base, args) : 0u;
+}
+
+// The floor's height on a tile at (x, z) (sub_820B2588, as the Bond's
+// placement sub_820CA6D0 uses it).
+float FloorAt(PPCContext& ctx, uint8_t* base, uint32_t tile, float x, float z) {
+  ge::coop::GuestFrame frame(ctx);
+  ctx.r3.u64 = tile;
+  ctx.f1.f64 = x;
+  ctx.f2.f64 = z;
+  sub_820B2588(ctx, base);
+  return static_cast<float>(ctx.f1.f64);
+}
+
+// Room for a Bond at a start spot (x, z on a floor tile at height y): no
+// wall within 28 units any way (a Bond put by a wall sticks in it), and no
+// guard, object or door within 60 (a guard's own pad is a level pad: Control's
+// pad 224 put a Bond inside the guard standing on it, and neither could move).
+bool SpotFree(PPCContext& ctx, uint8_t* base, float x, float y, float z, uint32_t tile, std::string* why) {
+  for (int k = 0; k < 8; ++k) {
+    const float a = float(k) * 0.785398f;
+    if (TileAlongLineXZ(ctx, base, tile, x, y, z, x + 28.f * std::cos(a), z + 28.f * std::sin(a)) == 0) {
+      if (why) *why = fmt::format("wall within 28 at {} deg", k * 45);
+      return false;
+    }
+  }
+  uint32_t prop = LD32(base, 0x82F3038Cu);  // active props
+  for (int n = 0; prop != 0 && n < 4000; ++n, prop = LD32(base, prop + 40)) {
+    const uint8_t type = base[prop];
+    if (type != 1 && type != 2 && type != 3) continue;
+    // (any height: a pad's height is not in the props' terms)
+    if (std::hypot(LDF(base, prop + 12) - x, LDF(base, prop + 20) - z) < 60.f) {
+      if (why) *why = fmt::format("prop {:08X} (type {}) in the way", prop, type);
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<std::pair<float, uint32_t>> PadsNear(uint8_t* base, uint32_t at, float min, float max, float dy_below,
+                                                float dy_above) {
+  std::vector<std::pair<float, uint32_t>> near;
+  const uint32_t pads = LD32(base, 0x82F303B8);
+  if (pads == 0) return near;
+  const float x0 = LDF(base, at), y0 = LDF(base, at + 4), z0 = LDF(base, at + 8);
+  for (uint32_t k = 0; k < 4000; ++k) {
+    const uint32_t pad = pads + k * 44;
+    if (LD32(base, pad + 36) == 0) break;
+    const float dx = LDF(base, pad) - x0, dy = LDF(base, pad + 4) - y0, dz = LDF(base, pad + 8) - z0;
+    const float d = std::sqrt(dx * dx + dz * dz);
+    if (d > min && d < max && dy > -dy_below && dy < dy_above && LD32(base, pad + 40) != 0) near.push_back({d, pad});
+  }
+  std::sort(near.begin(), near.end());
+  return near;
+}
+// No spare pad by the start (Facility: the air vent): made-up start points
+// a step behind, beside or ahead of the first, wherever a straight line from
+// it is clear. Two Bonds placed on one spot are stuck in each other. Returns
+// the new count of start points (kSpawnList).
+uint32_t AddMadeUpStarts(PPCContext& ctx, uint8_t* base, uint32_t count, std::string& added) {
+  // No spare pad by the start (Facility: the air vent): made-up start points
+  // a step behind, beside or ahead of the first, wherever a straight line
+  // from it is clear. Two Bonds placed on one spot are stuck in each other.
+  constexpr uint32_t kSpawnList = 0x82F1F150;
+  const uint32_t first = LD32(base, kSpawnList);
+  static uint32_t made = 0;  // three pads in guest memory, kept for every stage
+  if (count < 4 && made == 0) {
+    made = rex::system::kernel_state()->memory()->SystemHeapAlloc(3 * 44);
+    if (made) std::memset(base + made, 0, 3 * 44);
+  }
+  const float lx = LDF(base, first + 24), lz = LDF(base, first + 32);  // pad: pos, up, look
+  const float ll = std::sqrt(lx * lx + lz * lz);
+  if (count < 4 && made && ll > 0.01f && LD32(base, first + 40) != 0) {
+    const float fx = lx / ll, fz = lz / ll;  // the start's facing, and across it
+    const float floor0 = FloorAt(ctx, base, LD32(base, first + 40), LDF(base, first), LDF(base, first + 8));
+    // (ahead, to the side) of the first start, nearest first
+    const float spots[][2] = {{-80, 0}, {0, 80}, {0, -80}, {80, 0},   {-70, 70}, {-70, -70}, {70, 70},
+                              {70, -70}, {-150, 0}, {0, 150}, {0, -150}, {150, 0}, {-130, 0}, {130, 0},
+                              {220, 0},  {-220, 0}, {0, 220}, {0, -220}};
+    uint32_t used = 0;  // made-up pads already in the list (an earlier call this stage)
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t q = LD32(base, kSpawnList + 4 * i);
+      used += q >= made && q < made + 3 * 44;
+    }
+    const float x0 = LDF(base, first), y0 = LDF(base, first + 4), z0 = LDF(base, first + 8);
+    const uint32_t tile0 = LD32(base, first + 40);
+    // mode 0: the way there and a little past it clear of walls and on the
+    // same floor (Facility's vent has the drop into the washroom ahead);
+    // mode 1: a walkable way (stairs, a ramp: no rise or drop over 32 in 10
+    // units; Frigate's stairs rise 27), the start raised to the floor there;
+    // mode 2: as mode 1 for a close spot, which also needs room round it
+    // (no wall within 28 units every way: a Bond put by a wall sticks in it).
+    auto try_spot = [&](const float* sp, int mode) {
+      if (count >= 4 || used >= 3) return;
+      const float dx = sp[0] * fx - sp[1] * fz, dz = sp[0] * fz + sp[1] * fx;
+      const float x = x0 + dx, z = z0 + dz;
+      const float dist = std::hypot(sp[0], sp[1]);
+      bool spaced = true;
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t q = LD32(base, kSpawnList + 4 * i);
+        spaced = spaced && std::hypot(x - LDF(base, q), z - LDF(base, q + 8)) > std::min(60.f, dist - 5.f);
+      }
+      if (!spaced) return;
+      bool ok = true;
+      std::string why;
+      float floor_at = floor0;
+      if (mode == 0) {
+        for (const float f : {0.5f, 1.0f, dist < 60.f ? 1.2f : 1.35f}) {
+          const float sx = x0 + dx * f, sz = z0 + dz * f;
+          const uint32_t t = TileAlongLine(ctx, base, first, tile0, sx, sz);
+          const float fl = t != 0 ? FloorAt(ctx, base, t, sx, sz) : 0.f;
+          ok = ok && t != 0 && std::fabs(fl - floor0) < 30.f;
+          why += t == 0 ? fmt::format(" x{:.2f}:blocked", f) : fmt::format(" x{:.2f}:{:.0f}", f, fl - floor0);
+        }
+      } else {  // modes 1 and 2
+        float prev = floor0;
+        const int steps = int(dist * 1.25f / 10.f) + 1;
+        for (int k = 1; k <= steps && ok; ++k) {
+          const float f = std::min(1.25f, k * 10.f / dist);
+          const float sx = x0 + dx * f, sz = z0 + dz * f;
+          const uint32_t t = TileAlongLine(ctx, base, first, tile0, sx, sz);
+          const float fl = t != 0 ? FloorAt(ctx, base, t, sx, sz) : prev;
+          ok = t != 0 && std::fabs(fl - prev) < 32.f;
+          if (!ok) why += t == 0 ? fmt::format(" blocked at {:.0f}", f * dist) : fmt::format(" step {:.0f} at {:.0f}", fl - prev, f * dist);
+          if (f <= 1.0f) floor_at = fl;
+          prev = fl;
+        }
+      }
+      if (!ok) {
+        static int logged = 0;
+        if (logged++ < 60) REXKRNL_INFO("GECOOP start spot ({:.0f}, {:.0f}) refused (mode {}):{}", sp[0], sp[1], mode, why);
+        return;
+      }
+      const uint32_t tile = TileAlongLine(ctx, base, first, tile0, x, z);
+      if (tile == 0) return;
+      {
+        const float fy = y0 + (FloorAt(ctx, base, tile, x, z) - floor0);
+        std::string room;
+        if (!SpotFree(ctx, base, x, fy, z, tile, &room)) {
+          static int logged = 0;
+          if (logged++ < 60)
+            REXKRNL_INFO("GECOOP start spot ({:.0f}, {:.0f}) refused (mode {}): {}", sp[0], sp[1], mode, room);
+          return;
+        }
+      }
+      const uint32_t pad = made + used * 44;
+      std::memcpy(base + pad, base + first, 44);
+      STF(base, pad, x);
+      STF(base, pad + 4, y0 + (FloorAt(ctx, base, tile, x, z) - floor0));
+      STF(base, pad + 8, z);
+      ST32(base, pad + 40, tile);
+      ST32(base, kSpawnList + 4 * count, pad);
+      ++count;
+      ++used;
+      added += fmt::format(" made-up ({:.0f} ahead, {:.0f} aside{})", sp[0], sp[1],
+                           mode == 1 ? ", up/down" : mode == 2 ? ", close" : "");
+    };
+    for (const auto& sp : spots) try_spot(sp, 0);
+    if (count < 4)
+      for (const auto& sp : spots) try_spot(sp, 1);
+    // Still fewer than four (Frigate: a narrow dock by the ship's stairs,
+    // walls about 60 to the sides; Facility's vent): closer spots with room
+    // round them, up the stairs or beside the first.
+    if (count < 4) {
+      const float close_spots[][2] = {{-45, 0}, {-55, 0}, {-40, 0}, {0, 34}, {0, -34}, {36, 0}, {-36, 0},
+                                      {28, 28}, {28, -28}, {-32, 28}, {-32, -28}, {0, 40}, {0, -40},
+                                      {40, 0},  {115, 0},  {-90, 0}, {-100, 0}};
+      for (const auto& sp : close_spots) try_spot(sp, 2);
+    }
+  }
+  return count;
+}
+
+}  // namespace
+
+extern "C" REX_FUNC(sub_820BFF40) {
+  __imp__sub_820BFF40(ctx, base);
+  IntroKeepCameras(base);
+  if (!ge::coop::g_net || !REXCVAR_GET(ge_coop_net_spawns)) return;
+  constexpr uint32_t kSpawnList = 0x82F1F150, kSpawnCount = 0x82F1F89C, kPadTable = 0x82F303B8;
+  uint32_t count = LD32(base, kSpawnCount);
+  const uint32_t pads = LD32(base, kPadTable);
+  if (count == 0 || count >= 4 || pads == 0) return;
+  const uint32_t first = LD32(base, kSpawnList);
+  // A start must be in the open from the first one (ClearLine): rejects pads
+  // behind rocks or walls.
+  const auto near = PadsNear(base, first, 100.f, 700.f, 40.f, 40.f);
+  std::string added;
+  for (auto& [d, pad] : near) {
+    if (count >= 4) break;
+    if (LD32(base, first + 40) != 0 && !ClearLine(ctx, base, first, LD32(base, first + 40), pad, LD32(base, pad + 40)))
+      continue;
+    std::string room;
+    if (!SpotFree(ctx, base, LDF(base, pad), LDF(base, pad + 4), LDF(base, pad + 8), LD32(base, pad + 40), &room)) {
+      REXKRNL_INFO("GECOOP start pad {} refused: {}", (pad - pads) / 44, room);
+      continue;
+    }
+    bool spaced = true;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t q = LD32(base, kSpawnList + 4 * i);
+      const float ex = LDF(base, pad) - LDF(base, q), ez = LDF(base, pad + 8) - LDF(base, q + 8);
+      spaced = spaced && std::sqrt(ex * ex + ez * ez) > 120.f;
+    }
+    if (!spaced) continue;
+    ST32(base, kSpawnList + 4 * count, pad);
+    ++count;
+    added += fmt::format(" pad {} ({:.0f} away)", (pad - pads) / 44, d);
+  }
+  count = AddMadeUpStarts(ctx, base, count, added);
+  if (count == 1)
+    REXKRNL_INFO("GECOOP no second start point: look ({:.2f}, {:.2f}), tile {:08X}", LDF(base, first + 24),
+                 LDF(base, first + 32), LD32(base, first + 40));
+  ST32(base, kSpawnCount, count);
+  REXKRNL_INFO("GECOOP spawn points now {}:{}", count, added);
+}
+
+// Online co-op respawn. A dead Bond's START asks for a respawn; the match code
+// (sub_82159660) takes a start point from the spawn list (sub_820AF838, the
+// call returning to 0x8215978C) and puts the Bond there. In co-op the Bond
+// comes back beside a living teammate instead (the one nearest to where it
+// fell): a level pad 100-600 units from the teammate, in the open from it
+// (ClearLine) and not on another Bond. No such pad: the start point.
+// A match's start-point choice (sub_82182480: r3 = its table, a claimant id
+// per start point with -1 for free; r4 = the player; returns the point, or -1
+// for none yet: its caller sub_821827A8 asks again next frame and, given one,
+// moves the player there with sub_82176E40). It picks at random among points
+// away from other Bonds. At a co-op mission's start the Bonds all stand on the
+// first point, and in a tight start (Facility's vent) every point is near
+// them, so it picked none and two Bonds stayed stuck in each other. Online
+// co-op gives player N start point N (of those sub_820BFF40 made).
+extern "C" REX_FUNC(sub_82182480) {
+  const uint32_t table = ctx.r3.u32, netplayer = ctx.r4.u32;
+  constexpr uint32_t kSpawnCount = 0x82F1F89C;
+  uint32_t count = LD32(base, kSpawnCount);
+  if (ge::coop::g_net && table != 0 && netplayer != 0 && count == 1 && LD32(base, 0x82F1E71Cu) <= 300u &&
+      LD32(base, 0x82F1FA98 + 4) != 0) {
+    // Only one start point was found when the Bonds began (Frigate: the
+    // level's floor was not ready for the made-up ones yet): try again now.
+    std::string added;
+    count = AddMadeUpStarts(ctx, base, count, added);
+    ST32(base, kSpawnCount, count);
+    REXKRNL_INFO("GECOOP start points at the first choice: {}{}", count, added);
+  }
+  uint32_t before[16] = {};
+  const bool fix = ge::coop::g_net && table != 0 && netplayer != 0 && count > 1 && count <= 16;
+  if (fix)
+    for (uint32_t k = 0; k < count; ++k) before[k] = LD32(base, table + 4 * k);
+  __imp__sub_82182480(ctx, base);
+  const int32_t picked = ctx.r3.s32;
+  // Only for the mission's start (the first 5 s): it picks nothing (-1) while
+  // every point is near another Bond, which in a vent they all are, and the
+  // Bond then stays on the first point with the others. Later choices (a
+  // respawn) are the game's, then beside a teammate (sub_820AF838 below).
+  if (!fix || LD32(base, 0x82F1E71Cu) > 300u) return;
+  int who;
+  {
+    ge::coop::GuestFrame frame(ctx);
+    ctx.r3.u64 = netplayer;
+    sub_82159128(ctx, base);  // its player index
+    who = ctx.r3.s32;
+  }
+  if (who < 0) return;
+  const int32_t mine = who % int32_t(count);
+  if (mine != picked) {
+    if (picked >= 0) ST32(base, table + 4 * uint32_t(picked), before[picked]);
+    ST32(base, table + 4 * uint32_t(mine), LD32(base, netplayer + 104));
+    ctx.r3.s64 = mine;
+  }
+  REXKRNL_INFO("GECOOP player {} starts at point {} (the match picked {})", who, mine, picked);
+}
+
+extern "C" REX_FUNC(sub_820AF838) {
+  const uint32_t lr = uint32_t(ctx.lr);
+  const uint32_t netplayer = ctx.r30.u32;  // sub_82159660's player being respawned
+  __imp__sub_820AF838(ctx, base);
+  if (!ge::coop::g_net || lr != 0x8215978Cu || ctx.r3.u32 == 0) return;
+  int who;
+  {
+    ge::coop::GuestFrame frame(ctx);
+    ctx.r3.u64 = netplayer;
+    sub_82159128(ctx, base);  // its player index
+    who = ctx.r3.s32;
+  }
+  if (who < 0 || who >= 4) return;
+  const uint32_t me = LD32(base, 0x82F1FA98 + 4 * who);
+  const uint32_t me_prop = me != 0 ? LD32(base, me + 428) : 0;
+  if (me_prop == 0) return;
+  int mate = -1;
+  float best = 1e30f;
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t p = LD32(base, 0x82F1FA98 + 4 * i);
+    const uint32_t prop = p != 0 ? LD32(base, p + 428) : 0;
+    if (i == who || prop == 0 || LD32(base, p + 480) != 0) continue;  // not a living teammate
+    const float dx = LDF(base, prop + 12) - LDF(base, me_prop + 12), dz = LDF(base, prop + 20) - LDF(base, me_prop + 20);
+    if (dx * dx + dz * dz < best) best = dx * dx + dz * dz, mate = i;
+  }
+  if (mate < 0) return;
+  const uint32_t mate_prop = LD32(base, LD32(base, 0x82F1FA98 + 4 * mate) + 428);
+  // A Bond's prop is at eye height (pads are on the floor): pads from 250
+  // under it to 60 over it.
+  const auto near = PadsNear(base, mate_prop + 12, 100.f, 600.f, 250.f, 60.f);
+  int blocked = 0, crowded = 0, taken = 0;
+  for (auto& [d, pad] : near) {
+    if (!ClearLine(ctx, base, mate_prop + 12, LD32(base, mate_prop + 0x18), pad, LD32(base, pad + 40))) {
+      ++blocked;
+      continue;
+    }
+    bool clear_of_bonds = true;
+    for (int i = 0; i < 4 && clear_of_bonds; ++i) {
+      const uint32_t p = LD32(base, 0x82F1FA98 + 4 * i);
+      const uint32_t prop = p != 0 ? LD32(base, p + 428) : 0;
+      if (i == who || prop == 0) continue;
+      const float dx = LDF(base, pad) - LDF(base, prop + 12), dz = LDF(base, pad + 8) - LDF(base, prop + 20);
+      clear_of_bonds = dx * dx + dz * dz > 80.f * 80.f;
+    }
+    if (!clear_of_bonds) {
+      ++crowded;
+      continue;
+    }
+    // Not inside a guard, an object or a wall (the pad of a guard or a crate).
+    if (!SpotFree(ctx, base, LDF(base, pad), LDF(base, pad + 4), LDF(base, pad + 8), LD32(base, pad + 40), nullptr)) {
+      ++taken;
+      continue;
+    }
+    REXKRNL_INFO("GECOOP player {} respawns beside player {}: pad {:08X}, {:.0f} away", who, mate, pad, d);
+    ctx.r3.u64 = pad;
+    return;
+  }
+  REXKRNL_INFO("GECOOP player {} respawns at a start point: no open pad near player {} ({} pads, {} out of sight, {} "
+               "on a Bond, {} with no room)",
+               who, mate, near.size(), blocked, crowded, taken);
+}
+
+// Controllers. sub_820CA110(player) gives the controller (XInput user) a player
+// reads: outside multiplayer mode it is always the active controller
+// (sub_820EA698, the pad that started the game), whatever the player. In a
+// co-op mission player n reads user n instead (the pad left of P1's in the
+// first free slot; the real feature would let players pick).
+extern "C" REX_FUNC(sub_820CA110) {
+  const int32_t player = ctx.r3.s32;
+  if (REXCVAR_GET(ge_coop_count_ticks)) {
+    std::lock_guard lock(g_site_mutex);
+    g_ctl_callers[(uint64_t(uint32_t(ctx.lr)) << 8) | uint8_t(player)]++;
+  }
+  __imp__sub_820CA110(ctx, base);
+  if (g_coop_active && !ge::coop::g_net && player >= 0 && player < 4) {
+    const int32_t active = ctx.r3.s32;
+    ctx.r3.s64 = player == 0 ? active : (player <= active ? player - 1 : player);
+  }
+}

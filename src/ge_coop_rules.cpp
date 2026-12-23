@@ -1,0 +1,998 @@
+// ge_coop_rules.cpp - online co-op: the rules the host chooses in the lobby
+// (respawns, pickups), what a Bond carries when it starts and respawns, and
+// what the level's scripts see when there is more than one Bond.
+//
+// Start kit. A co-op mission is a System Link match running a solo mission.
+// The match spawns every Bond at its start, and again on each respawn, with
+// its respawn handler (sub_820BF568, N64 mp_respawn_handler), which empties
+// the inventory and gives the setup's intro items again. Its loop over the
+// intro records knows types 0-6 only and steps 4 bytes over the others; a solo
+// setup has a watch record (type 7, 12 bytes), so it lost its place and gave
+// nothing: every Bond started with no weapons at all (Runway: solo gives fists
+// and a silenced PP7, co-op had none for one frame on). Online co-op gives the
+// kit after the handler as begin-life (sub_820BFF40) does: the intro's items
+// and ammo, fists, the starting weapon in hand. The solo set-up of Bond's
+// body also locked both hands' models (see GiveStartKit): this PC's Bond gets
+// them back, or it never saw its gun or hands.
+//
+// Mission items. A respawn empties the inventory: a key or another mission
+// item a Bond carried (inventory entries of type 2, the item's prop) was gone,
+// detached from the level for good, which could leave an objective that no
+// one can complete. Online co-op gives a respawned Bond back the items it
+// carried (type 2 entries, and gadgets/keys/documents carried as weapons,
+// items 33-83), and its death leaves those out of the weapons it drops.
+//
+// Respawns. Unlimited by default; with a limit a Bond's START no longer
+// respawns it once it has used them all (the death handler's START check,
+// sub_820A0548 at 0x820BFD04 online / 0x820BFD2C), and the death screen's
+// "press start" says how many are left. Every Bond down still fails the
+// mission (ge_coop.cpp).
+//
+// Pickups. Each PC has its own copy of the level's pickups, and only the
+// Bonds' own PC takes them (a Bond's pickup on another PC's copy is refused
+// here). Shared (default): the first Bond there gets it, and it is gone for
+// the others. The match itself sends a pickup walked over and used up (ammo,
+// guns, armour: those with a match id, sub_8216BCE8); the rest (a key or
+// another item a Bond carries, a gun a guard dropped, which each PC makes for
+// itself) is sent here and the other PCs take the same pickup out of their
+// level (TICKOP_DISABLE). Separate: the match's message is cut and each PC
+// keeps its own; a mission item a Bond took is still noted to the others for
+// the level's scripts and objectives.
+//
+// Level scripts. On the host they run as one Bond (a guard's target, ge_coop.cpp);
+// a level's own scripts run on every PC. Their checks of where Bond is and what
+// he carries count any living Bond: distance to a pad (AI commands 82/83), in
+// the room with a pad (85), has collected an object (86, ge_coop.cpp), has an
+// item in hand (89), below a height (214). A switch a Bond uses (propobjInteract)
+// and a gadget used on an object (door decoder, data thief...) are sent to the
+// other PCs, which set the object's marks that the scripts read (activated,
+// runtime bit 0x4000; gadget used, state bit 0x40) and work its link (a door).
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "ge_coop.h"
+#include "ge_init.h"
+#include <rex/cvar.h>
+#include <rex/logging/api.h>
+
+REXCVAR_DEFINE_INT32(ge_coop_respawns, -1, "Debug",
+                     "Co-op online without the lobby's co-op row (tests): respawns per Bond, -1 unlimited")
+    .range(-1, 99);
+REXCVAR_DEFINE_BOOL(ge_coop_shared_pickups, true, "Debug",
+                    "Co-op online without the lobby's co-op row (tests): one copy of each pickup for every PC");
+REXCVAR_DEFINE_BOOL(ge_coop_log_inventory, false, "Debug",
+                    "Co-op online, tests only: log every change to a Bond's inventory");
+REXCVAR_DEFINE_INT32(ge_coop_test_pickup, -1, "Debug",
+                     "Co-op online, tests only: this PC's Bond takes the nearest pickup within this many units")
+    .range(-1, 100000);
+REXCVAR_DEFINE_INT32(ge_coop_test_pickup_type, -1, "Debug",
+                     "Co-op online, tests only: ge_coop_test_pickup takes only objects of this type")
+    .range(-1, 255);
+REXCVAR_DEFINE_INT32(ge_coop_test_activate_type, -1, "Debug",
+                     "Co-op online, tests only: this PC's Bond uses the nearest object of this type (as a switch)")
+    .range(-1, 255);
+REXCVAR_DEFINE_INT32(ge_coop_test_gadget_type, -1, "Debug",
+                     "Co-op online, tests only: as if this PC's Bond used a gadget on the nearest object of this type")
+    .range(-1, 255);
+REXCVAR_DEFINE_INT32(ge_coop_test_give_item, -1, "Debug",
+                     "Co-op online, tests only: give this PC's Bond this item (N64 item number)")
+    .range(-1, 88);
+REXCVAR_DEFINE_INT32(ge_coop_test_warp_pad, -1, "Debug",
+                     "Co-op online, tests only: move this PC's Bond onto this level pad (as a start puts it there)")
+    .range(-1, 9999);
+REXCVAR_DEFINE_INT32(ge_coop_test_warp_yaw, -1, "Debug",
+                     "Co-op online, tests only: ge_coop_test_warp_pad turns the Bond to this heading (degrees)")
+    .range(-1, 359);
+REXCVAR_DEFINE_INT32(ge_coop_test_warp_chr, -1, "Debug",
+                     "Co-op online, tests only: move this PC's Bond beside the living chr with this body number, on its floor")
+    .range(-1, 255);
+REXCVAR_DEFINE_INT32(ge_coop_test_list_tags, 0, "Debug",
+                     "Co-op online, tests only: log the objects with setup tags 0..n-1 (type, position, pad)")
+    .range(0, 512);
+REXCVAR_DEFINE_BOOL(ge_coop_test_inventory, false, "Debug",
+                    "Co-op online, tests only: log every Bond's inventory once");
+
+namespace ge {
+bool SetGameText(uint8_t* base, uint32_t id, const std::string& text);
+}
+
+namespace {
+
+inline uint32_t LD32(uint8_t* b, uint32_t ga) {
+  uint32_t v;
+  std::memcpy(&v, b + ga, 4);
+  return __builtin_bswap32(v);
+}
+inline void ST32(uint8_t* b, uint32_t ga, uint32_t val) {
+  const uint32_t v = __builtin_bswap32(val);
+  std::memcpy(b + ga, &v, 4);
+}
+float LDF(uint8_t* b, uint32_t ga) {
+  const uint32_t v = LD32(b, ga);
+  float f;
+  std::memcpy(&f, &v, 4);
+  return f;
+}
+void STF(uint8_t* b, uint32_t ga, float f) {
+  uint32_t v;
+  std::memcpy(&v, &f, 4);
+  ST32(b, ga, v);
+}
+
+constexpr uint32_t kPlayerTable = 0x82F1FA98;
+constexpr uint32_t kCurrentPlayerIndex = 0x82F1FC70;
+constexpr uint32_t kCurrentPlayer = 0x82F1FAAC;  // g_CurrentPlayer
+constexpr uint32_t kLevelFrame = 0x82F1E71C;
+constexpr uint32_t kPropList = 0x82F3038C;       // active props (prop+40 = next)
+constexpr uint32_t kSetupIntro = 0x82F303A8;     // g_CurrentSetup.intro
+constexpr uint32_t kStartWeapons = 0x82F1F42C;   // begin-life's starting weapon: right hand, left hand
+constexpr uint32_t kInventory = 4744;            // player: inventory ring (entry +0 type, +4 value, +12 next)
+constexpr uint32_t kAmmoHeld = 4580, kAmmoHeldEnd = 4700;  // player: ammo held per type
+constexpr uint32_t kDead = 480;                  // player: dead or dying
+constexpr uint32_t kViewport = 8528;             // player: viewport on this PC, -1 for none
+constexpr uint32_t kBondProp = 428;              // player: Bond's prop
+constexpr uint32_t kHandLock = 8400;             // player: hand model locked, right hand, left hand
+
+// Item numbers (N64 ITEM_IDS): fists; gadgets, keys and documents a Bond
+// keeps through a respawn (bomb case .. bolt key).
+constexpr uint32_t kItemFist = 1;
+constexpr uint32_t kFirstMissionItem = 33, kLastMissionItem = 83;
+// Object types (obj+3) a Bond picks up.
+constexpr uint8_t kObjKey = 4, kObjMagazine = 7, kObjWeapon = 8, kObjAmmo = 20, kObjArmour = 21;
+constexpr int32_t kTickOpDisable = 2;
+
+// Call sites (return addresses).
+constexpr uint32_t kWalkOverPickup = 0x820E2348;   // sub_820E1E08: Bond walks over a pickup
+constexpr uint32_t kInteractPickup = 0x820E3E78;   // propobjInteract: an object picked up when used
+constexpr uint32_t kPlayerInteract = 0x820CF538;   // bond_interact_object -> propobjInteract
+constexpr uint32_t kGadgetFind = 0x820AD4F8;       // a gadget used: the object it is used on
+constexpr uint32_t kDropHasItem = 0x820E3448;      // drop_inventory: does Bond carry this item
+constexpr uint32_t kRespawnStart = 0x820BFD04, kRespawnStartSolo = 0x820BFD2C;
+constexpr uint32_t kAiPadDistance1 = 0x82133044, kAiPadDistance2 = 0x821330A8;
+constexpr uint32_t kAiInRoomWithPad = 0x82133124;
+constexpr uint32_t kAiHandItem1 = 0x8213322C, kAiHandItem2 = 0x82133240;
+constexpr uint32_t kAiBondProp = 0x82135418;
+
+struct Rules {
+  int respawns = -1;
+  bool shared_pickups = true;
+};
+Rules g_rules;
+int g_respawns_used[4] = {};
+bool g_player_interact = false;  // inside a Bond's own use of an object (sub_820CF4F0)
+bool g_applying = false;         // working another PC's share here
+std::set<std::string> g_script_logged;
+
+bool LogInv() { return ge::coop::g_net && REXCVAR_GET(ge_coop_log_inventory); }
+
+uint32_t Player(uint8_t* base, int i) { return i >= 0 && i < 4 ? LD32(base, kPlayerTable + 4 * i) : 0; }
+bool IsLocal(uint8_t* base, uint32_t player) { return player != 0 && int32_t(LD32(base, player + kViewport)) >= 0; }
+bool Alive(uint8_t* base, uint32_t player) {
+  return player != 0 && LD32(base, player + kDead) == 0 && LD32(base, player + kBondProp) != 0;
+}
+int LocalBond(uint8_t* base) {
+  for (int i = 0; i < 4; ++i)
+    if (IsLocal(base, Player(base, i))) return i;
+  return -1;
+}
+
+// Runs Fn with player `target` as the current player (sub_820C9B40), then
+// switches back; Fn's results (r3, f1) are kept.
+template <void (*Fn)(PPCContext&, uint8_t*)>
+void RunAs(PPCContext& ctx, uint8_t* base, int target) {
+  const uint32_t cur = LD32(base, kCurrentPlayerIndex);
+  if (uint32_t(target) == cur) {
+    Fn(ctx, base);
+    return;
+  }
+  {
+    ge::coop::GuestFrame frame(ctx);
+    ctx.r3.u64 = uint32_t(target);
+    sub_820C9B40(ctx, base);
+  }
+  Fn(ctx, base);
+  {
+    ge::coop::GuestFrame frame(ctx);
+    ctx.r3.u64 = cur;
+    sub_820C9B40(ctx, base);
+  }
+}
+
+// Inventory entries: (type, value).
+std::vector<std::pair<uint32_t, uint32_t>> Inventory(uint8_t* base, uint32_t player) {
+  std::vector<std::pair<uint32_t, uint32_t>> out;
+  if (player == 0) return out;
+  const uint32_t head = LD32(base, player + kInventory);
+  uint32_t e = head;
+  for (int n = 0; e != 0 && n < 100; ++n) {
+    out.push_back({LD32(base, e), LD32(base, e + 4)});
+    e = LD32(base, e + 12);
+    if (e == head) break;
+  }
+  return out;
+}
+bool Carries(uint8_t* base, uint32_t player, uint32_t type, uint32_t value) {
+  for (const auto& [t, v] : Inventory(base, player))
+    if (t == type && v == value) return true;
+  return false;
+}
+std::string InventoryText(uint8_t* base, uint32_t player) {
+  std::string out;
+  for (const auto& [t, v] : Inventory(base, player))
+    out += t == 1 ? fmt::format(" w{}", v) : t == 2 ? fmt::format(" p{:08X}", v) : fmt::format(" t{}:{}", t, v);
+  return out.empty() ? " (empty)" : out;
+}
+
+// What a pickup is, before it is taken (a weapon taken may be freed).
+ge::coop::ShareInfo DescribeProp(uint8_t* base, uint32_t prop) {
+  ge::coop::ShareInfo info;
+  info.prop = prop;
+  const uint32_t obj = prop != 0 ? LD32(base, prop + 8) : 0;
+  if (obj != 0) {
+    info.objtype = base[obj + 3];
+    if (info.objtype == kObjWeapon) info.weapon = base[obj + 0x80];
+  }
+  if (prop != 0) std::memcpy(info.pos, base + prop + 12, 12);
+  return info;
+}
+
+// The pickup another PC's Bond took, in this PC's level: the same prop if it is
+// still there and the same kind of thing, else the nearest such one (a gun a
+// guard dropped is made on each PC and has its own prop on each).
+uint32_t FindPickup(uint8_t* base, const ge::coop::ShareInfo& info) {
+  float px, py, pz;
+  {
+    uint32_t v[3];
+    std::memcpy(v, info.pos, 12);
+    float f[3];
+    for (int k = 0; k < 3; ++k) {
+      v[k] = __builtin_bswap32(v[k]);
+      std::memcpy(&f[k], &v[k], 4);
+    }
+    px = f[0], py = f[1], pz = f[2];
+  }
+  uint32_t best = 0;
+  float best_d = 100.f;
+  uint32_t prop = LD32(base, kPropList);
+  for (int n = 0; prop != 0 && n < 4000; ++n, prop = LD32(base, prop + 40)) {
+    if (base[prop] != 1 && base[prop] != 4) continue;
+    const uint32_t obj = LD32(base, prop + 8);
+    if (obj == 0 || base[obj + 3] != info.objtype) continue;
+    if (info.objtype == kObjWeapon && int32_t(base[obj + 0x80]) != info.weapon) continue;
+    const float dx = LDF(base, prop + 12) - px, dy = LDF(base, prop + 16) - py, dz = LDF(base, prop + 20) - pz;
+    const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (prop == info.prop && d < 60.f) return prop;
+    if (d < best_d) {
+      best_d = d;
+      best = prop;
+    }
+  }
+  return best;
+}
+
+// A Bond takes a pickup: the game's pickup (sub_820E1868), then the others hear
+// of it. A pickup walked over and used up (TICKOP_FREE) that has a match id
+// (prop+56 / +60) the match itself sends to the other PCs (sub_8216BCE8, cut
+// in Separate below); the others (a key or another item a Bond carries, a
+// gun a guard dropped: each PC makes its own) are sent here.
+void PickupShared(PPCContext& ctx, uint8_t* base, const ge::coop::ShareInfo& info, bool walked) {
+  const bool has_match_id = int32_t(LD32(base, info.prop + 56)) != -1 || int32_t(LD32(base, info.prop + 60)) != -1;
+  __imp__sub_820E1868(ctx, base);
+  const uint32_t op = ctx.r3.u32;
+  if (op == 0) return;
+  const bool match_sends = walked && op == 1 && has_match_id;
+  ge::coop::ShareInfo sent = info;
+  sent.holds = Carries(base, LD32(base, kCurrentPlayer), 2, info.prop);
+  if (g_rules.shared_pickups && !match_sends) ge::coop::NetShare(base, ge::coop::kSharePickup, sent);
+  else if (!g_rules.shared_pickups && sent.holds) ge::coop::NetShare(base, ge::coop::kShareHeld, sent);
+  static int logged = 0;
+  if (logged++ < 60)
+    REXKRNL_INFO("GECOOP pickup: player {} took {:08X} (object type {}, weapon {}){}{}", LD32(base, kCurrentPlayerIndex),
+                 info.prop, info.objtype, info.weapon, sent.holds ? ", carried" : "",
+                 !g_rules.shared_pickups ? ", still there for the others"
+                 : match_sends           ? ", gone for everyone (the match's message)"
+                                         : ", gone for everyone");
+}
+
+// The setup's intro records (N64 SetupIntro*): sizes by type.
+void GiveStartKit(PPCContext& ctx, uint8_t* base, uint32_t player) {
+  ge::coop::GuestFrame frame(ctx);
+  // A co-op Bond's start takes the solo set-up of Bond's body (sub_820B5A38
+  // with one player: the level's Bond, his body made in the right hand's
+  // weapon buffer for the intro), which locks both hands' models
+  // (remove_item_in_hand); solo unlocks them when the intro ends, which a
+  // match has none of, so a co-op Bond never saw his gun or hands (the HUD and
+  // firing worked). This PC's own Bond is never drawn here, so its hands are
+  // unlocked and its weapon models load into that buffer as in solo. Another
+  // PC's Bond keeps its lock: its body here lives in that buffer.
+  if (IsLocal(base, player)) {
+    if (LogInv() && (LD32(base, player + kHandLock) || LD32(base, player + kHandLock + 4)))
+      REXKRNL_INFO("GECOOP start kit: hands unlocked (were {} {})", LD32(base, player + kHandLock),
+                   LD32(base, player + kHandLock + 4));
+    ST32(base, player + kHandLock, 0);
+    ST32(base, player + kHandLock + 4, 0);
+  }
+  sub_820C08D8(ctx, base);  // empty the inventory
+  for (uint32_t off = kAmmoHeld; off < kAmmoHeldEnd; off += 4) ST32(base, player + off, 0);
+  sub_8213D740(ctx, base);  // the demo flag the intro records carry
+  const uint32_t demo = ctx.r3.u32;
+  uint32_t rec = LD32(base, kSetupIntro);
+  for (int n = 0; rec != 0 && n < 256; ++n) {
+    const uint32_t type = LD32(base, rec);
+    if (type == 9) break;  // end
+    switch (type) {
+      case 0: rec += 12; break;  // spawn
+      case 1:                    // item: right hand, left hand (-1 none)
+        if (LD32(base, rec + 12) == demo) {
+          ctx.r3.u64 = LD32(base, rec + 4);
+          sub_820BFE00(ctx, base);  // the item's thrown model (grenade, mine...), as begin-life does
+          if (int32_t(LD32(base, rec + 8)) >= 0) {
+            ctx.r3.u64 = LD32(base, rec + 8);
+            sub_820BFE00(ctx, base);
+          }
+          ctx.r3.u64 = LD32(base, rec + 4);
+          if (int32_t(LD32(base, rec + 8)) >= 0) {
+            ctx.r4.u64 = LD32(base, rec + 8);
+            sub_820C0EA0(ctx, base);  // bondinvAddDoublesInvItem
+          } else {
+            sub_820C0E00(ctx, base);  // bondinvAddInvItem
+          }
+        }
+        rec += 16;
+        break;
+      case 2:  // ammo: type, amount
+        if (LD32(base, rec + 12) == demo) {
+          ctx.r3.u64 = LD32(base, rec + 4);
+          ctx.r4.u64 = LD32(base, rec + 8);
+          sub_820AA8E8(ctx, base);
+        }
+        rec += 16;
+        break;
+      case 3: rec += 32; break;            // swirl
+      case 4: case 5: rec += 8; break;     // animation, cuff
+      case 6: rec += 40; break;            // camera
+      case 7: rec += 12; break;            // watch
+      case 8: rec += 8; break;             // credits
+      default:
+        REXKRNL_WARN("GECOOP start kit: unknown intro record type {} at {:08X}", type, rec);
+        rec = 0;
+        break;
+    }
+  }
+  ctx.r3.u64 = kItemFist;
+  sub_820C0E00(ctx, base);
+  ctx.r3.u64 = 1;
+  ctx.r4.u64 = LD32(base, kStartWeapons + 4);
+  sub_820A0CF8(ctx, base);  // left hand
+  ctx.r3.u64 = 0;
+  ctx.r4.u64 = LD32(base, kStartWeapons);
+  sub_820A0CF8(ctx, base);  // right hand
+}
+
+void ShowLine(PPCContext& ctx, uint8_t* base, const std::string& text) {
+  if (!ge::SetGameText(base, 0xF0B7u, text)) return;
+  ge::coop::ShowScriptText(ctx, base, 0xF0B7u, false);
+}
+
+}  // namespace
+
+namespace ge::coop {
+
+bool CurrentPlayerLocal(uint8_t* base) { return IsLocal(base, LD32(base, kCurrentPlayer)); }
+
+bool OutOfRespawns(int player) {
+  return g_net && g_rules.respawns >= 0 && player >= 0 && player < 4 && g_respawns_used[player] >= g_rules.respawns;
+}
+
+void RulesStageStart(uint8_t* base, bool net, const LobbyChoice& lobby) {
+  (void)base;
+  std::fill(std::begin(g_respawns_used), std::end(g_respawns_used), 0);
+  g_script_logged.clear();
+  g_rules = Rules{};
+  if (!net) return;
+  if (lobby.on) {
+    g_rules.respawns = lobby.respawns;
+    g_rules.shared_pickups = lobby.shared_pickups;
+  } else {
+    g_rules.respawns = REXCVAR_GET(ge_coop_respawns);
+    g_rules.shared_pickups = REXCVAR_GET(ge_coop_shared_pickups);
+  }
+  REXKRNL_INFO("GECOOP rules: respawns {}, pickups {}{}",
+               g_rules.respawns < 0 ? std::string("unlimited") : std::to_string(g_rules.respawns),
+               g_rules.shared_pickups ? "shared" : "separate", lobby.on ? " (the lobby's choice)" : " (test cvars)");
+}
+
+bool RemapRespawnText(uint8_t* base, uint32_t& id) {
+  if (!g_net || g_rules.respawns < 0) return false;
+  const int cur = int(LD32(base, kCurrentPlayerIndex));
+  const uint32_t player = Player(base, cur);
+  if (!IsLocal(base, player) || LD32(base, player + kDead) == 0) return false;
+  const int left = std::max(0, g_rules.respawns - g_respawns_used[cur]);
+  const std::string text = left == 0 ? "no respawns left" : fmt::format("press start ({} left)", left);
+  if (!SetGameText(base, 0xF0B6u, text)) return false;
+  id = 0xF0B6u;
+  return true;
+}
+
+void ApplyShare(PPCContext& ctx, uint8_t* base, ShareKind kind, const ShareInfo& info, int origin) {
+  if (kind == kSharePickup || kind == kShareHeld) {
+    if (kind != kSharePickup) return;
+    const uint32_t prop = FindPickup(base, info);
+    if (prop == 0) {
+      REXKRNL_INFO("GECOOP pickup: player {} took {:08X} (object type {}, weapon {}); already gone here",
+                   origin, info.prop, info.objtype, info.weapon);
+      return;
+    }
+    {
+      GuestFrame frame(ctx);
+      ctx.r3.u64 = prop;
+      ctx.r4.u64 = uint32_t(kTickOpDisable);
+      sub_820CF358(ctx, base);  // propExecuteTickOperation: out of the rooms and the prop list
+    }
+    REXKRNL_INFO("GECOOP pickup: player {} took {:08X} (object type {}, weapon {}); {:08X} taken out here", origin,
+                 info.prop, info.objtype, info.weapon, prop);
+    return;
+  }
+  // A switch or a gadget: a level object, the same prop on every PC.
+  uint32_t prop = LD32(base, kPropList), found = 0;
+  for (int n = 0; prop != 0 && n < 4000 && found == 0; ++n, prop = LD32(base, prop + 40))
+    if (prop == info.prop) found = prop;
+  const uint32_t obj = found != 0 ? LD32(base, found + 8) : 0;
+  if (obj == 0 || (base[found] != 1 && base[found] != 4)) {
+    REXKRNL_INFO("GECOOP {}: player {} used {:08X}; no such object here", kind == kShareGadget ? "gadget" : "switch",
+                 origin, info.prop);
+    return;
+  }
+  if (kind == kShareGadget) {
+    base[obj + 2] |= 0x40;  // PROPSTATE_ACTIVATED: IFBondUsedGadgetOnObject
+    REXKRNL_INFO("GECOOP gadget: player {} used a gadget on {:08X}", origin, found);
+    return;
+  }
+  // propobjInteract here, as the Bond's use: its alarm, its "activated" mark
+  // and its linked door. Its pickup (an object taken when used) came as a
+  // pickup of its own.
+  const uint32_t flags = LD32(base, obj + 8);
+  if (flags & 0x00080000u) ST32(base, obj + 8, flags & ~0x00080000u);
+  {
+    GuestFrame frame(ctx);
+    g_applying = true;
+    ctx.r3.u64 = found;
+    sub_820E3DF0(ctx, base);
+    g_applying = false;
+  }
+  if (flags & 0x00080000u) ST32(base, obj + 8, LD32(base, obj + 8) | 0x00080000u);
+  REXKRNL_INFO("GECOOP switch: player {} used {:08X} (object type {}); used here too", origin, found, base[obj + 3]);
+}
+
+void RulesFrame(PPCContext& ctx, uint8_t* base) {
+  if (!g_net) return;
+  if (REXCVAR_GET(ge_coop_test_inventory)) {
+    REXCVAR_SET(ge_coop_test_inventory, false);
+    for (int i = 0; i < 4; ++i)
+      if (const uint32_t p = Player(base, i))
+        REXKRNL_INFO("GECOOP test: player {} ({}, {}) carries{}", i, IsLocal(base, p) ? "here" : "remote",
+                     LD32(base, p + kDead) ? "down" : "up", InventoryText(base, p));
+  }
+  const int me = LocalBond(base);
+  if (me < 0) return;
+  if (const int tags = REXCVAR_GET(ge_coop_test_list_tags); tags > 0) {
+    REXCVAR_SET(ge_coop_test_list_tags, 0);
+    for (int t = 0; t < tags; ++t) {
+      uint32_t obj;
+      {
+        GuestFrame frame(ctx);
+        ctx.r3.u64 = uint32_t(t);
+        sub_820CBF58(ctx, base);  // the object with this tag
+        obj = ctx.r3.u32;
+      }
+      if (obj == 0) continue;
+      const uint32_t prop = LD32(base, obj + 16);
+      const int16_t pad = int16_t((base[obj + 6] << 8) | base[obj + 7]);
+      REXKRNL_INFO("GECOOP test: tag {} object {:08X} type {} model {} pad {} prop {:08X} at ({:.0f}, {:.0f}, {:.0f}) "
+                   "flags {:08X} state {:08X}",
+                   t, obj, base[obj + 3], int16_t((base[obj + 4] << 8) | base[obj + 5]), pad, prop,
+                   prop ? LDF(base, prop + 12) : 0.f, prop ? LDF(base, prop + 16) : 0.f,
+                   prop ? LDF(base, prop + 20) : 0.f, LD32(base, obj + 8), LD32(base, obj + 100));
+    }
+  }
+  if (const int pad_index = REXCVAR_GET(ge_coop_test_warp_pad); pad_index >= 0) {
+    // The game's own "put the Bond here" (sub_820CA6D0, used by the exits and
+    // cut-scenes that move Bond to a pad): position, heading and pitch, floor
+    // tile (by its room and id, as those callers pass the pad's tile), the
+    // walk state, the body and the prop's rooms.
+    REXCVAR_SET(ge_coop_test_warp_pad, -1);
+    const uint32_t player = Player(base, me);
+    const uint32_t pad = LD32(base, 0x82F303B8u) + 44u * uint32_t(pad_index);
+    const uint32_t tile = LD32(base, pad + 40);
+    if (player != 0 && tile != 0 && Alive(base, player)) {
+      const int want = REXCVAR_GET(ge_coop_test_warp_yaw);
+      const float yaw = want >= 0 ? float(want) : LDF(base, player + 596);
+      GuestFrame frame(ctx);
+      for (int k = 0; k < 3; ++k) ST32(base, frame.args + 4 * k, LD32(base, pad + 4 * k));
+      ctx.r3.u64 = frame.args;
+      ctx.f1.f64 = yaw;
+      ctx.f2.f64 = 0.0;
+      ctx.r6.u64 = base[tile + 2];
+      ctx.r7.u64 = uint32_t(base[tile] << 8 | base[tile + 1]);
+      RunAs<sub_820CA6D0>(ctx, base, me);
+      const uint32_t prop = LD32(base, player + 428);
+      REXKRNL_INFO("GECOOP test: player {} moved to pad {} ({:.0f}, {:.0f}, {:.0f}), floor tile {:08X}, prop tile {:08X}",
+                   me, pad_index, LDF(base, prop + 12), LDF(base, prop + 16), LDF(base, prop + 20), tile,
+                   LD32(base, prop + 24));
+    }
+  }
+  if (const int body = REXCVAR_GET(ge_coop_test_warp_chr); body >= 0) {
+    // Beside a chr (a boss on a ledge no pad reaches: Cradle's Trevelyan): 60
+    // units from it toward this Bond, on the chr's own floor tile, facing it.
+    REXCVAR_SET(ge_coop_test_warp_chr, -1);
+    const uint32_t player = Player(base, me);
+    uint32_t chr_prop = 0;
+    uint32_t prop = LD32(base, kPropList);
+    for (int n = 0; prop != 0 && n < 4000; ++n, prop = LD32(base, prop + 40)) {
+      const uint32_t chr = base[prop] == 3 ? LD32(base, prop + 8) : 0;
+      if (chr != 0 && base[chr + 15] == body && base[chr + 7] != 4 && base[chr + 7] != 5) {
+        chr_prop = prop;
+        break;
+      }
+    }
+    const uint32_t tile = chr_prop != 0 ? LD32(base, chr_prop + 24) : 0;
+    if (player != 0 && tile != 0 && Alive(base, player)) {
+      const uint32_t me_prop = LD32(base, player + 428);
+      const float cx = LDF(base, chr_prop + 12), cy = LDF(base, chr_prop + 16), cz = LDF(base, chr_prop + 20);
+      float dx = LDF(base, me_prop + 12) - cx, dz = LDF(base, me_prop + 20) - cz;
+      const float d = std::sqrt(dx * dx + dz * dz);
+      dx = d > 1.f ? dx / d : 1.f;
+      dz = d > 1.f ? dz / d : 0.f;
+      const float yaw = std::fmod(std::atan2(dx, -dz) * 57.29578f + 360.f, 360.f);  // facing (-dx, -dz)
+      GuestFrame frame(ctx);
+      STF(base, frame.args + 0, cx + 60.f * dx);
+      STF(base, frame.args + 4, cy);
+      STF(base, frame.args + 8, cz + 60.f * dz);
+      ctx.r3.u64 = frame.args;
+      ctx.f1.f64 = yaw;
+      ctx.f2.f64 = 0.0;
+      ctx.r6.u64 = base[tile + 2];
+      ctx.r7.u64 = uint32_t(base[tile] << 8 | base[tile + 1]);
+      RunAs<sub_820CA6D0>(ctx, base, me);
+      REXKRNL_INFO("GECOOP test: player {} moved beside chr body {} (prop {:08X} at {:.0f}, {:.0f}, {:.0f}), now at {:.0f}, {:.0f}, {:.0f}",
+                   me, body, chr_prop, cx, cy, cz, LDF(base, me_prop + 12), LDF(base, me_prop + 16),
+                   LDF(base, me_prop + 20));
+    } else {
+      REXKRNL_INFO("GECOOP test: no living chr with body {}", body);
+    }
+  }
+  if (const int item = REXCVAR_GET(ge_coop_test_give_item); item >= 0) {
+    REXCVAR_SET(ge_coop_test_give_item, -1);
+    {
+      GuestFrame frame(ctx);
+      ctx.r3.u64 = uint32_t(item);
+      RunAs<sub_820C0E00>(ctx, base, me);
+    }
+    REXKRNL_INFO("GECOOP test: player {} given item {}: carries{}", me, item, InventoryText(base, Player(base, me)));
+  }
+  if (REXCVAR_GET(ge_coop_test_pickup) >= 0) {
+    const float range = float(REXCVAR_GET(ge_coop_test_pickup));
+    REXCVAR_SET(ge_coop_test_pickup, -1);
+    const uint32_t bond = LD32(base, Player(base, me) + kBondProp);
+    uint32_t best = 0;
+    float best_d = range > 0 ? range : 1e9f;
+    uint32_t prop = LD32(base, kPropList);
+    for (int n = 0; bond != 0 && prop != 0 && n < 4000; ++n, prop = LD32(base, prop + 40)) {
+      if (base[prop] != 1 && base[prop] != 4) continue;
+      const uint32_t obj = LD32(base, prop + 8);
+      if (obj == 0) continue;
+      const uint8_t t = base[obj + 3];
+      if (REXCVAR_GET(ge_coop_test_pickup_type) >= 0 ? t != REXCVAR_GET(ge_coop_test_pickup_type)
+                                                    : (t != kObjKey && t != kObjMagazine && t != kObjWeapon &&
+                                                       t != kObjAmmo && t != kObjArmour))
+        continue;
+      const float dx = LDF(base, prop + 12) - LDF(base, bond + 12), dz = LDF(base, prop + 20) - LDF(base, bond + 20);
+      const float d = std::sqrt(dx * dx + dz * dz);
+      if (d < best_d) {
+        best_d = d;
+        best = prop;
+      }
+    }
+    if (best == 0) {
+      REXKRNL_INFO("GECOOP test: no pickup in range");
+    } else {
+      const ShareInfo info = DescribeProp(base, best);
+      uint32_t op;
+      {
+        GuestFrame frame(ctx);
+        ctx.r3.u64 = best;
+        ctx.r4.u64 = 1;
+        RunAs<__imp__sub_820E1868>(ctx, base, me);  // as below, but by hand
+        op = ctx.r3.u32;
+      }
+      if (op != 0) {
+        {
+          GuestFrame frame(ctx);
+          ctx.r3.u64 = best;
+          ctx.r4.u64 = op;
+          sub_820CF358(ctx, base);  // what the prop tick does with the pickup's answer
+        }
+        ShareInfo sent = info;
+        sent.holds = Carries(base, Player(base, me), 2, best);
+        if (g_rules.shared_pickups) NetShare(base, kSharePickup, sent);
+        else if (sent.holds) NetShare(base, kShareHeld, sent);
+      }
+      REXKRNL_INFO("GECOOP test: player {} picks up {:08X} ({:.0f} away, object type {}, weapon {}): {}", me, best,
+                   best_d, info.objtype, info.weapon, op != 0 ? "taken" : "refused");
+    }
+  }
+  for (int which = 0; which < 2; ++which) {
+    const int type = which == 0 ? REXCVAR_GET(ge_coop_test_activate_type) : REXCVAR_GET(ge_coop_test_gadget_type);
+    if (type < 0) continue;
+    if (which == 0) REXCVAR_SET(ge_coop_test_activate_type, -1);
+    else REXCVAR_SET(ge_coop_test_gadget_type, -1);
+    const uint32_t bond = LD32(base, Player(base, me) + kBondProp);
+    uint32_t prop = LD32(base, kPropList), best = 0;
+    float best_d = 1e9f;
+    for (int n = 0; bond != 0 && prop != 0 && n < 4000; ++n, prop = LD32(base, prop + 40)) {
+      if (base[prop] != 1) continue;
+      const uint32_t obj = LD32(base, prop + 8);
+      if (obj == 0 || base[obj + 3] != type) continue;
+      const float dx = LDF(base, prop + 12) - LDF(base, bond + 12), dz = LDF(base, prop + 20) - LDF(base, bond + 20);
+      const float d = std::sqrt(dx * dx + dz * dz);
+      if (d < best_d) {
+        best_d = d;
+        best = prop;
+      }
+    }
+    if (best == 0) {
+      REXKRNL_INFO("GECOOP test: no object of type {}", type);
+      continue;
+    }
+    const uint32_t obj = LD32(base, best + 8);
+    if (which == 0) {
+      GuestFrame frame(ctx);
+      g_player_interact = true;
+      ctx.r3.u64 = best;
+      RunAs<sub_820E3DF0>(ctx, base, me);  // the override below shares it
+      g_player_interact = false;
+    } else {
+      base[obj + 2] |= 0x40;
+      NetShare(base, kShareGadget, DescribeProp(base, best));
+    }
+    REXKRNL_INFO("GECOOP test: player {} {} object {:08X} (type {}, {:.0f} away): state {:02X}, runtime flags {:08X}",
+                 me, which == 0 ? "uses" : "uses a gadget on", best, type, best_d, base[obj + 2], LD32(base, obj + 100));
+  }
+}
+
+}  // namespace ge::coop
+
+// ---------------------------------------------------------------- hooks ---
+
+// bondinvReinitInv: empties the current player's inventory.
+extern "C" REX_FUNC(sub_820C08D8) {
+  if (LogInv())
+    REXKRNL_INFO("GECOOP inv emptied: player {} lr {:08X} frame {} had{}", LD32(base, kCurrentPlayerIndex),
+                 uint32_t(ctx.lr), LD32(base, kLevelFrame), InventoryText(base, LD32(base, kCurrentPlayer)));
+  __imp__sub_820C08D8(ctx, base);
+}
+
+// bondinvAddInvItem (r3 the item).
+extern "C" REX_FUNC(sub_820C0E00) {
+  const uint32_t item = ctx.r3.u32, lr = uint32_t(ctx.lr);
+  __imp__sub_820C0E00(ctx, base);
+  if (LogInv())
+    REXKRNL_INFO("GECOOP inv item {} added: player {} lr {:08X} frame {} now{}", item, LD32(base, kCurrentPlayerIndex),
+                 lr, LD32(base, kLevelFrame), InventoryText(base, LD32(base, kCurrentPlayer)));
+}
+
+// A match's spawn faces a random way (mp_respawn_handler); a solo start faces
+// the way its start point does (the setup sub_820BFF40: yaw = c - atan2 of the
+// pad's look). The intro's swirl is drawn round Bond's start and facing, so
+// with a random facing it went round the far side of Dam's cliffs, and co-op
+// Bonds started facing away from where the level begins. Face the start point
+// the Bond was put on (the spawn list's pad at its position), as solo does.
+static void FaceStartPad(PPCContext& ctx, uint8_t* base, uint32_t player) {
+  constexpr uint32_t kSpawnList = 0x82F1F150u, kSpawnCount = 0x82F1F89Cu;
+  constexpr uint32_t kYawBase = 0x820019BCu, kRadToDeg = 0x820037E4u;  // the setup's constants
+  const float x = LDF(base, player + 1328u), z = LDF(base, player + 1336u);
+  const uint32_t count = std::min<uint32_t>(LD32(base, kSpawnCount), 64u);
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t pad = LD32(base, kSpawnList + 4u * i);
+    if (pad == 0 || std::fabs(LDF(base, pad) - x) > 1.f || std::fabs(LDF(base, pad + 8u) - z) > 1.f) continue;
+    const float lx = LDF(base, pad + 24u), lz = LDF(base, pad + 32u);
+    if (lx == 0.f && lz == 0.f) return;
+    float yaw;
+    {
+      ge::coop::GuestFrame call(ctx);
+      ctx.f1.f64 = lx;
+      ctx.f2.f64 = lz;
+      sub_8210AE20(ctx, base);  // as the setup turns a start's look into its yaw
+      yaw = LDF(base, kYawBase) - float(ctx.f1.f64);
+    }
+    STF(base, player + 596u, yaw * LDF(base, kRadToDeg));
+    STF(base, player + 1472u, -std::sin(yaw));
+    STF(base, player + 1480u, std::cos(yaw));
+    return;
+  }
+}
+
+// The match's spawn and respawn of the current player (N64 mp_respawn_handler).
+extern "C" REX_FUNC(sub_820BF568) {
+  if (!ge::coop::g_net) {
+    __imp__sub_820BF568(ctx, base);
+    return;
+  }
+  const int cur = int(LD32(base, kCurrentPlayerIndex));
+  const uint32_t player = LD32(base, kCurrentPlayer);
+  const bool respawn = player != 0 && LD32(base, player + kDead) != 0;
+  // What it carried that it keeps.
+  std::vector<uint32_t> keep_props, keep_items;
+  if (respawn)
+    for (const auto& [t, v] : Inventory(base, player)) {
+      if (t == 2 && v != 0) keep_props.push_back(v);
+      if (t == 1 && v >= kFirstMissionItem && v <= kLastMissionItem) keep_items.push_back(v);
+    }
+  __imp__sub_820BF568(ctx, base);
+  if (player == 0) return;
+  FaceStartPad(ctx, base, player);
+  GiveStartKit(ctx, base, player);
+  std::string kept;
+  {
+    ge::coop::GuestFrame frame(ctx);
+    for (const uint32_t prop : keep_props) {
+      if (Carries(base, player, 2, prop)) continue;
+      ctx.r3.u64 = prop;
+      sub_820C10B0(ctx, base);  // bondinvAddPropToInv
+      kept += fmt::format(" p{:08X}", prop);
+    }
+    for (const uint32_t item : keep_items) {
+      if (Carries(base, player, 1, item)) continue;
+      ctx.r3.u64 = item;
+      sub_820C0E00(ctx, base);
+      kept += fmt::format(" w{}", item);
+    }
+  }
+  const bool local = IsLocal(base, player);
+  if (respawn && local && cur >= 0 && cur < 4) ++g_respawns_used[cur];
+  REXKRNL_INFO("GECOOP {} player {} ({}): carries{}{}{}", respawn ? "respawn" : "spawn", cur,
+               local ? "here" : "remote", InventoryText(base, player), kept.empty() ? "" : "; kept:", kept);
+  if (respawn && local && g_rules.respawns >= 0) {
+    const int left = std::max(0, g_rules.respawns - g_respawns_used[cur]);
+    ShowLine(ctx, base,
+             left == 0 ? std::string("Last life: no respawns left")
+                       : fmt::format("{} respawn{} left", left, left == 1 ? "" : "s"));
+  }
+}
+
+// A button just pressed (r3 controller, r4 mask). The death handler's START
+// check: no respawn once a Bond has used its respawns.
+extern "C" REX_FUNC(sub_820A0548) {
+  const uint32_t lr = uint32_t(ctx.lr);
+  if (ge::coop::g_net && g_rules.respawns >= 0 && (lr == kRespawnStart || lr == kRespawnStartSolo)) {
+    const int cur = int(LD32(base, kCurrentPlayerIndex));
+    if (cur >= 0 && cur < 4 && IsLocal(base, Player(base, cur)) && g_respawns_used[cur] >= g_rules.respawns) {
+      ctx.r3.u64 = 0;
+      return;
+    }
+  }
+  __imp__sub_820A0548(ctx, base);
+}
+
+// bondinvHasInvItem (r3 the item). A co-op death drops the Bond's weapons
+// (drop_inventory) but not the mission items it keeps.
+extern "C" REX_FUNC(sub_820C0C08) {
+  if (ge::coop::g_net && ctx.lr == kDropHasItem && ctx.r3.u32 >= kFirstMissionItem && ctx.r3.u32 <= kLastMissionItem) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_820C0C08(ctx, base);
+}
+
+// The gun put down (sub_820C9F20, r3 the hand; the gun tick at 0x820AC020):
+// the weapon object the Bond's body holds is only marked to go (object
+// runtime bit 4); chrTick (sub_8211E840) frees it (sub_820E0358(obj, 1)) the
+// next time it ticks the body. This PC's own Bond's body is not ticked while
+// it plays in first person, so it kept the old gun (a Bond on fists still held
+// its gun when seen from outside, and a gun drawn again was not given back, the
+// old one being freed later). Free it now, as chrTick would.
+extern "C" REX_FUNC(sub_820C9F20) {
+  const uint32_t hand = ctx.r3.u32;
+  __imp__sub_820C9F20(ctx, base);
+  if (!ge::coop::g_net || hand > 1 || !ge::coop::CurrentPlayerLocal(base)) return;
+  const uint32_t player = LD32(base, kCurrentPlayer);
+  const uint32_t prop = player ? LD32(base, player + 428) : 0;
+  const uint32_t chr = prop ? LD32(base, prop + 8) : 0;
+  const uint32_t held = chr ? LD32(base, chr + 352 + 4 * hand) : 0;
+  const uint32_t obj = held ? LD32(base, held + 8) : 0;
+  if (!obj || !(LD32(base, obj + 100) & 4u)) return;
+  ge::coop::GuestFrame frame(ctx);
+  ctx.r3.u64 = obj;
+  ctx.r4.u64 = 1;
+  sub_820E0358(ctx, base);
+}
+
+// propPickupByPlayer (r3 prop, r4 show the message). Online only the PC whose
+// Bond it is takes a pickup; the others hear of it.
+extern "C" REX_FUNC(sub_820E1868) {
+  const uint32_t lr = uint32_t(ctx.lr);
+  const bool by_bond = lr == kWalkOverPickup || (lr == kInteractPickup && g_player_interact);
+  if (!ge::coop::g_net || !by_bond) {
+    __imp__sub_820E1868(ctx, base);
+    return;
+  }
+  if (!ge::coop::CurrentPlayerLocal(base)) {
+    static int logged = 0;
+    if (logged++ < 10)
+      REXKRNL_INFO("GECOOP pickup: player {} (another PC's Bond) at {:08X} here: left to its own PC",
+                   LD32(base, kCurrentPlayerIndex), ctx.r3.u32);
+    ctx.r3.u64 = 0;
+    return;
+  }
+  PickupShared(ctx, base, DescribeProp(base, ctx.r3.u32), lr == kWalkOverPickup);
+}
+
+// The match's message that a pickup walked over is gone (r3 its match id). In
+// Separate each PC keeps its own.
+extern "C" REX_FUNC(sub_8216BCE8) {
+  if (ge::coop::g_net && !g_rules.shared_pickups && (ctx.lr == 0x820E2378u || ctx.lr == 0x820E2398u)) return;
+  __imp__sub_8216BCE8(ctx, base);
+}
+
+// propobjInteract (r3 prop): a Bond's own use of an object goes to the other PCs.
+extern "C" REX_FUNC(sub_820E3DF0) {
+  const uint32_t prop = ctx.r3.u32;
+  const bool by_bond = ge::coop::g_net && !g_applying && (ctx.lr == kPlayerInteract || g_player_interact) &&
+                       ge::coop::CurrentPlayerLocal(base);
+  if (!by_bond) {
+    __imp__sub_820E3DF0(ctx, base);
+    return;
+  }
+  const ge::coop::ShareInfo info = DescribeProp(base, prop);
+  const bool was = g_player_interact;
+  g_player_interact = true;
+  __imp__sub_820E3DF0(ctx, base);
+  g_player_interact = was;
+  ge::coop::NetShare(base, ge::coop::kShareActivate, info);
+  REXKRNL_INFO("GECOOP switch: player {} used {:08X} (object type {})", LD32(base, kCurrentPlayerIndex), prop,
+               info.objtype);
+}
+
+// propFindForInteract: at a gadget's use, the object the gadget is used on (the
+// caller then sets its state bit 0x40).
+extern "C" REX_FUNC(sub_820CDE10) {
+  const bool gadget = ge::coop::g_net && ctx.lr == kGadgetFind;
+  __imp__sub_820CDE10(ctx, base);
+  if (!gadget || ctx.r3.u32 == 0 || !ge::coop::CurrentPlayerLocal(base)) return;
+  const uint32_t prop = ctx.r3.u32;
+  ge::coop::NetShare(base, ge::coop::kShareGadget, DescribeProp(base, prop));
+  REXKRNL_INFO("GECOOP gadget: player {} used a gadget on {:08X}", LD32(base, kCurrentPlayerIndex), prop);
+}
+
+// ---- the level scripts' checks of Bond, with every living Bond counting ----
+
+namespace {
+// Each different answer once per stage (a check runs every frame).
+void LogScript(const std::string& what, int player, int cur) {
+  if (g_script_logged.size() >= 200 || !g_script_logged.insert(fmt::format("{}/{}/{}", what, player, cur)).second) return;
+  REXKRNL_INFO("GECOOP script: {} by player {} (the script's Bond, player {}, is not)", what, player, cur);
+}
+}  // namespace
+
+// chrGetDistanceFromBondToPad (r3 chr, r4 pad) -> f1: the nearest living Bond's.
+extern "C" REX_FUNC(sub_82126600) {
+  const uint32_t lr = uint32_t(ctx.lr);
+  if (!ge::coop::g_net || (lr != kAiPadDistance1 && lr != kAiPadDistance2)) {
+    __imp__sub_82126600(ctx, base);
+    return;
+  }
+  const uint32_t r3 = ctx.r3.u32, r4 = ctx.r4.u32;
+  const int cur = int(LD32(base, kCurrentPlayerIndex));
+  __imp__sub_82126600(ctx, base);
+  double best = ctx.f1.f64;
+  int who = cur;
+  if (!Alive(base, Player(base, cur))) best = 1e30;
+  for (int i = 0; i < 4; ++i) {
+    if (i == cur || !Alive(base, Player(base, i))) continue;
+    double d;
+    {
+      ge::coop::GuestFrame frame(ctx);
+      ctx.r3.u64 = r3;
+      ctx.r4.u64 = r4;
+      RunAs<__imp__sub_82126600>(ctx, base, i);
+      d = ctx.f1.f64;
+    }
+    if (d < best) {
+      best = d;
+      who = i;
+    }
+  }
+  if (best >= 1e30) return;  // no living Bond: the game's own answer
+  if (who != cur) LogScript(fmt::format("near pad {}", r4), who, cur);
+  ctx.f1.f64 = best;
+}
+
+// IFBondInRoomWithPad (r3 chr, r4 pad) -> r3.
+extern "C" REX_FUNC(sub_821275D0) {
+  if (!ge::coop::g_net || ctx.lr != kAiInRoomWithPad) {
+    __imp__sub_821275D0(ctx, base);
+    return;
+  }
+  const uint32_t r3 = ctx.r3.u32, r4 = ctx.r4.u32;
+  const int cur = int(LD32(base, kCurrentPlayerIndex));
+  __imp__sub_821275D0(ctx, base);
+  if (ctx.r3.u32 != 0 && Alive(base, Player(base, cur))) return;
+  for (int i = 0; i < 4; ++i) {
+    if (i == cur || !Alive(base, Player(base, i))) continue;
+    bool in;
+    {
+      ge::coop::GuestFrame frame(ctx);
+      ctx.r3.u64 = r3;
+      ctx.r4.u64 = r4;
+      RunAs<__imp__sub_821275D0>(ctx, base, i);
+      in = ctx.r3.u32 != 0;
+    }
+    if (in) {
+      LogScript(fmt::format("in the room with pad {}", r4), i, cur);
+      ctx.r3.u64 = 1;
+      return;
+    }
+  }
+}
+
+// The current player's item in a hand (r3 0 right, 1 left). IFBondHasItemEquipped
+// (r31 at the command, its item at +1): any living Bond's.
+extern "C" REX_FUNC(sub_820A0D30) {
+  const uint32_t lr = uint32_t(ctx.lr);
+  if (!ge::coop::g_net || (lr != kAiHandItem1 && lr != kAiHandItem2)) {
+    __imp__sub_820A0D30(ctx, base);
+    return;
+  }
+  const uint32_t hand = ctx.r3.u32;
+  const uint32_t want = base[ctx.r31.u32 + 1];
+  const int cur = int(LD32(base, kCurrentPlayerIndex));
+  __imp__sub_820A0D30(ctx, base);
+  if (ctx.r3.u32 == want) return;
+  const uint32_t mine = ctx.r3.u32;
+  for (int i = 0; i < 4; ++i) {
+    if (i == cur || !Alive(base, Player(base, i))) continue;
+    uint32_t item;
+    {
+      ge::coop::GuestFrame frame(ctx);
+      ctx.r3.u64 = hand;
+      RunAs<__imp__sub_820A0D30>(ctx, base, i);
+      item = ctx.r3.u32;
+    }
+    if (item == want) {
+      LogScript(fmt::format("item {} in hand", want), i, cur);
+      ctx.r3.u64 = want;
+      return;
+    }
+  }
+  ctx.r3.u64 = mine;
+}
+
+// getCurrentPlayerProp. IFBondYPosLessThan: the lowest living Bond.
+extern "C" REX_FUNC(sub_820B3C98) {
+  if (!ge::coop::g_net || ctx.lr != kAiBondProp) {
+    __imp__sub_820B3C98(ctx, base);
+    return;
+  }
+  __imp__sub_820B3C98(ctx, base);
+  const int cur = int(LD32(base, kCurrentPlayerIndex));
+  uint32_t best = Alive(base, Player(base, cur)) ? ctx.r3.u32 : 0;
+  int who = cur;
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t p = Player(base, i);
+    if (i == cur || !Alive(base, p)) continue;
+    const uint32_t prop = LD32(base, p + kBondProp);
+    if (best == 0 || LDF(base, prop + 16) < LDF(base, best + 16)) {
+      best = prop;
+      who = i;
+    }
+  }
+  if (best == 0) return;
+  if (who != cur) LogScript("lowest Bond (height check)", who, cur);
+  ctx.r3.u64 = best;
+}
