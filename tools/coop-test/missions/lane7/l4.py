@@ -1,0 +1,563 @@
+# l4.py: lane 4's shared helpers on top of objlib/natlib (import after sys.path is set)
+import math, os, struct, sys, time
+from objlib import *
+from natlib import *
+
+CAM = 0x82F1F920
+MATCH = 0x830878DC
+MENU = 0x8272B35C
+AITABLE = 0x82F303B4
+W = {1: 'fist', 4: 'pp7', 5: 'pp7sil', 6: 'dd44', 7: 'klobb', 8: 'kf7', 9: 'zmg', 10: 'd5k', 11: 'd5ksil', 12: 'phantom',
+     13: 'ar33', 14: 'rcp90', 15: 'shotgun', 16: 'autoshot', 17: 'sniper', 18: 'cougar', 19: 'goldengun', 20: 'silverpp7',
+     21: 'goldpp7', 22: 'laser', 23: 'watchlaser', 24: 'gl', 25: 'rocket', 26: 'grenade', 27: 'timedmine', 28: 'proxmine',
+     29: 'remotemine', 30: 'detonator', 31: 'taser', 32: 'tank'}
+T0 = time.time()
+
+
+def say(*a):
+    print('%6.1f' % (time.time() - T0), *a, flush=True)
+
+
+def wait_fp(P, secs=150):
+    t0 = time.time()
+    while time.time() - t0 < secs and not (P.h.u32(CAM) == 4 and P.g.u32(CAM) == 4):
+        time.sleep(0.3)
+    time.sleep(1.5)
+    say('first person on both:', P.h.u32(CAM), P.g.u32(CAM), 'stage', P.h.stage(), P.g.stage())
+
+
+def flags(P):
+    return 'flags h %08X g %08X' % (P.h.u32(STAGE_FLAGS), P.g.u32(STAGE_FLAGS))
+
+
+def wait_flag(P, bit, secs, who=None):
+    x = who or P.h
+    t0 = time.time()
+    while time.time() - t0 < secs:
+        if x.u32(STAGE_FLAGS) & bit:
+            return time.time() - t0
+        time.sleep(0.25)
+    return None
+
+
+def ailist_of(x, chr_):
+    """(list id, offset, saved-as) of a chr's AI: the table entry holding its list pointer."""
+    ai = x.u32(AITABLE)
+    ptr, off = x.u32(chr_ + 0x104), x.u32(chr_ + 0x108) >> 16
+    for k in range(400):
+        p = x.u32(ai + 8 * k)
+        if not p:
+            break
+        if p == ptr:
+            return x.u32(ai + 8 * k + 4), off
+    return ptr, off
+
+
+HOST = [None]   # the host's copy (set by Pair below)
+
+
+class Pair(Pair):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        HOST[0] = self.h
+
+
+def chr_by_num(x, num):
+    """The chr with this setup number. A guard spawned during play has the number a script gave it on the host only (the guest's
+    copy is 5042 up): on the guest it is the unnumbered chr that stands where the host's stands."""
+    for c in chrs(x):
+        if struct.unpack('>h', x.read(c[1], 2))[0] == num:
+            return c
+    if HOST[0] is None or x is HOST[0]:
+        return None
+    for c in chrs(HOST[0]):
+        if struct.unpack('>h', HOST[0].read(c[1], 2))[0] == num:
+            near = [(d2(q[2], c[2]) + abs(q[2][1] - c[2][1]), q) for q in chrs(x) if struct.unpack('>h', x.read(q[1], 2))[0] >= 5042]
+            near = [t for t in near if t[0] < 250]
+            return min(near, key=lambda t: t[0])[1] if near else None
+    return None
+
+
+def chr_text(x, body=None, num=None):
+    c = find_body(x, body) if body is not None else chr_by_num(x, num)
+    if not c:
+        return 'gone'
+    lid, off = ailist_of(x, c[1])
+    return 'act %d at (%.0f, %.0f, %.0f) list %X+%04X dmg %.1f/%.1f' % (
+        c[3], c[2][0], c[2][1], c[2][2], lid, off, x.f32(c[1] + 0xFC), x.f32(c[1] + 0x100))
+
+
+def props(x, types=None):
+    """Active props: (prop, prop type, obj, obj type, (x, y, z))."""
+    out = []
+    p = x.u32(PROPS)
+    n = 0
+    while p and n < 5000:
+        t = x.u8(p)
+        if t in (1, 2, 4):
+            o = x.u32(p + 8)
+            if o and (types is None or x.u8(o + 3) in types):
+                out.append((p, t, o, x.u8(o + 3), (x.f32(p + 12), x.f32(p + 16), x.f32(p + 20))))
+        p = x.u32(p + 40)
+        n += 1
+    return out
+
+
+def pickups(x):
+    out = []
+    for p, t, o, ot, pos in props(x, (4, 7, 8, 20, 21)):
+        w = x.u8(o + 0x80) if ot == 8 else None
+        out.append((p, o, ot, w, tuple(round(v) for v in pos), x.u32(o + 8)))
+    return out
+
+
+def inv(x, i):
+    p = player(x, i)
+    head = x.u32(p + 4744)
+    e, out = head, []
+    for _ in range(80):
+        if not e:
+            break
+        t, v = x.u32(e), x.u32(e + 4)
+        out.append(('w%d%s' % (v, ':' + W[v] if v in W else '')) if t == 1 else 'p%08X' % v if t == 2 else 't%d:%d' % (t, v))
+        e = x.u32(e + 12)
+        if e == head:
+            break
+    return out
+
+
+def hand(x, i):
+    return x.u32(player(x, i) + 2344)
+
+
+def ammo(x, i):
+    p = player(x, i)
+    return [x.u32(p + 4580 + 4 * k) for k in range(30)]
+
+
+def health(x, i):
+    p = player(x, i)
+    return x.f32(p + 484), x.u32(p + 480)
+
+
+def alive_chrs(x):
+    return sum(1 for c in chrs(x) if c[3] not in (4, 5))
+
+
+def objective_line(P):
+    a = (P.log_lines('COOPA', 'GECOOP objectives: status', 1) or ['-'])[0]
+    b = (P.log_lines('COOPB', 'objectives from the host', 1) or ['-'])[0]
+    return 'host[%s] guest[%s]' % (a, b)
+
+
+def tagged(P, n):
+    """{tag: (obj, type, model, pad, prop, (x, y, z))} from the guest's log (list_tags sent here)."""
+    import re
+    P.g.send('CVAR=ge_coop_test_list_tags=%d' % n)
+    time.sleep(1.5)
+    out = {}
+    for l in P.log_lines('COOPB', 'test: tag', 400):
+        m = re.search(r'tag (\d+) object ([0-9A-F]+) type (\d+) model (-?\d+) pad (-?\d+) prop ([0-9A-F]+) at \((-?\d+), (-?\d+), (-?\d+)\)', l)
+        if m:
+            t = int(m.group(1))
+            out[t] = (int(m.group(2), 16), int(m.group(3)), int(m.group(4)), int(m.group(5)), int(m.group(6), 16),
+                      (int(m.group(7)), int(m.group(8)), int(m.group(9))))
+    return out
+
+
+def guns_at(P, who, x, z, y=None):
+    """The copy `who` (0 host, 1 guest) turns to a point."""
+    g = (P.h, P.g)[who]
+    b = bpos(g, who)
+    turn_to(g, who, yaw_to(b[0], b[2], x, z), tol=2.0)
+    if y is not None:
+        aim_up(g, who, (x, y, z))
+
+
+def fine_turn(g, i, tx, tz, tol=1.0):
+    """Close heading loop for shooting (small stick steps near the target)."""
+    for _ in range(80):
+        b = bpos(g, i)
+        want = yaw_exact(b[0], b[2], tx, tz)
+        e = (want - yaw(g, i) + 540) % 360 - 180
+        if abs(e) < tol:
+            return True
+        mag = 24000 if abs(e) > 30 else (13000 if abs(e) > 5 else 9500)
+        g.send('R=%d,0,%d' % (mag if e > 0 else -mag, 3 if abs(e) > 30 else 1))
+        time.sleep(0.12)
+    return False
+
+
+def yaw_exact(fx, fz, tx, tz):
+    return math.degrees(math.atan2(-(tx - fx), tz - fz)) % 360
+
+
+def shoot_at(P, who, pos, shots=2, wait=1.0):
+    """The Bond on copy `who` aims at pos (x, y, z) with the look stick and fires."""
+    g = (P.h, P.g)[who]
+    fine_turn(g, who, pos[0], pos[2])
+    aim_up(g, who, pos)
+    fine_turn(g, who, pos[0], pos[2], tol=0.8)
+    g.send('FIRE=%d' % shots)
+    time.sleep(wait)
+
+
+AVOID = set()   # pads no script may put a Bond on (exit rooms)
+
+
+def _near_pads(x, pos, rmin=80, rmax=700, dy=150, n=6):
+    return [p[1] for p in pads_near(x, pos[0], pos[2], rmin, rmax, y=pos[1], dy=dy)][:n]
+
+
+def near_pads(x, pos, *a, **k):
+    return [p for p in _near_pads(x, pos, *a, **k) if p not in AVOID]
+
+
+def crashed(P):
+    import glob
+    out = []
+    for c in ('COOPA', 'COOPB'):
+        f = sorted(glob.glob(P.M + c + '/logs/*.log'), key=os.path.getmtime)[-1]
+        t = open(f, encoding='utf-8', errors='replace').read()
+        out.append((c, t.count('Game crashed'), t.count('[warn') + t.count('GECOOP warn')))
+    return out
+
+
+def ending(P, secs=60, shots=()):
+    """Watch the end of the mission on both PCs: camera modes, match state, menu, stage."""
+    t0 = time.time()
+    last = None
+    k = 0
+    while time.time() - t0 < secs:
+        s = (P.h.u32(CAM), P.g.u32(CAM), P.h.u32(MATCH), P.g.u32(MATCH), P.h.menu(), P.g.menu(), P.h.stage(), P.g.stage())
+        if s != last:
+            say('cam %d/%d match %d/%d menu %d/%d stage %d/%d' % s)
+            last = s
+        t = time.time() - t0
+        if k < len(shots) and t >= shots[k]:
+            P.shot('end%d' % k)
+            k += 1
+        if s[4] in (13, 14) and s[5] in (13, 14) and s[6] == 90 and s[7] == 90:
+            time.sleep(3)
+            P.shot('debrief')
+            return True
+        time.sleep(0.25)
+    return False
+
+
+# ---- exact turning (measured 2026-12-23: degrees a poll at each stick value), much faster than the closed loops above
+_YAW = [(9000, 0.03), (9500, 0.0525), (10500, 0.09), (11000, 0.118), (12000, 0.168), (13000, 0.23), (14000, 0.304), (16000, 0.479), (18000, 0.69), (20000, 0.95),
+        (22000, 1.242), (24000, 1.573), (26000, 1.95), (28000, 2.36), (30000, 2.81), (31500, 3.17), (32767, 3.5)]
+_PIT = _YAW
+
+
+def _mag(table, deg):
+    if deg <= table[0][1]:
+        return 0
+    for (m0, d0), (m1, d1) in zip(table, table[1:]):
+        if deg <= d1:
+            return int(m0 + (m1 - m0) * (math.sqrt(deg) - math.sqrt(d0)) / (math.sqrt(d1) - math.sqrt(d0)))
+    return table[-1][0]
+
+
+def _spin(table, e):
+    """[(stick, polls)] for a turn of e degrees."""
+    s = 1 if e > 0 else -1
+    e = abs(e)
+    full = table[-1][1]
+    n = int(e / full)
+    out = [(s * 32767, n)] if n else []
+    m = _mag(table, e - n * full)
+    if m:
+        out.append((s * m, 1))
+    return out
+
+
+def snap(g, i, tx, ty, tz, rounds=5, up=0.0):
+    """Turn and tilt this copy's Bond onto a point, open loop, checked `rounds` times. Returns the error left (degrees)."""
+    e = p = 99
+    for r in range(rounds):
+        ex, ey, ez = eye(g, i)
+        e = (yaw_exact(ex, ez, tx, tz) - yaw(g, i) + 540) % 360 - 180
+        p = math.degrees(math.atan2(ty - ey, math.hypot(tx - ex, tz - ez))) + up - pitch(g, i)
+        if abs(e) < 0.4 and abs(p) < 0.5:
+            break
+        n = max(1, int(math.ceil(max(abs(e), abs(p)) / 3.5)))  # one press for both axes (presses are 165 ms apart)
+        my, mp = _mag(_YAW, abs(e) / n), _mag(_YAW, abs(p) / n)
+        while my * my + mp * mp > 32700 ** 2:  # the stick is clamped to a circle
+            n += 1
+            my, mp = _mag(_YAW, abs(e) / n), _mag(_YAW, abs(p) / n)
+        words = ['R=%d,%d,%d' % (my if e > 0 else -my, mp if p > 0 else -mp, n)]
+        y0, p0 = yaw(g, i), pitch(g, i)
+        g.send(*words)  # the game reads the pipe every 100 ms
+        t0 = tc = time.time()
+        moved = False
+        gap = 0.0  # the longest wait between two changes: at a low frame rate the turn comes in slow steps
+        while time.time() - t0 < 6:
+            y1, p1 = yaw(g, i), pitch(g, i)
+            if (y1, p1) != (y0, p0):
+                if moved:
+                    gap = max(gap, time.time() - tc)
+                moved, y0, p0, tc = True, y1, p1, time.time()
+            if time.time() - tc > (max(0.09, 2.5 * gap) if moved else 2.0):
+                break
+            time.sleep(0.008)
+    ex, ey, ez = eye(g, i)
+    return (yaw_exact(ex, ez, tx, tz) - yaw(g, i) + 540) % 360 - 180, \
+        math.degrees(math.atan2(ty - ey, math.hypot(tx - ex, tz - ez))) + up - pitch(g, i)
+
+
+ALLIES = {}  # body: name, not to be shot
+
+
+def hostile(x, c, allies):
+    return c[3] not in (4, 5) and x.u8(c[1] + 15) not in allies   # chrs() holds no Bonds; a spawned guard's number on the guest is 5042 up
+
+
+def chrnum(x, c):
+    return struct.unpack('>h', x.read(c[1], 2))[0]
+
+
+def onscreen(g, prop):
+    return bool(g.u8(prop + 1) & 2)
+
+
+def ally_in_line(g, who, pos, width=55):
+    """Is a chr of ALLIES near the line of fire (and not far behind the target)?"""
+    ex, ey, ez = eye(g, who)
+    dx, dz = pos[0] - ex, pos[2] - ez
+    n = math.hypot(dx, dz) or 1
+    for c in chrs(g):
+        if g.u8(c[1] + 15) in ALLIES and c[3] not in (4, 5):
+            ax, az = c[2][0] - ex, c[2][2] - ez
+            along = (ax * dx + az * dz) / n
+            if -20 < along < n + 200 and abs(ax * dz - az * dx) / n < width:
+                return True
+    return False
+
+
+def shoot_chr(P, who, c, shots=2, need_view=False):
+    """The Bond of copy `who` aims at a chr (as this copy shows it) and fires. False: not in view (nothing fired)."""
+    g = (P.h, P.g)[who]
+    pos = (g.f32(c[0] + 12), g.f32(c[0] + 16), g.f32(c[0] + 20))
+    snap(g, who, pos[0], pos[1], pos[2], rounds=1)
+    if need_view:
+        time.sleep(0.05)
+        if not onscreen(g, c[0]):
+            return False
+        pos = (g.f32(c[0] + 12), g.f32(c[0] + 16), g.f32(c[0] + 20))
+        snap(g, who, pos[0], pos[1], pos[2], rounds=1)
+    if ally_in_line(g, who, pos):
+        return False
+    if hand(g, who) in (8, 10, 11, 12, 13, 14, 15, 16):  # automatic: hold the trigger
+        g.send('FIRE=%d' % (6 * shots))
+        time.sleep(0.2 * shots)
+    else:
+        g.send('FIRE=%d' % shots)
+        time.sleep(0.22 * shots + 0.1)
+    return True
+
+
+def fight(P, who, secs, allies=(), rng=1500, stop=None, verbose=True, dy=250):
+    """Shoot every hostile chr within range, nearest first, for `secs` seconds (chrs read on this copy)."""
+    g = (P.h, P.g)[who]
+    t0 = time.time()
+    kills, shots, tried = 0, 0, {}
+    while time.time() - t0 < secs:
+        if stop and stop():
+            break
+        b = bpos(g, who)
+        cs = [(d2(c[2], b), c) for c in chrs(g) if hostile(g, c, allies) and abs(c[2][1] - b[1]) < dy]
+        cs = sorted([(d + 400 * tried.get(c[0], 0), d, c) for d, c in cs if d < rng], key=lambda t: t[0])
+        if not cs:
+            time.sleep(0.3)
+            continue
+        c = cs[0][2]
+        hc = P.h.u32(c[0] + 8)
+        dm = P.h.f32(hc + 0xFC) if hc else 0
+        if shoot_chr(P, who, c, need_view=True):
+            shots += 2
+        if (P.h.f32(hc + 0xFC) if hc else 0) <= dm:
+            tried[c[0]] = tried.get(c[0], 0) + 1
+        if g.u8(c[1] + 7) in (4, 5):
+            kills += 1
+            tried.pop(c[0], None)
+    if verbose:
+        say('fight by', 'guest' if who else 'host', '%d shots, %d kills in %.0f s' % (shots, kills, time.time() - t0))
+    return kills
+
+
+def shoot_obj(P, who, obj, pos, pads, volleys=5, up=0.0, name='', shots=3):
+    """The Bond of copy `who` shoots an object from these pads until it is destroyed on the host. A volley without
+    damage makes the next one aim a little lower / higher; one that hurt keeps the aim (and gives the pad more volleys)."""
+    x = (P.h, P.g)[who]
+    for pad in pads:
+        if destroyed(P.h, obj):
+            break
+        warp(x, pad, face=(pos[0], pos[2]))
+        d0, k, left, off = P.h.f32(obj + 112), 0, volleys, 0.0
+        offs = [0.0, -0.8, -1.5, 0.8]
+        oi = 0
+        while left > 0 and k < 14:
+            e = snap(x, who, *pos, up=up + off)
+            x.send('FIRE=%d' % shots)
+            time.sleep(0.9)
+            k += 1
+            left -= 1
+            d = P.h.f32(obj + 112)
+            if destroyed(P.h, obj):
+                break
+            if d > d0:
+                left = max(left, 3)
+            else:
+                oi += 1
+                off = offs[oi % len(offs)]
+            d0 = d
+        say(name, 'pad', pad, 'volleys', k, 'aim error %.1f %.1f' % e, 'off %.1f' % off, 'damage host', P.h.f32(obj + 112), 'guest', P.g.f32(obj + 112), 'destroyed', destroyed(P.h, obj), destroyed(P.g, obj))
+    time.sleep(0.8)
+    return destroyed(P.h, obj), destroyed(P.g, obj)
+
+
+def is_dead(x, num):
+    c = chr_by_num(x, num)
+    return not c or c[3] in (4, 5)
+
+
+def hunt(P, who, nums, secs=90, rng=700, dy=260, rmin=100, quiet=False):
+    """The Bond of copy `who` goes from pad to pad and shoots these chrs (setup chr numbers) until the host has them dead."""
+    x = (P.h, P.g)[who]
+    t0 = time.time()
+    for rnd in range(5):
+        for n in nums:
+            for k in range(5):
+                c = chr_by_num(x, n)
+                if is_dead(P.h, n) or not c or time.time() - t0 > secs:
+                    break
+                pads = near_pads(x, c[2], rmin, rng, dy=dy, n=10)
+                if not pads:
+                    break
+                warp(x, pads[(k + rnd) % len(pads)], face=(c[2][0], c[2][2]))
+                for v in range(5):
+                    c = chr_by_num(x, n)
+                    if not c or is_dead(P.h, n) or not shoot_chr(P, who, c, shots=3, need_view=True):
+                        break
+        left = [n for n in nums if not is_dead(P.h, n)]
+        if not left or time.time() - t0 > secs:
+            break
+    if quiet:
+        return left
+    time.sleep(0.5)
+    say('hunt by', 'guest' if who else 'host', 'left alive', left, 'dead on the guest', [n for n in nums if is_dead(P.g, n)], 'in %.0f s' % (time.time() - t0))
+    return left
+
+
+def door_text(P, obj):
+    """A door object on both PCs: how far open (of its travel), locked, open state."""
+    return ' / '.join('%s open %.2f lock %d flags2 %08X' % (n, x.f32(obj + 0xB4), x.u32(obj + 0x9C), x.u32(obj + 12)) for x, n in ((P.h, 'host'), (P.g, 'guest')))
+
+
+def look_at_chr(P, who, body):
+    x = (P.h, P.g)[who]
+    c = find_body(x, body)
+    if c:
+        snap(x, who, *c[2])
+
+
+def step(x, n=15):
+    """A step forward and back (a script's room check sees the Bond move in)."""
+    x.send('L=0,32767,%d' % n)
+    time.sleep(0.6)
+    x.send('L=0,-32767,%d' % n)
+    time.sleep(0.6)
+
+
+def floor_guns(x, weapons=None):
+    return [(p, x.u8(o + 0x80), pos) for p, t, o, ot, pos in props(x, (8,)) if t in (1, 4) and (weapons is None or x.u8(o + 0x80) in weapons)]
+
+
+def collect(P, who, weapons=(10, 8), want=150, slot=1, secs=60):
+    """The Bond of copy `who` walks over guns lying on the floor until it holds `want` rounds (ammo slot 1 = 9 mm)."""
+    x = (P.h, P.g)[who]
+    t0 = time.time()
+    n = 0
+    tried = set()
+    while time.time() - t0 < secs and ammo(x, who)[slot] < want:
+        b = bpos(x, who)
+        fg = sorted([(d2(f[2], b), f) for f in floor_guns(x, weapons) if f[0] not in tried], key=lambda t: t[0])
+        if not fg:
+            break
+        p, w, pos = fg[0][1]
+        tried.add(p)
+        pads = near_pads(x, pos, 0, 700, dy=260, n=3)
+        if fg[0][0] > 350 and pads:
+            warp(x, pads[0], face=(pos[0], pos[2]))
+        walk_to(x, who, pos[0], pos[2], near=20, steps=14, done=lambda: not any(f[0] == p for f in floor_guns(x)))
+        n += not any(f[0] == p for f in floor_guns(x))
+    say('collected', n, 'guns by', 'guest' if who else 'host', inv(x, who), 'ammo', ammo(x, who)[:4], 'in %.0f s' % (time.time() - t0))
+    return n
+
+
+def mines_of(x, weapon=29):
+    return [(p, pos) for p, t, o, ot, pos in props(x, (8,)) if x.u8(o + 0x80) == weapon]
+
+
+def mine_obj(P, who, pos, pads, weapon=29, near=170, name='', prop=None):
+    """The Bond of copy `who` throws one mine at a point from these pads until one sits within 150 units of it on both PCs."""
+    x = (P.h, P.g)[who]
+    if not hold(x, who, weapon, 'Y'):
+        say(name, 'no mine in hand', inv(x, who))
+        return False
+    for pad in pads:
+        n0 = set(p for p, _ in mines_of(x, weapon))
+        warp(x, pad, face=(pos[0], pos[2]))
+        if d2(bpos(x, who), pos) > near + 40:
+            walk_to(x, who, pos[0], pos[2], near=near, steps=10)
+        e = snap(x, who, *pos)
+        x.send('FIRE=1')
+        time.sleep(2.2)
+        new = [q for p, q in mines_of(x, weapon) if p not in n0]
+        ok = [q for q in new if d2(q, pos) < 300]   # near enough for its blast
+        if prop:  # a mine that hits the object itself hangs on it (a child prop, not in the list of loose ones)
+            stuck = [[c for c in children(y, prop) if c[2] == weapon] for y in (P.h, P.g)]
+            say(name, 'stuck on it: host', len(stuck[0]), 'guest', len(stuck[1]))
+            ok = ok or stuck[who] or not new   # no loose mine: it hangs on the object or on something beside it
+        say(name, 'mine from pad', pad, 'dist %.0f' % d2(bpos(x, who), pos), 'lands', [[round(v) for v in q] for q in new], 'mines host/guest', len(mines_of(P.h, weapon)), len(mines_of(P.g, weapon)), 'left', ammo(x, who)[AMMO_OF[weapon]])
+        if ok:
+            return True
+    return False
+
+
+AMMO_OF = {29: 7, 28: 8, 27: 9, 26: 5}
+
+
+def still(x, i, secs=8):
+    """Wait until this Bond neither moves nor turns (its queued presses have run out)."""
+    t = tc = time.time(); last = None
+    while time.time() - tc < 0.45 and time.time() - t < secs:
+        b = bpos(x, i); s = (yaw(x, i), pitch(x, i), b[0], b[2])
+        if last is None or abs(s[0] - last[0]) > 0.6 or abs(s[1] - last[1]) > 0.6 or abs(s[2] - last[2]) + abs(s[3] - last[3]) > 4:
+            last, tc = s, time.time()
+        time.sleep(0.04)
+
+
+def settle(P, secs=100):
+    """Wait until both Bonds stand still and stop turning: presses left in a copy's input queue have run out."""
+    for x, i in ((P.h, 0), (P.g, 1)):
+        t = tc = time.time()
+        last = None
+        while time.time() - tc < 1.2 and time.time() - t < secs:
+            s = (yaw(x, i), pitch(x, i))  # small wobbles are hits from guards, not presses
+            if last is None or abs(s[0] - last[0]) > 0.6 or abs(s[1] - last[1]) > 0.6:
+                last, tc = s, time.time()
+            time.sleep(0.05)
+        say('queue empty', 'guest' if i else 'host', 'after %.1f s' % (time.time() - t))
+
+
+def top_up(P, slot=1, want=300):
+    """Test shortcut: fill both Bonds' spare rounds of one ammo type (memory of our own test copies)."""
+    from poke import Poker
+    for x, i in ((P.h, 0), (P.g, 1)):
+        if ammo(x, i)[slot] < want // 2:
+            if not hasattr(x, '_poke'):
+                x._poke = Poker(x)
+            x._poke.w32(player(x, i) + 4580 + 4 * slot, want)

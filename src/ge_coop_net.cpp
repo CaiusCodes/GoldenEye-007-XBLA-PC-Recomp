@@ -1810,9 +1810,14 @@ void ApplyEvents(PPCContext& frame_ctx, uint8_t* base) {
         // Run by the copy's own interpreter: a script of that command and
         // "yield" (0x03) in place of its own for one call.
         const uint8_t first = uint8_t(e.a & 0xFF);
-        if (LD32(base, kSceneCameraMode) != 7 || e.c < 1 || e.c > 6 ||
-            (first != 0xC4 && first != 0xD5 && first != 0xDA && first != 0xDB))
+        if (e.c < 1 || e.c > 6 || (first != 0xC4 && first != 0xD5 && first != 0xDA && first != 0xDB)) break;
+        if (LD32(base, kSceneCameraMode) != 7) {
+          // This PC's scene begins a moment later than the host's: Cradle's
+          // first fade in came 0.03 s early, and the guest's picture stayed
+          // black through Trevelyan's fall (2026-12-23). Run once it has begun.
+          if (frame - came < 600) waiting.push_back({e, came});
           break;
+        }
         uint8_t bytes[8] = {};
         std::memcpy(bytes, &e.a, 4);
         std::memcpy(bytes + 4, &e.b, 4);
@@ -1823,9 +1828,14 @@ void ApplyEvents(PPCContext& frame_ctx, uint8_t* base) {
         const uint32_t script = __builtin_bswap32(call.args);
         std::memcpy(base + chr + 260, &script, 4);
         std::memset(base + chr + 264, 0, 2);
+        const uint32_t cur = LD32(base, kCurrentPlayerIndex);
+        ctx.r3.s64 = std::max(LocalPlayerIndex(base), 0);
+        sub_820C9B40(ctx, base);  // the picture that fades is this PC's
         ctx.r3.u64 = chr;
         ctx.r4.u64 = 3;
         sub_82131968(ctx, base);
+        ctx.r3.u64 = cur;
+        sub_820C9B40(ctx, base);
         std::memcpy(base + chr + 260, list, sizeof(list));
         REXKRNL_INFO("GECOOP net: closing scene command {:02X} run here", first);
         break;

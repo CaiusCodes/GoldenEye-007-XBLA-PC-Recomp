@@ -1180,8 +1180,21 @@ extern "C" REX_FUNC(sub_820DC5F0) {
 // clones and reinforcements the guards' and vehicles' scripts spawn
 // (chrSpawnAtCoord sub_821272D0). The host numbers the later ones; a client
 // makes its own copy of each when the host's updates name one it lacks.
+namespace {
+uint32_t g_chrs_made = 0;
+// Cradle's closing scene of Trevelyan's fall spawns him and, if he isn't there
+// two frames on, plays the short scene without the fall. A guest who got there
+// first had no Trevelyan yet (the host makes him), so his PC played the other
+// scene (2026-12-23). After a refused spawn the level's script on a client
+// waits for the host's guard, a second at most.
+constexpr uint32_t kCradleStage = 41;
+uint32_t g_script_chr = 0;  // whose script the interpreter runs
+uint32_t g_held_chr = 0, g_held_until = 0, g_held_made = 0;
+}  // namespace
+
 extern "C" REX_FUNC(sub_82120E20) {
   __imp__sub_82120E20(ctx, base);
+  g_chrs_made += ctx.r3.u32 != 0;
   if (ge::coop::g_net && ctx.r3.u32 != 0) ge::coop::NetChrAllocated(base, ctx.r3.u32);
 }
 
@@ -1192,8 +1205,14 @@ extern "C" REX_FUNC(sub_82120E20) {
 // spawns; on a client the spawn fails (0), and its copies come from the host.
 extern "C" REX_FUNC(sub_821272D0) {
   if (ge::coop::g_net && ge::coop::NetIsClient()) {
+    const int body = ctx.r3.s32;  // 8 Trevelyan
     static int logged = 0;
     if (logged++ < 20) REXKRNL_INFO("GECOOP client: a script's guard spawn (body {}) left to the host", ctx.r3.s32);
+    if (LD32(base, kStageNum) == kCradleStage && body == 8 && g_script_chr != 0 && LD32(base, g_script_chr + 24) == 0) {
+      g_held_chr = g_script_chr;
+      g_held_until = LD32(base, 0x82F1E71Cu) + 60;
+      g_held_made = g_chrs_made;
+    }
     ctx.r3.u64 = 0;
     return;
   }
@@ -1313,7 +1332,17 @@ extern "C" REX_FUNC(sub_820E0E18) {
 // stopped on the clients by the sub_8212FFE8 override.
 extern "C" REX_FUNC(sub_82131968) {
   if (ctx.r4.u32 == 1 && ge::coop::g_net && !ge::coop::NetIsHost()) return;
+  if (g_held_chr != 0 && ctx.r3.u32 == g_held_chr) {
+    const uint32_t frame = LD32(base, 0x82F1E71Cu);
+    const bool there = g_chrs_made != g_held_made;
+    if (ge::coop::g_net && !there && frame < g_held_until && g_held_until - frame <= 60) return;
+    REXKRNL_INFO("GECOOP client: the level's script goes on, the host's guard {}", there ? "is here" : "did not come");
+    g_held_chr = 0;
+  }
+  const uint32_t outer = g_script_chr;
+  g_script_chr = ctx.r4.u32 == 3 ? ctx.r3.u32 : 0;
   __imp__sub_82131968(ctx, base);
+  g_script_chr = outer;
 }
 
 // Scripts' "move object to pad" (AI command 0x65, sub_82131968 at 0x821335D8,
@@ -2336,6 +2365,33 @@ extern "C" REX_FUNC(sub_820B4260) {
   __imp__sub_820B4260(ctx, base);
 }
 
+// The message line's clock (820BDC80's tick of a Bond). In a mission the PC has
+// one queue of five texts, but every Bond's own tick took a finished text off
+// it: with two Bonds every second text was lost, and an old one could show in
+// its place (2026-12-23). Only this PC's Bond runs it.
+extern "C" REX_FUNC(sub_820B4270) {
+  if (ge::coop::g_net && g_coop_active) {
+    const int own = LocalBond(base);
+    if (own >= 0 && int(LD32(base, 0x82F1FC70u)) != own) return;
+  }
+  __imp__sub_820B4270(ctx, base);
+}
+
+// A text for the message line (r3), written into that queue.
+extern "C" REX_FUNC(sub_820B4150) {
+  if (ge::coop::g_net && g_coop_active) {
+    const int cur = int(LD32(base, 0x82F1FC70u)), own = LocalBond(base);
+    static int logged = 0;
+    if (cur != own && logged++ < 40) {
+      std::string text;
+      for (uint32_t at = ctx.r3.u32; text.size() < 80 && base[at + 1] != 0; at += 2) text += char(base[at + 1]);
+      REXKRNL_INFO("GECOOP message line: \"{}\" for player {} while player {} plays here (from {:08X})", text, cur, own,
+                   uint32_t(ctx.lr));
+    }
+  }
+  __imp__sub_820B4150(ctx, base);
+}
+
 extern "C" REX_FUNC(sub_820B4630) {
   if (ge::coop::g_net && ctx.lr == kAiTextTopReturn) {
     const uint32_t id = uint32_t(base[ctx.r31.u32 + 1]) << 8 | base[ctx.r31.u32 + 2];
@@ -2376,11 +2432,41 @@ extern "C" REX_FUNC(sub_8212FFE8) {
     explicit GuardAi(bool g) : on(g) { g_guard_ai_depth += on; }
     ~GuardAi() { g_guard_ai_depth -= on; }
   } in_guard_ai(guard);
+  // In a closing scene a guard's script fades the picture of "the player": the
+  // one at this PC, not the guard's target. The host's or a guest's picture was
+  // black through Trevelyan's fall on Cradle (2026-12-23).
+  if (ge::coop::g_net && guard && LD32(base, 0x82F1F920u) == 7) {
+    AsPlayer<__imp__sub_8212FFE8>(ctx, base, LocalBond(base));
+    return;
+  }
   if (ge::coop::g_net && REXCVAR_GET(ge_coop_guard_targets)) {
     AsTarget<__imp__sub_8212FFE8>(ctx, base, true);
     return;
   }
   __imp__sub_8212FFE8(ctx, base);
+}
+
+// "Run to Bond" (sub_8212B980: r3 the chr, r4 the speed; returns whether he
+// goes). Cradle's last stand (AI list 0418) sends Trevelyan after Bond on the
+// lowest platform. In solo a Bond who falls there ends the mission; online he
+// comes back on the bridge, and Trevelyan once ran after the living Bonds up
+// across the whole level and stayed there (2026-12-23). He stays on his
+// platform while none of them is on it.
+extern "C" REX_FUNC(sub_8212B980) {
+  constexpr uint32_t kLastStand = 0x82CF4570u, kLastStandEnd = 0x82CF4570u + 0x140;
+  if (ge::coop::g_net && LD32(base, kStageNum) == kCradleStage) {
+    const uint32_t list = LD32(base, ctx.r3.u32 + 260), prop = LD32(base, ctx.r3.u32 + 24);
+    const uint32_t player = LD32(base, 0x82F1FA98 + 4 * LD32(base, 0x82F1FC70u));
+    const uint32_t bond = player != 0 ? LD32(base, player + 428) : 0;
+    if (list >= kLastStand && list < kLastStandEnd && prop != 0 && bond != 0 &&
+        std::fabs(LDFc(base, bond + 16) - LDFc(base, prop + 16)) > 300.f) {
+      static int logged = 0;
+      if (logged++ < 10) REXKRNL_INFO("GECOOP Trevelyan stays on the last platform: no Bond there");
+      ctx.r3.u64 = 0;
+      return;
+    }
+  }
+  __imp__sub_8212B980(ctx, base);
 }
 
 // A guard's gunfire this frame (sub_8212E1C8, end of chrTick: fires the guns

@@ -80,6 +80,9 @@ REXCVAR_DEFINE_INT32(ge_coop_test_activate_type, -1, "Debug",
 REXCVAR_DEFINE_INT32(ge_coop_test_gadget_type, -1, "Debug",
                      "Co-op online, tests only: as if this PC's Bond used a gadget on the nearest object of this type")
     .range(-1, 255);
+REXCVAR_DEFINE_INT32(ge_coop_test_set_flag, -1, "Debug",
+                     "Co-op online tests: sets this bit (0-31) of the mission's script flags on this PC")
+    .range(-1, 31);
 REXCVAR_DEFINE_INT32(ge_coop_test_give_item, -1, "Debug",
                      "Co-op online, tests only: give this PC's Bond this item (N64 item number)")
     .range(-1, 88);
@@ -543,7 +546,8 @@ void ApplyShare(PPCContext& ctx, uint8_t* base, ShareKind kind, const ShareInfo&
   for (int n = 0; prop != 0 && n < 4000 && found == 0; ++n, prop = LD32(base, prop + 40))
     if (prop == info.prop) found = prop;
   const uint32_t obj = found != 0 ? LD32(base, found + 8) : 0;
-  if (obj == 0 || (base[found] != 1 && base[found] != 4)) {
+  // (A gadget also works on a door, prop type 2: Facility's decoder.)
+  if (obj == 0 || (base[found] != 1 && base[found] != 4 && !(kind == kShareGadget && base[found] == 2))) {
     REXKRNL_INFO("GECOOP {}: player {} used {:08X}; no such object here", kind == kShareGadget ? "gadget" : "switch",
                  origin, info.prop);
     return;
@@ -733,6 +737,11 @@ void RulesFrame(PPCContext& ctx, uint8_t* base) {
     } else {
       REXKRNL_INFO("GECOOP test: no living chr with body {}", body);
     }
+  }
+  if (const int bit = REXCVAR_GET(ge_coop_test_set_flag); bit >= 0) {
+    REXCVAR_SET(ge_coop_test_set_flag, -1);
+    ST32(base, 0x83062BC4u, LD32(base, 0x83062BC4u) | 1u << bit);
+    REXKRNL_INFO("GECOOP test: script flags now {:08X}", LD32(base, 0x83062BC4u));
   }
   if (const int item = REXCVAR_GET(ge_coop_test_give_item); item >= 0) {
     REXCVAR_SET(ge_coop_test_give_item, -1);
@@ -1129,6 +1138,10 @@ void LogScript(const std::string& what, int player, int cur) {
 }  // namespace
 
 // chrGetDistanceFromBondToPad (r3 chr, r4 pad) -> f1: the nearest living Bond's.
+// But Statue brings Mishkin and his men to the car park (pad 9) once Bond, at
+// the flight recorder, is over 5000 from it, and one teammate who waited at the
+// start, 1900 from it, kept them away: no talk and no arrest scene
+// (2026-12-23). The farthest living Bond counts there.
 extern "C" REX_FUNC(sub_82126600) {
   const uint32_t lr = uint32_t(ctx.lr);
   if (!ge::coop::g_net || (lr != kAiPadDistance1 && lr != kAiPadDistance2)) {
@@ -1140,7 +1153,8 @@ extern "C" REX_FUNC(sub_82126600) {
   __imp__sub_82126600(ctx, base);
   double best = ctx.f1.f64;
   int who = cur;
-  if (!Alive(base, Player(base, cur))) best = 1e30;
+  const bool farthest = r4 == 9 && LD32(base, 0x82423E00u) == 22;
+  if (!Alive(base, Player(base, cur))) best = farthest ? -1.0 : 1e30;
   for (int i = 0; i < 4; ++i) {
     if (i == cur || !Alive(base, Player(base, i))) continue;
     double d;
@@ -1151,13 +1165,13 @@ extern "C" REX_FUNC(sub_82126600) {
       RunAs<__imp__sub_82126600>(ctx, base, i);
       d = ctx.f1.f64;
     }
-    if (d < best) {
+    if (farthest ? d > best : d < best) {
       best = d;
       who = i;
     }
   }
-  if (best >= 1e30) return;  // no living Bond: the game's own answer
-  if (who != cur) LogScript(fmt::format("near pad {}", r4), who, cur);
+  if (best >= 1e30 || best < 0.0) return;  // no living Bond: the game's own answer
+  if (who != cur) LogScript(fmt::format("{} pad {}", farthest ? "far from" : "near", r4), who, cur);
   ctx.f1.f64 = best;
 }
 
@@ -1168,6 +1182,8 @@ extern "C" REX_FUNC(sub_82126600) {
 // (2026-12-23). While the case is open, or opening, that room counts only once
 // no living Bond is with the puzzle or the gun.
 namespace {
+constexpr uint32_t kFacility = 34;
+constexpr uint32_t kFacilityDoorPad = 99;  // by the bottling room's decoder door
 constexpr uint32_t kEgyptian = 32, kPuzzleDoorPad = 69, kPuzzlePad = 151, kPuzzleLastPad = 166;
 constexpr uint32_t kGunCaseTag = 1, kGoldenGunTag = 4;
 
@@ -1212,6 +1228,10 @@ extern "C" REX_FUNC(sub_821275D0) {
   __imp__sub_821275D0(ctx, base);
   if (ge::coop::JustCameBack(base, cur, r4)) ctx.r3.u64 = 0;
   if (ctx.r3.u32 != 0 && Alive(base, Player(base, cur))) return;
+  // Facility: Trevelyan asks at every step of his talk whether the Bond he
+  // talks to has walked off to the decoder door, and starts over if so. A
+  // teammate waiting there kept him at his first line for ever.
+  if (r4 == kFacilityDoorPad && LD32(base, 0x82423E00u) == kFacility) return;
   for (int i = 0; i < 4; ++i) {
     if (i == cur || !Alive(base, Player(base, i)) || ge::coop::JustCameBack(base, i, r4)) continue;
     bool in;
