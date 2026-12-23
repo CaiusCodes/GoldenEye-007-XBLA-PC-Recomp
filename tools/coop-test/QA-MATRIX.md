@@ -318,6 +318,63 @@ leaving during the intro.
 | Cradle by the guest | PASS: console (tag 0) destroyed by the guest, objective 1 done on both. The guest followed Trevelyan down (test hits, warps to pads in his view): script flags 0x1000-0x10000 on both, at his hiding spots he waits until he sees the guest (his target, the nearest Bond), the fight on the bottom platform (-37,-2480,-56), he falls: flag 0x100, the ending scene (camera mode 7, "Bond: No. For me.") on both, debrief Completed / Completed on both, saved on each PC. FAIL, fixed efd5cc0: the guest's ending had no helicopter (its +0x0C flag 0x00080000 hidden; its script runs on the host only), now sent with its position, tested. Rig: ge_coop_test_warp_chr (f7c6b30) can drop a Bond on the floor below a chr on Cradle: use pads in view |
 | Streets tank | FAIL, fixed b645f01: the tank globals (0x82F1F8A0, 0x82F1F8D4 move mode..0x82F1F914) are one set and every PC ticks every Bond: the guest could not get in on its PC, and the host's PC thought the host stood on it. Now each other Bond ticks with its own copy; the driver sends the tank every frame (protocol 12, through the host), others place it and redo its matrix, collision and rooms, and nobody can get in while it is driven; the cannon goes into the hand on getting in (co-op kept the pistol, fired from the turret). PASS after: the guest drives and the host follows, the host cannot get in meanwhile, then the host drives and the guest follows, turret on both, shells from either kill guards on both, getting out gives the pistol back |
 
+## 15. Every mission to its real end (2026-12-23, j: "get co-op testing. Find bugs and fix them", branch coop-release)
+
+Branch `coop-release` = co-op + the 0.9.8f code. Up to seven matches ran side by side on one PC (`lane.sh`), each mission
+played by a script (`missions/`): real objectives, real exit or ending, closing scene, report, on both PCs. The scripts
+warp between places, use test hits on some guards and god mode except for the deaths, so these rows say that a mission can
+be finished in co-op and that the PCs agree. Nobody has played them by hand, and no two real PCs were used.
+
+| Mission | Result | Played by, deaths, limits |
+|---|---|---|
+| Dam | PASS | guest does every objective; also two copies on a Steam Deck |
+| Facility | PASS | guest; also Steam Deck; also THREE copies (player 2 decoder and one death, player 1 tanks and exit, 11111 on all) |
+| Runway | PASS | guest |
+| Surface 1 | PASS x2 | guest, one death per Bond, key kept, host leaves by the vent; dish console destroyed = failed on both |
+| Bunker 1 | PASS | guest, one death, both door keys kept; Boris dead / mainframes destroyed = failed on both. Never in one go on one build |
+| Silo | PASS x3 | guest, a death with items kept; countdown with the real clock: nobody comes back, failed on both |
+| Frigate | PASS on Agent and 00 Agent | both down together, back at the boat, 20 s there: mission goes on; guest leaves |
+| Surface 2 | PASS x2 | guest cameras, mine, exit; a death |
+| Bunker 2 | PASS x2 | keys on two Bonds, guest does the rest, two deaths; countdown out = failed on both |
+| Statue | PASS x2 | guest, one death per Bond, recorder kept; Valentin shot = failed on both |
+| Archives | PASS x4 | key held by guest or host, a death with it; Mishkin or Natalya dead = failed on both |
+| Streets | PASS | guest on foot, one death per Bond, ended with either Bond dead; clock out, civilians, Valentin = failed on both |
+| Depot | PASS | guest; also THREE copies x2 (11111 on all) |
+| Train | PASS x2 | guest, one death |
+| Jungle | PASS x2 | ended once by each Bond, one death per Bond |
+| Control | PASS | also ended with the host down |
+| Caverns | PASS | scientists rule for both Bonds |
+| Cradle | PASS x8 | one death per Bond, falls of either, host or guest ends it; time out = failed on both |
+| Aztec | PASS | guest: gadgets, tape, shuttle launch |
+| Egyptian | PASS | floor puzzle, Golden Gun, all three Barons |
+
+Bugs found and fixed on the way (root causes in the commits and in the comments at each fix):
+
+| Bug | Commit |
+|---|---|
+| Serious: once every Bond had died once, no mission could end (AI "is Bond dead" gave exit scripts up for good) | 047c747 |
+| Serious: Frigate's start is its exit, a respawn there failed the mission | 9b7604a |
+| Mission failed with everybody down although respawns were left | 9b6d7c3 |
+| Guest crash after Bunker 1's key throw: guards kept in the room lists after they were gone (likely cause; not reproduced since) | 58093a0 |
+| System Link refused on Linux (ports below 1024), every LAN match | a5ef0ad |
+| Host stopped hearing guests after one of 3-4 quit | 9b6d7c3 |
+| Keys on two Bonds (Bunker 2's safe), guests' kills and civilians not counted, objects damaged twice, doors that start open | d90a57e, cb777cf, a5ef0ad, 669b740, 047c747 |
+| Gadgets in a match, Aztec's tape, items a guard gives (Mishkin's key, Doak's decoder), Streets' warnings | bd0eb7f |
+| Thrown gadgets became timed mines on the other PCs (Silo's plastique, Frigate's tracker); expired countdowns blew respawned Bonds up for ever | ce72a67 |
+| A fall on Cradle failed the mission for all; closing scenes cut short on the slower PC, Depot's train door | 9b7604a |
+| Respawn at the level's start where no pad is open near the teammate | 85a46ff (42 respawns: 40 beside him) |
+| The message line lost every second text and showed old ones (one queue per PC, ticked once per Bond) | 63e00a2 |
+| Facility: a guest's decoder opened the door on his own PC only; Trevelyan's talk began again while a teammate waited at that door | 63e00a2 |
+| Cradle's closing scene: a black picture on one PC through the fall (fades went to the guard's target, not to the PC's own Bond); another scene on a guest who ends the mission; Trevelyan left the last platform | 63e00a2 |
+| Statue: Mishkin's men never came while a Bond waited near the start | 63e00a2 |
+
+Without co-op, same build: solo Dam, Facility (solo.py), Runway earlier; a normal System Link match with four deaths and
+respawns (versus.py): PASS.
+
+Seen, small, open: drone guns aim at each PC's own Bond; hats shot off guards lie 65 to 419 units apart on Frigate; a
+bullet's tracer hung in the host's Depot scene once in six; Frigate's hostage 53 stood 408 higher on the host once; two
+dropped weapons only on the host once (Bunker 1).
+
 ## 7. Regression
 
 | Area | Result |
@@ -333,10 +390,11 @@ leaving during the intro.
 
 | Issue | Severity | Status |
 |---|---|---|
-| Objectives completed end to end in co-op | high | PASS for Dam, Runway, Facility by a guest (section 11); Cradle to the debrief (section 14); every mission started, played a minute and ended on both PCs (section 14); the other 16 not played through |
-| Failures caused by a guest, allies and vehicles (section 14): Natalya fixed 579efac, guest kills fail objectives on every PC, Streets tank fixed b645f01, Cradle ending helicopter fixed efd5cc0; Train and Control later parts, a real two-PC setup NOT RUN | medium | PARTIAL |
+| Objectives completed end to end in co-op | high | PASS for all 20 missions by script with two copies, Facility and Depot with three (section 15); not played by hand, not on two real PCs |
+| Failures caused by a guest, allies and vehicles | medium | PASS (sections 14, 15); a real two-PC setup NOT RUN |
+| A drone gun can look still on the other PC: each PC aims it at its own Bond | low | open |
 | Some guards drawn without their gun on the guest (j's pictures, Dam computer room, before fdc5b4a): guns held on both PCs, and in ~20,000 frames replaying that run (fixes off and on) every guard drawn had its gun model drawn (ge_model_draw_fixes counts) | medium | open, not reproduced |
-| A guard's thrown grenade is an item on the guest's PC: the guest picks it up at once while it explodes on the host (Archives) | low | open |
+| A guard's thrown grenade is an item on the guest's PC: the guest picks it up at once while it explodes on the host (Archives) | low | FIXED c562137 (its fuse is sent; it goes off on the guest too) |
 | LAN versus probably has the same fog flicker when players are apart (same shuffle); the fix is co-op only | low | open, reasoned |
 | Frigate with 3-4 players: two start spots, pairs start on one (all walk off) | low | PARTIAL |
 | Guest-triggered script zones may not reach the host (design question 5) | medium | FIXED a654c23, tested (section 8) |
@@ -354,4 +412,4 @@ From this folder (copies in `mp-test\COOPA..COOPD`, results in `%GE_COOP_RESULTS
 `NET_STAGE=33 bash coopn.sh <N> <tag>` starts N copies in a co-op match; then `sweepn.py`, `netcond.py` /
 `qa_net.sh`, `disc.py`, `rules.py`, `fuzz.py`, `clonekill.py`, `bondhit.py`, `longsoak.py`, `solo.py`, `invdump.py`,
 `lookall.py`, `objdam.py`, `objrun.py` (NET_STAGE=35), `objfac.py` (NET_STAGE=34)
-(each file's first lines give its usage). `stopcopies.ps1` stops the test copies only.
+(each file's first lines give its usage). `missions/README.md`: the scripts that play whole missions. `stopcopies.ps1` stops the test copies only.
