@@ -731,6 +731,12 @@ extern "C" REX_FUNC(sub_820E3598) {
   const int32_t weapon = ctx.r6.s32, player = ctx.r7.s32;
   uint8_t pos[12];
   if (pos_at != 0) std::memcpy(pos, base + pos_at, 12);
+  // On a client only what its own Bond does counts. A guard's shot (0x8212E11C),
+  // a guard's grenade or a blast of somebody else's happens on the host too:
+  // sent from here as well it counted twice, and Runway's plane was shot to
+  // pieces while the guest stood by it (2026-12-23). The host's word comes back
+  // through the match's table or the list of destroyed objects.
+  if (ge::coop::NetIsClient() && !ge::coop::NetOwnObjectDamage(base, obj, player, uint32_t(ctx.lr) == 0x8212E120u)) return;
   __imp__sub_820E3598(ctx, base);
   ge::coop::NetObjectDamaged(base, obj, damage, pos_at != 0 ? pos : nullptr, weapon, player);
 }

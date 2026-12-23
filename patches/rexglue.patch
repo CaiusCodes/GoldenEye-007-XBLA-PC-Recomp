@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 9b3cdf5..d84952c 100644
+index 9b3cdf56..d84952cb 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -33,10 +33,14 @@ endif()
@@ -38,7 +38,7 @@ index 9b3cdf5..d84952c 100644
  
  add_subdirectory(src/core)
 diff --git a/README.md b/README.md
-index 9e5b57e..17b9171 100644
+index 9e5b57e5..17b9171f 100644
 --- a/README.md
 +++ b/README.md
 @@ -1,3 +1,16 @@
@@ -59,7 +59,7 @@ index 9e5b57e..17b9171 100644
  > This project is in early development. Expect things to not work quite right and there to be significant changes and breaking public API updates as development progresses. Contributions and feedback are welcome, but please be aware that the codebase is still evolving rapidly.
  
 diff --git a/cmake/rex_version.cmake b/cmake/rex_version.cmake
-index 2c14df1..d0ee072 100644
+index 2c14df18..d0ee0722 100644
 --- a/cmake/rex_version.cmake
 +++ b/cmake/rex_version.cmake
 @@ -22,7 +22,9 @@ function(rex_compute_version out_var)
@@ -83,7 +83,7 @@ index 2c14df1..d0ee072 100644
      endif()
      set(tag_major ${CMAKE_MATCH_1})
 diff --git a/cmake/rexglue_helpers.cmake b/cmake/rexglue_helpers.cmake
-index 41e6dce..70c1913 100644
+index 41e6dce3..70c19133 100644
 --- a/cmake/rexglue_helpers.cmake
 +++ b/cmake/rexglue_helpers.cmake
 @@ -81,6 +81,26 @@ function(rexglue_configure_target target_name)
@@ -130,7 +130,7 @@ index 41e6dce..70c1913 100644
          # differ between an in-tree build and an installed SDK import.
          foreach(_rexglue_runtime_lib rex::runtime rexruntime rex::TracyClient TracyClient)
 diff --git a/include/rex/audio/downmix.h b/include/rex/audio/downmix.h
-index e91cc1e..d338488 100644
+index e91cc1e9..d3384885 100644
 --- a/include/rex/audio/downmix.h
 +++ b/include/rex/audio/downmix.h
 @@ -62,4 +62,10 @@ SurroundMix GetSurroundMix();
@@ -145,7 +145,7 @@ index e91cc1e..d338488 100644
 +
  }  // namespace rex::audio
 diff --git a/include/rex/audio/flags.h b/include/rex/audio/flags.h
-index c2f70ba..075bce0 100644
+index c2f70ba4..075bce01 100644
 --- a/include/rex/audio/flags.h
 +++ b/include/rex/audio/flags.h
 @@ -14,4 +14,7 @@
@@ -157,7 +157,7 @@ index c2f70ba..075bce0 100644
 +REXCVAR_DECLARE(bool, audio_mute_unfocused);
  REXCVAR_DECLARE(bool, ffmpeg_verbose);
 diff --git a/include/rex/audio/sdl/sdl_audio_driver.h b/include/rex/audio/sdl/sdl_audio_driver.h
-index f8949ca..a8b2c21 100644
+index f8949cae..a8b2c215 100644
 --- a/include/rex/audio/sdl/sdl_audio_driver.h
 +++ b/include/rex/audio/sdl/sdl_audio_driver.h
 @@ -35,11 +35,20 @@ class SDLAudioDriver : public AudioDriver {
@@ -182,7 +182,7 @@ index f8949ca..a8b2c21 100644
    static const uint32_t frame_frequency_ = 48000;
    static const uint32_t frame_channels_ = 6;
 diff --git a/include/rex/chrono/clock.h b/include/rex/chrono/clock.h
-index c19caea..4e3f876 100644
+index c19caeab..4e3f8768 100644
 --- a/include/rex/chrono/clock.h
 +++ b/include/rex/chrono/clock.h
 @@ -62,6 +62,12 @@ class Clock {
@@ -200,7 +200,7 @@ index c19caea..4e3f876 100644
    // Sets the guest time base, used for computing the system time.
 diff --git a/include/rex/gpu_stall_recovery.h b/include/rex/gpu_stall_recovery.h
 new file mode 100644
-index 0000000..33d3dcc
+index 00000000..33d3dcc1
 --- /dev/null
 +++ b/include/rex/gpu_stall_recovery.h
 @@ -0,0 +1,29 @@
@@ -234,7 +234,7 @@ index 0000000..33d3dcc
 +}  // namespace gpu_recovery
 +}  // namespace rex
 diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
-index 96d362b..7fa0b66 100644
+index 96d362b3..7fa0b668 100644
 --- a/include/rex/graphics/d3d12/command_processor.h
 +++ b/include/rex/graphics/d3d12/command_processor.h
 @@ -78,6 +78,41 @@ class D3D12CommandProcessor : public CommandProcessor {
@@ -385,7 +385,7 @@ index 96d362b..7fa0b66 100644
      uint32_t size[2];
      float size_inv[2];
 diff --git a/include/rex/graphics/pipeline/shader/spirv_translator.h b/include/rex/graphics/pipeline/shader/spirv_translator.h
-index dce3dbf..56c3652 100644
+index dce3dbfe..56c36526 100644
 --- a/include/rex/graphics/pipeline/shader/spirv_translator.h
 +++ b/include/rex/graphics/pipeline/shader/spirv_translator.h
 @@ -399,6 +399,14 @@ class SpirvShaderTranslator : public ShaderTranslator {
@@ -420,7 +420,7 @@ index dce3dbf..56c3652 100644
                            spv::Id image_unsigned, spv::Id image_signed, spv::Id sampler,
                            spv::Id is_all_signed);
 diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
-index d26cd4f..9cd9f51 100644
+index d26cd4fb..9cd9f517 100644
 --- a/include/rex/graphics/pipeline/texture/cache.h
 +++ b/include/rex/graphics/pipeline/texture/cache.h
 @@ -109,6 +109,10 @@ class TextureCache {
@@ -445,7 +445,7 @@ index d26cd4f..9cd9f51 100644
      // the end of the usage queue. Must be called any time the texture is
      // referenced by any GPU work in the implementation to make sure it's not
 diff --git a/include/rex/graphics/shared_memory.h b/include/rex/graphics/shared_memory.h
-index 4d85a2b..2f17f0f 100644
+index 4d85a2b5..2f17f0f2 100644
 --- a/include/rex/graphics/shared_memory.h
 +++ b/include/rex/graphics/shared_memory.h
 @@ -95,6 +95,9 @@ class SharedMemory {
@@ -500,7 +500,7 @@ index 4d85a2b..2f17f0f 100644
    std::vector<uint64_t> system_page_flags_valid_and_gpu_written_;
    uint32_t num_system_page_flags_ = 0;
 diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
-index 696ff48..4491a38 100644
+index 696ff481..4491a381 100644
 --- a/include/rex/graphics/vulkan/command_processor.h
 +++ b/include/rex/graphics/vulkan/command_processor.h
 @@ -482,6 +482,10 @@ class VulkanCommandProcessor : public CommandProcessor {
@@ -558,7 +558,7 @@ index 696ff48..4491a38 100644
    // use in different scenarios with different pipelines - use explicit barriers
    // for synchronization.
 diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
-index 1cb3faa..89f2cd2 100644
+index 1cb3faa5..89f2cd27 100644
 --- a/include/rex/input/input_system.h
 +++ b/include/rex/input/input_system.h
 @@ -10,6 +10,7 @@
@@ -580,7 +580,7 @@ index 1cb3faa..89f2cd2 100644
  };
  
 diff --git a/include/rex/input/sdl/sdl_input_driver.h b/include/rex/input/sdl/sdl_input_driver.h
-index cf0e3d1..3a13fe9 100644
+index cf0e3d19..3a13fe9c 100644
 --- a/include/rex/input/sdl/sdl_input_driver.h
 +++ b/include/rex/input/sdl/sdl_input_driver.h
 @@ -11,6 +11,8 @@
@@ -619,7 +619,7 @@ index cf0e3d1..3a13fe9 100644
    std::vector<ControllerState> controllers_;
 diff --git a/include/rex/kernel/xam/ge_online_control.h b/include/rex/kernel/xam/ge_online_control.h
 new file mode 100644
-index 0000000..8af6330
+index 00000000..8af63307
 --- /dev/null
 +++ b/include/rex/kernel/xam/ge_online_control.h
 @@ -0,0 +1,24 @@
@@ -648,7 +648,7 @@ index 0000000..8af6330
 +
 +}  // namespace rex::kernel::xam
 diff --git a/include/rex/rex_app.h b/include/rex/rex_app.h
-index 1f52480..f717fe9 100644
+index 1f524802..f717fe92 100644
 --- a/include/rex/rex_app.h
 +++ b/include/rex/rex_app.h
 @@ -261,6 +261,9 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
@@ -662,7 +662,7 @@ index 1f52480..f717fe9 100644
    std::function<void(PathConfig)> MakeResumeCallback();
  
 diff --git a/include/rex/system/kernel_state.h b/include/rex/system/kernel_state.h
-index 9b9cf9e..2b06a03 100644
+index 9b9cf9eb..2b06a03e 100644
 --- a/include/rex/system/kernel_state.h
 +++ b/include/rex/system/kernel_state.h
 @@ -204,6 +204,10 @@ class KernelState {
@@ -677,7 +677,7 @@ index 9b9cf9e..2b06a03 100644
    void set_process_type(uint32_t value);
    uint32_t process_info_block_address() const {
 diff --git a/include/rex/system/xam/user_profile.h b/include/rex/system/xam/user_profile.h
-index ec37017..f3d5479 100644
+index ec370171..f3d5479f 100644
 --- a/include/rex/system/xam/user_profile.h
 +++ b/include/rex/system/xam/user_profile.h
 @@ -218,6 +218,7 @@ class UserProfile {
@@ -689,7 +689,7 @@ index ec37017..f3d5479 100644
    uint32_t type() const { return 1 | 2; /* local | online profile? */ }
  
 diff --git a/include/rex/system/xevent.h b/include/rex/system/xevent.h
-index e81df52..76c32c9 100644
+index e81df523..76c32c90 100644
 --- a/include/rex/system/xevent.h
 +++ b/include/rex/system/xevent.h
 @@ -10,6 +10,8 @@
@@ -730,7 +730,7 @@ index e81df52..76c32c9 100644
  
  }  // namespace rex::system
 diff --git a/include/rex/ui/imgui_dialog.h b/include/rex/ui/imgui_dialog.h
-index a7ab6b3..703a408 100644
+index a7ab6b30..703a4087 100644
 --- a/include/rex/ui/imgui_dialog.h
 +++ b/include/rex/ui/imgui_dialog.h
 @@ -26,6 +26,8 @@ namespace ui {
@@ -756,7 +756,7 @@ index a7ab6b3..703a408 100644
    ImGuiDialog(ImGuiDrawer* imgui_drawer);
  
 diff --git a/include/rex/ui/imgui_drawer.h b/include/rex/ui/imgui_drawer.h
-index a570fa0..f87e797 100644
+index a570fa00..f87e797d 100644
 --- a/include/rex/ui/imgui_drawer.h
 +++ b/include/rex/ui/imgui_drawer.h
 @@ -55,6 +55,8 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
@@ -769,7 +769,7 @@ index a570fa0..f87e797 100644
                                        ImmediateDrawer* new_immediate_drawer) {
      SetPresenter(new_presenter);
 diff --git a/include/rex/ui/overlay/achievement_toast.h b/include/rex/ui/overlay/achievement_toast.h
-index 7642601..1b1df31 100644
+index 76426017..1b1df316 100644
 --- a/include/rex/ui/overlay/achievement_toast.h
 +++ b/include/rex/ui/overlay/achievement_toast.h
 @@ -35,6 +35,12 @@ class AchievementToastDialog : public AchievementNotificationDialog {
@@ -795,7 +795,7 @@ index 7642601..1b1df31 100644
    AchievementIconCache icon_cache_;
  };
 diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
-index afb4a30..f404c71 100644
+index afb4a30b..f404c719 100644
 --- a/include/rex/ui/presenter.h
 +++ b/include/rex/ui/presenter.h
 @@ -1,4 +1,12 @@
@@ -877,7 +877,7 @@ index afb4a30..f404c71 100644
  }  // namespace ui
 diff --git a/include/rex/ui/presenter_graphics_system.h b/include/rex/ui/presenter_graphics_system.h
 new file mode 100644
-index 0000000..47e3419
+index 00000000..47e3419d
 --- /dev/null
 +++ b/include/rex/ui/presenter_graphics_system.h
 @@ -0,0 +1,56 @@
@@ -938,7 +938,7 @@ index 0000000..47e3419
 +
 +}  // namespace rex::ui
 diff --git a/include/rex/ui/vulkan/device.h b/include/rex/ui/vulkan/device.h
-index 947817f..5be0750 100644
+index 947817fe..5be0750a 100644
 --- a/include/rex/ui/vulkan/device.h
 +++ b/include/rex/ui/vulkan/device.h
 @@ -151,6 +151,10 @@ class VulkanDevice {
@@ -963,7 +963,7 @@ index 947817f..5be0750 100644
  
    const Extensions& extensions() const { return extensions_; }
 diff --git a/resources/templates/codegen/init_cpp.inja b/resources/templates/codegen/init_cpp.inja
-index 1be4759..0d3e207 100644
+index 1be4759f..0d3e207a 100644
 --- a/resources/templates/codegen/init_cpp.inja
 +++ b/resources/templates/codegen/init_cpp.inja
 @@ -30,6 +30,6 @@ const rex::PPCImageInfo PPCImageConfig = {
@@ -975,7 +975,7 @@ index 1be4759..0d3e207 100644
  {% endif %}{% endfor %}	{ 0, nullptr }
  };
 diff --git a/resources/templates/codegen/register_cpp.inja b/resources/templates/codegen/register_cpp.inja
-index 0be31c4..2833e57 100644
+index 0be31c41..2833e571 100644
 --- a/resources/templates/codegen/register_cpp.inja
 +++ b/resources/templates/codegen/register_cpp.inja
 @@ -17,7 +17,7 @@ void ReXModule_Register(rex::runtime::IModuleRegistrar* registrar) {
@@ -988,7 +988,7 @@ index 0be31c4..2833e57 100644
  
  {% if is_dll %}
 diff --git a/src/audio/downmix.cpp b/src/audio/downmix.cpp
-index 6d88b68..9ed648c 100644
+index 6d88b680..9ed648c8 100644
 --- a/src/audio/downmix.cpp
 +++ b/src/audio/downmix.cpp
 @@ -8,6 +8,7 @@
@@ -1017,7 +1017,7 @@ index 6d88b68..9ed648c 100644
 +
  }  // namespace rex::audio
 diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
-index 20a2cd8..31a0180 100644
+index 20a2cd84..31a01806 100644
 --- a/src/audio/sdl/sdl_audio_driver.cpp
 +++ b/src/audio/sdl/sdl_audio_driver.cpp
 @@ -26,6 +26,31 @@
@@ -1318,7 +1318,7 @@ index 20a2cd8..31a0180 100644
        if (!SDL_PutAudioStreamData(stream, data, len)) {
          REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
 diff --git a/src/codegen/builders.h b/src/codegen/builders.h
-index 24894f2..2b5aff9 100644
+index 24894f2e..2b5aff9a 100644
 --- a/src/codegen/builders.h
 +++ b/src/codegen/builders.h
 @@ -162,6 +162,7 @@ bool build_srw(BuilderContext& ctx);
@@ -1330,7 +1330,7 @@ index 24894f2..2b5aff9 100644
  bool build_blr(BuilderContext& ctx);
  bool build_blrl(BuilderContext& ctx);
 diff --git a/src/codegen/builders/control_flow.cpp b/src/codegen/builders/control_flow.cpp
-index 26957fc..3d824ab 100644
+index 26957fc2..3d824abf 100644
 --- a/src/codegen/builders/control_flow.cpp
 +++ b/src/codegen/builders/control_flow.cpp
 @@ -12,6 +12,8 @@
@@ -1405,7 +1405,7 @@ index 26957fc..3d824ab 100644
    ctx.println("\treturn;");
    return true;
 diff --git a/src/codegen/builders/system.cpp b/src/codegen/builders/system.cpp
-index b2d70f5..3341599 100644
+index b2d70f53..33415994 100644
 --- a/src/codegen/builders/system.cpp
 +++ b/src/codegen/builders/system.cpp
 @@ -31,20 +31,34 @@ bool build_attn(BuilderContext& ctx) {
@@ -1502,7 +1502,7 @@ index b2d70f5..3341599 100644
    return true;
  }
 diff --git a/src/codegen/codegen_writer.cpp b/src/codegen/codegen_writer.cpp
-index a0484fb..fdbd4e0 100644
+index a0484fb4..fdbd4e0a 100644
 --- a/src/codegen/codegen_writer.cpp
 +++ b/src/codegen/codegen_writer.cpp
 @@ -75,6 +75,11 @@ nlohmann::json buildTemplateData(const rex::codegen::CodegenContext& ctx,
@@ -1518,7 +1518,7 @@ index a0484fb..fdbd4e0 100644
      });
    }
 diff --git a/src/codegen/instruction_dispatch.cpp b/src/codegen/instruction_dispatch.cpp
-index 40ae269..016c47d 100644
+index 40ae2699..016c47df 100644
 --- a/src/codegen/instruction_dispatch.cpp
 +++ b/src/codegen/instruction_dispatch.cpp
 @@ -131,6 +131,7 @@ static const std::unordered_map<int, Builder>& GetDispatchTable() {
@@ -1530,7 +1530,7 @@ index 40ae269..016c47d 100644
        {PPC_INST_BLR, build_blr},
        {PPC_INST_BLRL, build_blrl},
 diff --git a/src/core/clock.cpp b/src/core/clock.cpp
-index ae72b7a..d663a6c 100644
+index ae72b7ae..d663a6c7 100644
 --- a/src/core/clock.cpp
 +++ b/src/core/clock.cpp
 @@ -10,6 +10,7 @@
@@ -1677,7 +1677,7 @@ index ae72b7a..d663a6c 100644
    return guest_system_time_base_;
  }
 diff --git a/src/core/cvar.cpp b/src/core/cvar.cpp
-index 228728d..e997265 100644
+index 228728de..e9972651 100644
 --- a/src/core/cvar.cpp
 +++ b/src/core/cvar.cpp
 @@ -67,6 +67,14 @@ std::unordered_map<std::string, PendingValues>& GetPendingValuesStorage() {
@@ -1743,7 +1743,7 @@ index 228728d..e997265 100644
      REXLOG_ERROR("SaveConfig: {}", e.what());
    }
 diff --git a/src/core/logging.cpp b/src/core/logging.cpp
-index 1645848..2513717 100644
+index 1645848c..2513717e 100644
 --- a/src/core/logging.cpp
 +++ b/src/core/logging.cpp
 @@ -17,6 +17,7 @@
@@ -1796,7 +1796,7 @@ index 1645848..2513717 100644
    for (auto& entry : g_registry) {
      if (entry.name.empty())
 diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
-index b52bf39..48c76a3 100644
+index b52bf39c..48c76a3f 100644
 --- a/src/core/memory_posix.cpp
 +++ b/src/core/memory_posix.cpp
 @@ -483,6 +483,11 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
@@ -1812,7 +1812,7 @@ index b52bf39..48c76a3 100644
  #endif
  }
 diff --git a/src/core/system_posix.cpp b/src/core/system_posix.cpp
-index 1655695..a2b1348 100644
+index 1655695f..a2b13485 100644
 --- a/src/core/system_posix.cpp
 +++ b/src/core/system_posix.cpp
 @@ -6,28 +6,69 @@
@@ -1887,7 +1887,7 @@ index 1655695..a2b1348 100644
  
  }  // namespace rex
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index 9ac8d15..40a0084 100644
+index 9ac8d15f..40a00847 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
 @@ -414,9 +414,12 @@ class PosixConditionBase {
@@ -1907,7 +1907,7 @@ index 9ac8d15..40a0084 100644
      }
    }
 diff --git a/src/core/timer_queue.cpp b/src/core/timer_queue.cpp
-index 5cfea05..9e324b2 100644
+index 5cfea058..9e324b2c 100644
 --- a/src/core/timer_queue.cpp
 +++ b/src/core/timer_queue.cpp
 @@ -21,6 +21,14 @@
@@ -1967,7 +1967,7 @@ index 5cfea05..9e324b2 100644
          // Check for timeout
          if (available != next_sequence - 1) {
 diff --git a/src/filesystem/devices/host_path_entry.cpp b/src/filesystem/devices/host_path_entry.cpp
-index d0dce00..6650400 100644
+index d0dce004..66504008 100644
 --- a/src/filesystem/devices/host_path_entry.cpp
 +++ b/src/filesystem/devices/host_path_entry.cpp
 @@ -75,11 +75,20 @@ bool HostPathEntry::Truncate() {
@@ -2015,7 +2015,7 @@ index d0dce00..6650400 100644
  
  X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>& path_parts) {
 diff --git a/src/filesystem/virtual_file_system.cpp b/src/filesystem/virtual_file_system.cpp
-index a1b4dad..682b23d 100644
+index a1b4dad9..682b23d9 100644
 --- a/src/filesystem/virtual_file_system.cpp
 +++ b/src/filesystem/virtual_file_system.cpp
 @@ -292,11 +292,12 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
@@ -2053,7 +2053,7 @@ index a1b4dad..682b23d 100644
          *out_action = FileAction::kOverwritten;
          break;
 diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
-index a744375..c9a97c4 100644
+index a7443756..c9a97c43 100644
 --- a/src/graphics/command_processor.cpp
 +++ b/src/graphics/command_processor.cpp
 @@ -35,8 +35,23 @@
@@ -2157,7 +2157,7 @@ index a744375..c9a97c4 100644
          rex::thread::SyncMemory();
          ReturnFromWait();
 diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
-index 19874a5..25d4071 100644
+index 19874a53..25d40719 100644
 --- a/src/graphics/d3d12/command_processor.cpp
 +++ b/src/graphics/d3d12/command_processor.cpp
 @@ -31,6 +31,10 @@
@@ -2878,7 +2878,7 @@ index 19874a5..25d4071 100644
      // destroyed between frames.
      SubmitBarriers();
 diff --git a/src/graphics/d3d12/pipeline_cache.cpp b/src/graphics/d3d12/pipeline_cache.cpp
-index 8e6b854..fb1a54d 100644
+index 8e6b854b..fb1a54d0 100644
 --- a/src/graphics/d3d12/pipeline_cache.cpp
 +++ b/src/graphics/d3d12/pipeline_cache.cpp
 @@ -13,6 +13,7 @@
@@ -2917,7 +2917,7 @@ index 8e6b854..fb1a54d 100644
  }
  
 diff --git a/src/graphics/d3d12/render_target_cache.cpp b/src/graphics/d3d12/render_target_cache.cpp
-index dd321a5..d4b586c 100644
+index dd321a5f..d4b586ce 100644
 --- a/src/graphics/d3d12/render_target_cache.cpp
 +++ b/src/graphics/d3d12/render_target_cache.cpp
 @@ -1067,8 +1067,17 @@ bool D3D12RenderTargetCache::Update(bool is_rasterization_done,
@@ -2964,7 +2964,7 @@ index dd321a5..d4b586c 100644
  
  bool D3D12RenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used,
 diff --git a/src/graphics/d3d12/shared_memory.cpp b/src/graphics/d3d12/shared_memory.cpp
-index a5c97a0..4076fb3 100644
+index a5c97a05..4076fb3b 100644
 --- a/src/graphics/d3d12/shared_memory.cpp
 +++ b/src/graphics/d3d12/shared_memory.cpp
 @@ -308,6 +308,8 @@ bool D3D12SharedMemory::UploadRanges(
@@ -2995,7 +2995,7 @@ index a5c97a0..4076fb3 100644
        upload_range_start += upload_buffer_pages;
        upload_range_length -= upload_buffer_pages;
 diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
-index 2be0e8e..72ae14c 100644
+index 2be0e8ee..72ae14c7 100644
 --- a/src/graphics/d3d12/texture_cache.cpp
 +++ b/src/graphics/d3d12/texture_cache.cpp
 @@ -1562,6 +1562,8 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
@@ -3008,7 +3008,7 @@ index 2be0e8e..72ae14c 100644
    ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
  
 diff --git a/src/graphics/graphics_system.cpp b/src/graphics/graphics_system.cpp
-index 8f2fcb0..8a6b1e1 100644
+index 8f2fcb0b..8a6b1e1a 100644
 --- a/src/graphics/graphics_system.cpp
 +++ b/src/graphics/graphics_system.cpp
 @@ -10,16 +10,20 @@
@@ -3300,7 +3300,7 @@ index 8f2fcb0..8a6b1e1 100644
  
  void GraphicsSystem::MarkVblank() {
 diff --git a/src/graphics/pipeline/render_target/cache.cpp b/src/graphics/pipeline/render_target/cache.cpp
-index 953c5fd..5e13ce1 100644
+index 953c5fd4..5e13ce17 100644
 --- a/src/graphics/pipeline/render_target/cache.cpp
 +++ b/src/graphics/pipeline/render_target/cache.cpp
 @@ -650,12 +650,21 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
@@ -3330,7 +3330,7 @@ index 953c5fd..5e13ce1 100644
  
    if (interlock_barrier_only) {
 diff --git a/src/graphics/pipeline/shader/spirv_translator.cpp b/src/graphics/pipeline/shader/spirv_translator.cpp
-index 1774f97..7ab3e99 100644
+index 1774f970..7ab3e999 100644
 --- a/src/graphics/pipeline/shader/spirv_translator.cpp
 +++ b/src/graphics/pipeline/shader/spirv_translator.cpp
 @@ -42,7 +42,8 @@ SpirvShaderTranslator::Features::Features(bool all)
@@ -3366,7 +3366,7 @@ index 1774f97..7ab3e99 100644
  
  uint64_t SpirvShaderTranslator::GetDefaultVertexShaderModification(
 diff --git a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
-index 9ce3bb4..bf1e09a 100644
+index 9ce3bb4a..bf1e09af 100644
 --- a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
 +++ b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
 @@ -568,8 +568,8 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
@@ -3578,7 +3578,7 @@ index 9ce3bb4..bf1e09a 100644
                                                 spv::Id image_unsigned, spv::Id image_signed,
                                                 spv::Id sampler, spv::Id is_all_signed) {
 diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
-index 76f5600..157082b 100644
+index 76f5600c..157082b7 100644
 --- a/src/graphics/pipeline/texture/cache.cpp
 +++ b/src/graphics/pipeline/texture/cache.cpp
 @@ -10,8 +10,18 @@
@@ -4126,7 +4126,7 @@ index 76f5600..157082b 100644
      return;
 diff --git a/src/graphics/shaders/bytecode/d3d12_5_1/ge_backdrop_cs.h b/src/graphics/shaders/bytecode/d3d12_5_1/ge_backdrop_cs.h
 new file mode 100644
-index 0000000..d658f26
+index 00000000..d658f267
 --- /dev/null
 +++ b/src/graphics/shaders/bytecode/d3d12_5_1/ge_backdrop_cs.h
 @@ -0,0 +1,1104 @@
@@ -5236,7 +5236,7 @@ index 0000000..d658f26
 +};
 diff --git a/src/graphics/shaders/bytecode/d3d12_5_1/ge_grade_cs.h b/src/graphics/shaders/bytecode/d3d12_5_1/ge_grade_cs.h
 new file mode 100644
-index 0000000..fbf56a4
+index 00000000..fbf56a4c
 --- /dev/null
 +++ b/src/graphics/shaders/bytecode/d3d12_5_1/ge_grade_cs.h
 @@ -0,0 +1,495 @@
@@ -5737,7 +5737,7 @@ index 0000000..fbf56a4
 +};
 diff --git a/src/graphics/shaders/ge_backdrop.cs.hlsl b/src/graphics/shaders/ge_backdrop.cs.hlsl
 new file mode 100644
-index 0000000..565261d
+index 00000000..565261d0
 --- /dev/null
 +++ b/src/graphics/shaders/ge_backdrop.cs.hlsl
 @@ -0,0 +1,156 @@
@@ -5899,7 +5899,7 @@ index 0000000..565261d
 +}
 diff --git a/src/graphics/shaders/ge_grade.cs.hlsl b/src/graphics/shaders/ge_grade.cs.hlsl
 new file mode 100644
-index 0000000..9c3ab08
+index 00000000..9c3ab082
 --- /dev/null
 +++ b/src/graphics/shaders/ge_grade.cs.hlsl
 @@ -0,0 +1,61 @@
@@ -5965,7 +5965,7 @@ index 0000000..9c3ab08
 +  xe_dest[coord] = float4(saturate(c), 1.0);
 +}
 diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
-index ec0df7c..d90dfdd 100644
+index ec0df7c8..d90dfdd4 100644
 --- a/src/graphics/shared_memory.cpp
 +++ b/src/graphics/shared_memory.cpp
 @@ -14,14 +14,23 @@
@@ -6114,7 +6114,7 @@ index ec0df7c..d90dfdd 100644
  }
  
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index 001f36b..dd8b5a7 100644
+index 001f36b9..dd8b5a75 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -21,7 +21,12 @@
@@ -6647,7 +6647,7 @@ index 001f36b..dd8b5a7 100644
                                                  bool primitive_polygonal,
                                                  reg::RB_DEPTHCONTROL normalized_depth_control) {
 diff --git a/src/graphics/vulkan/shared_memory.cpp b/src/graphics/vulkan/shared_memory.cpp
-index 6788214..ee589b0 100644
+index 67882141..ee589b0f 100644
 --- a/src/graphics/vulkan/shared_memory.cpp
 +++ b/src/graphics/vulkan/shared_memory.cpp
 @@ -300,9 +300,8 @@ bool VulkanSharedMemory::UploadRanges(
@@ -6663,7 +6663,7 @@ index 6788214..ee589b0 100644
        if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
          assert_true(upload_buffer_previous != VK_NULL_HANDLE);
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
-index 813bb1c..9c17e23 100644
+index 813bb1c9..9c17e23f 100644
 --- a/src/input/input_system.cpp
 +++ b/src/input/input_system.cpp
 @@ -9,6 +9,8 @@
@@ -6728,7 +6728,7 @@ index 813bb1c..9c17e23 100644
      return X_ERROR_DEVICE_NOT_CONNECTED;
    }
 diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
-index c7c440d..76b9c08 100644
+index c7c440dd..76b9c084 100644
 --- a/src/input/sdl/sdl_input_driver.cpp
 +++ b/src/input/sdl/sdl_input_driver.cpp
 @@ -9,6 +9,7 @@
@@ -6878,7 +6878,7 @@ index c7c440d..76b9c08 100644
        sdl_pumpevents_queued_ = false;
      });
 diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
-index 984b97d..146daaf 100644
+index 984b97de..146daaf0 100644
 --- a/src/kernel/CMakeLists.txt
 +++ b/src/kernel/CMakeLists.txt
 @@ -14,6 +14,8 @@ set(REXKERNEL_SOURCES
@@ -6891,7 +6891,7 @@ index 984b97d..146daaf 100644
      xam/xam_nui.cpp
      xam/xam_party.cpp
 diff --git a/src/kernel/crt/file.cpp b/src/kernel/crt/file.cpp
-index e74a44e..1fe75ab 100644
+index e74a44ea..1fe75ab9 100644
 --- a/src/kernel/crt/file.cpp
 +++ b/src/kernel/crt/file.cpp
 @@ -78,8 +78,9 @@ u32 CreateFileA_entry(mapped_string lpFileName, u32 dwDesiredAccess, u32 dwShare
@@ -6917,7 +6917,7 @@ index e74a44e..1fe75ab 100644
  
    auto* entry = xfile->FindNext();
 diff --git a/src/kernel/xam/apps/xgi_app.cpp b/src/kernel/xam/apps/xgi_app.cpp
-index 2b222da..a8ef2f3 100644
+index 2b222da5..a8ef2f3d 100644
 --- a/src/kernel/xam/apps/xgi_app.cpp
 +++ b/src/kernel/xam/apps/xgi_app.cpp
 @@ -10,6 +10,7 @@
@@ -6946,10 +6946,10 @@ index 2b222da..a8ef2f3 100644
      }
 diff --git a/src/kernel/xam/ge_lan.cpp b/src/kernel/xam/ge_lan.cpp
 new file mode 100644
-index 0000000..72932dc
+index 00000000..837ddf7f
 --- /dev/null
 +++ b/src/kernel/xam/ge_lan.cpp
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,452 @@
 +#if defined(_WIN32)
 +#include <winsock2.h>
 +#include <ws2tcpip.h>
@@ -7245,6 +7245,31 @@ index 0000000..72932dc
 +std::string g_adapter_list_logged;
 +int g_send_errors_logged = 0;
 +
++// Senders on the high ports: the ports themselves (31000, 31001), or for the
++// broadcasts sent per adapter one of these.
++constexpr uint16_t kFirstMarkPort = 31100, kLastMarkPort = 31199;
++
++#if !defined(_WIN32)
++// This PC does not let the game open a port below 1024.
++bool UsesHighPorts() {
++  static const bool high = [] {
++    const int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++    if (s < 0) return false;
++    sockaddr_in any{};
++    any.sin_family = AF_INET;
++    any.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    any.sin_port = htons(1000);
++    const bool refused = bind(s, reinterpret_cast<sockaddr*>(&any), sizeof(any)) != 0 && errno == EACCES;
++    close(s);
++    return refused;
++  }();
++  return high;
++}
++#endif
++
++std::mutex g_high_mutex;
++std::vector<uint32_t> g_high_peers;  // addresses of the copies on the high ports
++
 +int LastSocketError() {
 +#if defined(_WIN32)
 +  return WSAGetLastError();
@@ -7286,7 +7311,18 @@ index 0000000..72932dc
 +    local.sin_family = AF_INET;
 +    local.sin_addr.s_addr = htonl(adapter.address);
 +    local.sin_port = 0;
++#if !defined(_WIN32)
++    // From a port that says this copy listens on the high ports (NoteSender).
++    bool marked = false;
++    for (uint16_t p = kFirstMarkPort; p <= kLastMarkPort && !marked && UsesHighPorts(); ++p) {
++      local.sin_port = htons(p);
++      marked = bind(s.handle, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0;
++    }
++    if (!marked) local.sin_port = 0;
++    if (!marked && bind(s.handle, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
++#else
 +    if (bind(s.handle, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
++#endif
 +      REXLOG_WARN("[lan] could not open a broadcast socket on {} (error {})",
 +                  FormatAddress(adapter.address), LastSocketError());
 +#if defined(_WIN32)
@@ -7308,8 +7344,39 @@ index 0000000..72932dc
 +
 +}  // namespace
 +
++uint16_t NoteSender(uint32_t host_order, uint16_t port) {
++  const bool high = port > kHighPorts && port < kHighPorts + 1024;
++  if (!high && !IsLowPort(port) && !(port >= kFirstMarkPort && port <= kLastMarkPort)) return port;
++  {
++    std::lock_guard<std::mutex> lock(g_high_mutex);
++    const auto it = std::find(g_high_peers.begin(), g_high_peers.end(), host_order);
++    if (IsLowPort(port)) {
++      if (it != g_high_peers.end()) g_high_peers.erase(it);
++    } else if (it == g_high_peers.end()) {
++      if (g_high_peers.size() >= 64) g_high_peers.erase(g_high_peers.begin());
++      g_high_peers.push_back(host_order);
++      REXLOG_INFO("[lan] {} listens on ports {} and up (Linux)", FormatAddress(host_order), kHighPorts + 1000);
++    }
++  }
++  return high ? uint16_t(port - kHighPorts) : port;
++}
++
++uint16_t PortFor(uint32_t host_order, uint16_t port) {
++  if (!IsLowPort(port)) return port;
++  std::lock_guard<std::mutex> lock(g_high_mutex);
++  const bool high = std::find(g_high_peers.begin(), g_high_peers.end(), host_order) != g_high_peers.end();
++  return high ? uint16_t(port + kHighPorts) : port;
++}
++
++static void SendPerAdapter(const uint8_t* data, uint32_t size, uint16_t port);
++
 +void SendBroadcastPerAdapter(const uint8_t* data, uint32_t size, uint16_t port) {
 +  if (LoopbackMode()) return;
++  SendPerAdapter(data, size, port);
++  if (IsLowPort(port)) SendPerAdapter(data, size, uint16_t(port + kHighPorts));
++}
++
++static void SendPerAdapter(const uint8_t* data, uint32_t size, uint16_t port) {
 +  std::lock_guard<std::mutex> lock(g_adapter_mutex);
 +  RefreshAdapterSockets();
 +  for (const auto& s : g_adapter_sockets) {
@@ -7337,10 +7404,10 @@ index 0000000..72932dc
 +}  // namespace rex::kernel::xam
 diff --git a/src/kernel/xam/ge_lan.h b/src/kernel/xam/ge_lan.h
 new file mode 100644
-index 0000000..4859973
+index 00000000..353a109b
 --- /dev/null
 +++ b/src/kernel/xam/ge_lan.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,70 @@
 +#pragma once
 +// LAN / virtual-LAN play without the online relay (System Link on the 360).
 +//
@@ -7392,6 +7459,19 @@ index 0000000..4859973
 +// virtual LAN such as Radmin VPN. Does nothing in loopback mode.
 +void SendBroadcastPerAdapter(const uint8_t* data, uint32_t size, uint16_t port);
 +
++// Ports below 1024 (System Link uses 1000 and 1001) need extra rights on Linux,
++// where opening them fails (error 13) and no match was ever found. A copy that
++// may not open one opens the same port + kHighPorts instead. Every copy,
++// Windows too, sends its broadcasts to both ports, learns from the port a PC's
++// packets come from which of the two it listens on, and shows the game the
++// port it knows.
++constexpr uint16_t kHighPorts = 30000;
++inline bool IsLowPort(uint16_t port) { return port > 0 && port < 1024; }
++// A packet from another copy: the port the game is told it came from.
++uint16_t NoteSender(uint32_t host_order, uint16_t port);
++// A packet to another copy: the port it listens on.
++uint16_t PortFor(uint32_t host_order, uint16_t port);
++
 +// Lets the game's socket send broadcasts even if the title never asked.
 +void AllowBroadcast(uint64_t native_socket);
 +
@@ -7400,7 +7480,7 @@ index 0000000..4859973
 +}  // namespace rex::kernel::xam::lan
 diff --git a/src/kernel/xam/ge_online.cpp b/src/kernel/xam/ge_online.cpp
 new file mode 100644
-index 0000000..15659aa
+index 00000000..15659aae
 --- /dev/null
 +++ b/src/kernel/xam/ge_online.cpp
 @@ -0,0 +1,344 @@
@@ -7750,7 +7830,7 @@ index 0000000..15659aa
 +}  // namespace rex::kernel::xam
 diff --git a/src/kernel/xam/ge_online.h b/src/kernel/xam/ge_online.h
 new file mode 100644
-index 0000000..ac3bcdb
+index 00000000..ac3bcdb5
 --- /dev/null
 +++ b/src/kernel/xam/ge_online.h
 @@ -0,0 +1,81 @@
@@ -7837,7 +7917,7 @@ index 0000000..ac3bcdb
 +}  // namespace rex::kernel::xam
 diff --git a/src/kernel/xam/ge_online_protocol.h b/src/kernel/xam/ge_online_protocol.h
 new file mode 100644
-index 0000000..947905c
+index 00000000..947905c2
 --- /dev/null
 +++ b/src/kernel/xam/ge_online_protocol.h
 @@ -0,0 +1,82 @@
@@ -7924,7 +8004,7 @@ index 0000000..947905c
 +
 +}  // namespace rex::kernel::xam::geonline
 diff --git a/src/kernel/xam/xam_content.cpp b/src/kernel/xam/xam_content.cpp
-index 1fb1e16..86c4353 100644
+index 1fb1e16a..86c4353b 100644
 --- a/src/kernel/xam/xam_content.cpp
 +++ b/src/kernel/xam/xam_content.cpp
 @@ -160,16 +160,12 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
@@ -7988,7 +8068,7 @@ index 1fb1e16..86c4353 100644
      // This may have just been a size query.
      if (buffer_ptr) {
 diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
-index 58e36a4..2b34c3e 100644
+index 58e36a4b..0839780e 100644
 --- a/src/kernel/xam/xam_net.cpp
 +++ b/src/kernel/xam/xam_net.cpp
 @@ -12,13 +12,20 @@
@@ -8093,7 +8173,7 @@ index 58e36a4..2b34c3e 100644
  #if REX_PLATFORM_WIN32
  // NOTE: must be included last as it expects windows.h to already be included.
  #define _WINSOCK_DEPRECATED_NO_WARNINGS  // inet_addr
-@@ -295,22 +376,122 @@ u32 NetDll_WSAGetLastError_entry() {
+@@ -295,22 +376,127 @@ u32 NetDll_WSAGetLastError_entry() {
    return XThread::GetLastError();
  }
  
@@ -8153,6 +8233,7 @@ index 58e36a4..2b34c3e 100644
 +    uint32_t fromlen = sizeof(sockaddr_in);
 +    int ret = sock->RecvFrom(dst, b0.len, 0, &from, &fromlen);
 +    if (ret >= 0) {
++      from.sin_port = lan::NoteSender(uint32_t(from.sin_addr), uint16_t(from.sin_port));
 +      if (REXCVAR_GET(net_log_packets)) {
 +        REXLOG_INFO("[lan] recv {} bytes from {}:{} on socket {:08X} first {:02X}{:02X}{:02X}{:02X}", ret,
 +                    lan::FormatAddress(from.sin_addr), uint16_t(from.sin_port), socket,
@@ -8214,6 +8295,10 @@ index 58e36a4..2b34c3e 100644
 +          to.sin_addr = target;
 +          to.sin_port = port;
 +          sock->SendTo(repeat.data(), uint32_t(repeat.size()), flags, &to, 16);
++          if (lan::IsLowPort(port)) {
++            to.sin_port = uint16_t(port + lan::kHighPorts);
++            sock->SendTo(repeat.data(), uint32_t(repeat.size()), flags, &to, 16);
++          }
 +        }
 +        lan::SendBroadcastPerAdapter(repeat.data(), uint32_t(repeat.size()), port);
 +      }
@@ -8228,7 +8313,7 @@ index 58e36a4..2b34c3e 100644
    return -1;
  }
  
-@@ -346,7 +527,86 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
+@@ -346,7 +532,91 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
    }
  
    N_XSOCKADDR_IN native_to(to_ptr);
@@ -8293,11 +8378,16 @@ index 58e36a4..2b34c3e 100644
 +      N_XSOCKADDR_IN copy = native_to;
 +      copy.sin_addr = target;
 +      socket->SendTo(combined_buffer_mem.data(), combined_buffer_size, flags, &copy, to_len);
++      if (lan::IsLowPort(uint16_t(native_to.sin_port))) {
++        copy.sin_port = uint16_t(uint16_t(native_to.sin_port) + lan::kHighPorts);
++        socket->SendTo(combined_buffer_mem.data(), combined_buffer_size, flags, &copy, to_len);
++      }
 +    }
 +    lan::SendBroadcastPerAdapter(combined_buffer_mem.data(), combined_buffer_size,
 +                                 native_to.sin_port);
 +  } else {
 +    NoteLanSend(uint32_t(native_to.sin_addr), uint16_t(native_to.sin_port));
++    native_to.sin_port = lan::PortFor(uint32_t(native_to.sin_addr), uint16_t(native_to.sin_port));
 +    if (socket->SendTo(combined_buffer_mem.data(), combined_buffer_size, flags, &native_to,
 +                       to_len) < 0) {
 +      static std::atomic<int> errors_logged{0};
@@ -8316,7 +8406,7 @@ index 58e36a4..2b34c3e 100644
  
    // TODO: Instantly complete overlapped
  
-@@ -377,7 +637,7 @@ u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, mapped_u32 events, u32
+@@ -377,7 +647,7 @@ u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, mapped_u32 events, u32
  }
  
  u32 NetDll_WSACreateEvent_entry() {
@@ -8325,7 +8415,7 @@ index 58e36a4..2b34c3e 100644
    ev->Initialize(true, false);
    return ev->handle();
  }
-@@ -436,9 +696,25 @@ struct XnAddrStatus {
+@@ -436,9 +706,25 @@ struct XnAddrStatus {
  };
  
  u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
@@ -8354,7 +8444,7 @@ index 58e36a4..2b34c3e 100644
    addr_ptr->wPortOnline = 0;
  
    // TODO(gibbed): A proper mac address.
-@@ -453,6 +729,9 @@ u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
+@@ -453,6 +739,9 @@ u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
    // "Mac address is a poor solution because you can't have multiple connections
    // from the same system"
    std::memset(addr_ptr->abEnet, 0xCC, 6);
@@ -8364,7 +8454,7 @@ index 58e36a4..2b34c3e 100644
  
    std::memset(addr_ptr->abOnline, 0, 20);
  
-@@ -473,28 +752,55 @@ u32 NetDll_XNetXnAddrToMachineId_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr, m
+@@ -473,28 +762,55 @@ u32 NetDll_XNetXnAddrToMachineId_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr, m
  
  void NetDll_XNetInAddrToString_entry(u32 caller, u32 in_addr, mapped_string string_out,
                                       u32 string_size) {
@@ -8428,7 +8518,7 @@ index 58e36a4..2b34c3e 100644
  
  // https://github.com/ILOVEPIE/Cxbx-Reloaded/blob/master/src/CxbxKrnl/EmuXOnline.h#L39
  struct XEthernetStatus {
-@@ -534,6 +840,8 @@ u32 NetDll_XNetDnsRelease_entry(u32 caller, ppc_ptr_t<XNDNS> dns) {
+@@ -534,6 +850,8 @@ u32 NetDll_XNetDnsRelease_entry(u32 caller, ppc_ptr_t<XNDNS> dns) {
  }
  
  u32 NetDll_XNetQosServiceLookup_entry(u32 caller, u32 flags, u32 event_handle, mapped_u32 pqos) {
@@ -8437,7 +8527,7 @@ index 58e36a4..2b34c3e 100644
    // Set pqos as some games will try accessing it despite non-successful result
    if (pqos) {
      auto qos_guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(sizeof(XNQOS));
-@@ -559,7 +867,14 @@ u32 NetDll_XNetQosRelease_entry(u32 caller, ppc_ptr_t<XNQOS> qos) {
+@@ -559,7 +877,14 @@ u32 NetDll_XNetQosRelease_entry(u32 caller, ppc_ptr_t<XNQOS> qos) {
  
  u32 NetDll_XNetQosListen_entry(u32 caller, mapped_void id, mapped_void data, u32 data_size, u32 r7,
                                 u32 flags) {
@@ -8453,7 +8543,7 @@ index 58e36a4..2b34c3e 100644
  }
  
  u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
-@@ -579,13 +894,13 @@ u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
+@@ -579,13 +904,13 @@ u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
  }
  
  u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
@@ -8469,7 +8559,7 @@ index 58e36a4..2b34c3e 100644
  
      uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(result);
      XThread::SetLastError(error);
-@@ -603,6 +918,14 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
+@@ -603,6 +928,14 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
      return -1;
    }
  
@@ -8484,7 +8574,7 @@ index 58e36a4..2b34c3e 100644
    // TODO: Absolutely delete this object. It is no longer valid after calling
    // closesocket.
    socket->Close();
-@@ -670,12 +993,51 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
+@@ -670,12 +1003,62 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
    }
  
    N_XSOCKADDR_IN native_name(name);
@@ -8509,6 +8599,17 @@ index 58e36a4..2b34c3e 100644
 +  }
    X_STATUS status = socket->Bind(&native_name, namelen);
 -  if (XFAILED(status)) {
++#if !REX_PLATFORM_WIN32
++  if (XFAILED(status) && errno == EACCES && !OnlineClient::Enabled() &&
++      lan::IsLowPort(uint16_t(native_name.sin_port))) {
++    const uint16_t port = native_name.sin_port;
++    native_name.sin_port = uint16_t(port + lan::kHighPorts);
++    status = socket->Bind(&native_name, namelen);
++    if (!XFAILED(status)) {
++      REXLOG_INFO("[lan] port {} needs extra rights here; listening on {} instead", port, port + lan::kHighPorts);
++    }
++  }
++#endif
 +  if (XFAILED(status) && !OnlineClient::Enabled()) {
 +#if REX_PLATFORM_WIN32
 +    const int err = WSAGetLastError();
@@ -8537,7 +8638,7 @@ index 58e36a4..2b34c3e 100644
    return 0;
  }
  
-@@ -763,7 +1125,10 @@ struct host_set {
+@@ -763,7 +1146,10 @@ struct host_set {
        }
        // Convert from Xenia -> native
        auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
@@ -8549,7 +8650,17 @@ index 58e36a4..2b34c3e 100644
        this->sockets[i] = socket;
      }
    }
-@@ -881,6 +1246,10 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
+@@ -871,6 +1257,9 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
+   uint32_t native_fromlen = fromlen_ptr ? fromlen_ptr.value() : 0;
+   int ret =
+       socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
++  if (ret >= 0 && !OnlineClient::Enabled()) {
++    native_from.sin_port = lan::NoteSender(uint32_t(native_from.sin_addr), uint16_t(native_from.sin_port));
++  }
+ 
+   if (from_ptr) {
+     from_ptr->sin_family = native_from.sin_family;
+@@ -881,6 +1270,10 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
    if (fromlen_ptr) {
      *fromlen_ptr = native_fromlen;
    }
@@ -8560,7 +8671,17 @@ index 58e36a4..2b34c3e 100644
  
    if (ret == -1) {
  // TODO: Better way of getting the error code
-@@ -933,11 +1302,97 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
+@@ -916,6 +1309,9 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32
+   }
+ 
+   N_XSOCKADDR_IN native_to(to_ptr);
++  if (!OnlineClient::Enabled()) {
++    native_to.sin_port = lan::PortFor(uint32_t(native_to.sin_addr), uint16_t(native_to.sin_port));
++  }
+   return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
+ }
+ 
+@@ -933,11 +1329,97 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
    XThread::SetLastError(error_code);
  }
  
@@ -8658,7 +8779,7 @@ index 58e36a4..2b34c3e 100644
  REX_EXPORT(__imp__NetDll_XNetCleanup, rex::kernel::xam::NetDll_XNetCleanup_entry)
  REX_EXPORT(__imp__NetDll_XNetGetOpt, rex::kernel::xam::NetDll_XNetGetOpt_entry)
  REX_EXPORT(__imp__NetDll_XNetRandom, rex::kernel::xam::NetDll_XNetRandom_entry)
-@@ -1030,25 +1485,20 @@ REX_EXPORT_STUB(__imp__NetDll_XHttpSetStatusCallback);
+@@ -1030,25 +1512,20 @@ REX_EXPORT_STUB(__imp__NetDll_XHttpSetStatusCallback);
  REX_EXPORT_STUB(__imp__NetDll_XHttpShutdown);
  REX_EXPORT_STUB(__imp__NetDll_XHttpStartup);
  REX_EXPORT_STUB(__imp__NetDll_XHttpWriteData);
@@ -8684,7 +8805,7 @@ index 58e36a4..2b34c3e 100644
  REX_EXPORT_STUB(__imp__NetDll_XmlDownloadContinue);
  REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetParseTime);
  REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetReceivedDataSize);
-@@ -1100,3 +1550,32 @@ REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
+@@ -1100,3 +1577,32 @@ REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
  REX_EXPORT_STUB(__imp__NetDll_getpeername);
  REX_EXPORT_STUB(__imp__NetDll_getsockname);
  REX_EXPORT_STUB(__imp__NetDll_getsockopt);
@@ -8718,7 +8839,7 @@ index 58e36a4..2b34c3e 100644
 +}
 +}  // namespace
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_io.cpp b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
-index 3f1a852..fa79346 100644
+index 3f1a8520..fa793469 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
 +++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
 @@ -12,6 +12,9 @@
@@ -8859,7 +8980,7 @@ index 3f1a852..fa79346 100644
  
    if (io_status_block_ptr) {
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_module.cpp b/src/kernel/xboxkrnl/xboxkrnl_module.cpp
-index dcb3af6..10b111e 100644
+index dcb3af63..10b111e2 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_module.cpp
 +++ b/src/kernel/xboxkrnl/xboxkrnl_module.cpp
 @@ -187,13 +187,21 @@ XboxkrnlModule::XboxkrnlModule(Runtime* emulator, KernelState* kernel_state)
@@ -8887,7 +9008,7 @@ index dcb3af6..10b111e 100644
                                           chrono::Clock::QueryGuestUptimeMillis());
        });
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
-index 57fd161..deb12fe 100644
+index 57fd1614..deb12fea 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
 +++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
 @@ -16,10 +16,12 @@
@@ -8963,7 +9084,7 @@ index 57fd161..deb12fe 100644
  
    if (alertable && result == X_STATUS_USER_APC) {
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_video.cpp b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
-index 1254710..e7e0fad 100644
+index 1254710a..e7e0fada 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_video.cpp
 +++ b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
 @@ -17,6 +17,9 @@
@@ -8992,7 +9113,7 @@ index 1254710..e7e0fad 100644
  
  void RegisterVideoExports(rex::runtime::ExportResolver* export_resolver,
 diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
-index 697399c..a4fe5a3 100644
+index 697399cd..a4fe5a34 100644
 --- a/src/system/kernel_state.cpp
 +++ b/src/system/kernel_state.cpp
 @@ -434,6 +434,35 @@ void KernelState::FreeTLS(PPCContext* context, uint32_t slot) {
@@ -9032,7 +9153,7 @@ index 697399c..a4fe5a3 100644
    TerminateNotification notify;
    notify.guest_routine = routine;
 diff --git a/src/system/runtime.cpp b/src/system/runtime.cpp
-index c10694c..9abb21d 100644
+index c10694c8..9abb21d2 100644
 --- a/src/system/runtime.cpp
 +++ b/src/system/runtime.cpp
 @@ -10,6 +10,8 @@
@@ -9083,7 +9204,7 @@ index c10694c..9abb21d 100644
    }
  
 diff --git a/src/system/xam/content_manager.cpp b/src/system/xam/content_manager.cpp
-index bd6c797..d0c7bfd 100644
+index bd6c7973..d0c7bfd8 100644
 --- a/src/system/xam/content_manager.cpp
 +++ b/src/system/xam/content_manager.cpp
 @@ -155,9 +155,9 @@ std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(uint32_t device
@@ -9120,7 +9241,7 @@ index bd6c797..d0c7bfd 100644
    }
  
 diff --git a/src/system/xam/user_profile.cpp b/src/system/xam/user_profile.cpp
-index a77f5e6..166b286 100644
+index a77f5e6e..166b286e 100644
 --- a/src/system/xam/user_profile.cpp
 +++ b/src/system/xam/user_profile.cpp
 @@ -10,13 +10,18 @@
@@ -9155,7 +9276,7 @@ index a77f5e6..166b286 100644
    // https://cs.rin.ru/forum/viewtopic.php?f=38&t=60668&hilit=gfwl+live&start=195
    // https://github.com/arkem/py360/blob/master/py360/constants.py
 diff --git a/src/system/xevent.cpp b/src/system/xevent.cpp
-index c24fbd1..d8d2395 100644
+index c24fbd13..d8d23954 100644
 --- a/src/system/xevent.cpp
 +++ b/src/system/xevent.cpp
 @@ -73,25 +73,63 @@ void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
@@ -9223,7 +9344,7 @@ index c24fbd1..d8d2395 100644
    REXSYS_DEBUG("XEvent {:08X} ({})", handle(), manual_reset_ ? "manual" : "auto");
    SaveObject(stream);
 diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
-index 2d13ac8..c5b8fe6 100644
+index 2d13ac89..c5b8fe6c 100644
 --- a/src/system/xsocket.cpp
 +++ b/src/system/xsocket.cpp
 @@ -26,9 +26,18 @@
@@ -9500,7 +9621,7 @@ index 2d13ac8..c5b8fe6 100644
  
  bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf, size_t len) {
 diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
-index 77bce25..efa7452 100644
+index 77bce256..efa74529 100644
 --- a/src/system/xthread.cpp
 +++ b/src/system/xthread.cpp
 @@ -899,7 +899,12 @@ void XThread::SetActiveCpu(uint8_t cpu_index) {
@@ -9518,7 +9639,7 @@ index 77bce25..efa7452 100644
  }
  
 diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
-index 5bd3dc5..1c7f285 100644
+index 5bd3dc55..1c7f285b 100644
 --- a/src/ui/CMakeLists.txt
 +++ b/src/ui/CMakeLists.txt
 @@ -93,6 +93,11 @@ if(REXGLUE_USE_D3D12)
@@ -9534,7 +9655,7 @@ index 5bd3dc5..1c7f285 100644
  add_library(rex::ui ALIAS rexui)
  
 diff --git a/src/ui/d3d12/d3d12_presenter.cpp b/src/ui/d3d12/d3d12_presenter.cpp
-index 306118e..e212d2b 100644
+index 306118ee..e212d2b1 100644
 --- a/src/ui/d3d12/d3d12_presenter.cpp
 +++ b/src/ui/d3d12/d3d12_presenter.cpp
 @@ -1155,9 +1155,151 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
@@ -9691,7 +9812,7 @@ index 306118e..e212d2b 100644
    // internally before the failure according to Jesse Natalie from the DirectX
    // Discord server.
 diff --git a/src/ui/imgui_drawer.cpp b/src/ui/imgui_drawer.cpp
-index f270f3c..319674e 100644
+index f270f3c0..319674e1 100644
 --- a/src/ui/imgui_drawer.cpp
 +++ b/src/ui/imgui_drawer.cpp
 @@ -9,6 +9,7 @@
@@ -9717,7 +9838,7 @@ index f270f3c..319674e 100644
      }
    }
 diff --git a/src/ui/keybinds.cpp b/src/ui/keybinds.cpp
-index 9822f3b..33495f9 100644
+index 9822f3b6..33495f9d 100644
 --- a/src/ui/keybinds.cpp
 +++ b/src/ui/keybinds.cpp
 @@ -141,6 +141,8 @@ static const std::unordered_map<std::string, VirtualKey> kKeyNames = {
@@ -9730,7 +9851,7 @@ index 9822f3b..33495f9 100644
  
  VirtualKey ParseVirtualKey(std::string_view name) {
 diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
-index 7360ed9..913e8be 100644
+index 7360ed98..913e8bed 100644
 --- a/src/ui/presenter.cpp
 +++ b/src/ui/presenter.cpp
 @@ -12,12 +12,16 @@
@@ -10110,7 +10231,7 @@ index 7360ed9..913e8be 100644
  }
 diff --git a/src/ui/presenter_graphics_system.cpp b/src/ui/presenter_graphics_system.cpp
 new file mode 100644
-index 0000000..3c5b82e
+index 00000000..3c5b82ec
 --- /dev/null
 +++ b/src/ui/presenter_graphics_system.cpp
 @@ -0,0 +1,90 @@
@@ -10205,7 +10326,7 @@ index 0000000..3c5b82e
 +
 +}  // namespace rex::ui
 diff --git a/src/ui/renderdoc_api.cpp b/src/ui/renderdoc_api.cpp
-index e1a5287..90bdb2e 100644
+index e1a5287c..90bdb2e7 100644
 --- a/src/ui/renderdoc_api.cpp
 +++ b/src/ui/renderdoc_api.cpp
 @@ -12,6 +12,10 @@
@@ -10237,7 +10358,7 @@ index e1a5287..90bdb2e 100644
      return nullptr;
    }
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index b94fe9e..0698ed2 100644
+index b94fe9e4..0698ed26 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
 @@ -44,8 +44,86 @@
@@ -10526,7 +10647,7 @@ index b94fe9e..0698ed2 100644
 +
  }  // namespace rex
 diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
-index 8197bb4..1e54354 100644
+index 8197bb46..1e54354f 100644
 --- a/src/ui/vulkan/vulkan_device.cpp
 +++ b/src/ui/vulkan/vulkan_device.cpp
 @@ -202,6 +202,16 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
@@ -10581,7 +10702,7 @@ index 8197bb4..1e54354 100644
    XE_UI_VULKAN_LIMIT(maxImageDimension3D)
    XE_UI_VULKAN_LIMIT(maxImageDimensionCube)
 diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
-index 23645ef..28eb106 100644
+index 23645eff..28eb1060 100644
 --- a/src/ui/vulkan/vulkan_presenter.cpp
 +++ b/src/ui/vulkan/vulkan_presenter.cpp
 @@ -1381,7 +1381,17 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
@@ -10604,7 +10725,7 @@ index 23645ef..28eb106 100644
            present_modes.cend()) {
      // Allowing tearing to reduce latency, and possibly variable refresh rate
 diff --git a/src/ui/window.cpp b/src/ui/window.cpp
-index b4e045f..0e61501 100644
+index b4e045f3..0e61501d 100644
 --- a/src/ui/window.cpp
 +++ b/src/ui/window.cpp
 @@ -15,6 +15,7 @@
@@ -10647,3 +10768,15 @@ index b4e045f..0e61501 100644
    PropagateEventThroughInputListeners(
        [&e](auto listener) {
          listener->OnKeyDown(e);
+diff --git a/thirdparty/libmspack b/thirdparty/libmspack
+--- a/thirdparty/libmspack
++++ b/thirdparty/libmspack
+@@ -1 +1 @@
+-Subproject commit 305907723a4e7ab2018e58040059ffb5e77db837
++Subproject commit 305907723a4e7ab2018e58040059ffb5e77db837-dirty
+diff --git a/thirdparty/o1heap b/thirdparty/o1heap
+--- a/thirdparty/o1heap
++++ b/thirdparty/o1heap
+@@ -1 +1 @@
+-Subproject commit 388a73fd9007300e5130c5fe352d9ce3288b6dde
++Subproject commit 388a73fd9007300e5130c5fe352d9ce3288b6dde-dirty

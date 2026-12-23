@@ -1893,6 +1893,13 @@ int NetObjectiveStatus(int index) {
   return g.obj_state.status[index];
 }
 
+bool NetOwnObjectDamage(uint8_t* base, uint32_t obj, int32_t player, bool guard_shot) {
+  if (!NetIsClient() || g.applying_object || obj == 0) return true;
+  const uint32_t prop = LD32(base, obj + 16);
+  if (!ObjectProp(base, prop) || int32_t(LD32(base, prop + 56)) < 0) return true;
+  return !guard_shot && (player < 0 || player == LocalPlayerIndex(base));
+}
+
 void NetObjectDamaged(uint8_t* base, uint32_t obj, double damage, const uint8_t* pos, int32_t weapon,
                       int32_t player) {
   if (obj == 0) return;
