@@ -114,7 +114,10 @@ Help & Options on the main menu holds the PC settings:
                      refresh rate turns V-Sync off so that rate runs
                      (the extra pictures can tear); turning V-Sync on
                      sets it to Display. Off in split-screen.
-  Audio Settings     music volume and sound effects volume
+  Audio Settings     music volume and sound effects volume, Speakers
+                     (Surround, Stereo or Mono), Bass in Stereo (adds the
+                     bass channel to stereo and mono sound) and Mute When
+                     Unfocused (no sound while you are in another window)
   Online Settings    LAN Address (which network LAN play uses), this PC's
                      address and the player name (see MULTIPLAYER)
   Other Settings     the game's own options, Show Crosshair (a small dot at

@@ -39,6 +39,7 @@ Free and open-source.
 - **Controller support:** Xbox controllers and the Steam Deck with the original console controls
 - **Modern Stick Look:** an optional linear right-stick camera with adjustable speed, response curve and deadzones
 - **Vibration and volume:** turn controller rumble off for every controller (Help & Options → Gamepad Settings → Vibration), and set music and sound effects volume on their own Audio Settings page
+- **Sound options:** Surround, Stereo or Mono speakers, bass in stereo, and mute when the window is not in focus (Help & Options → Audio Settings)
 - **100% completion:** optional in setup, unlocks every mission, difficulty, 007 mode and all cheats
 - **Portable installation:** saves and settings stay in the game folder, or in a folder of your choice on Windows
 
@@ -50,7 +51,7 @@ Free and open-source.
 
 ### Fixes
 
-- **Missions and levels:** progression fixes including Cradle and Runway, restored geometry and effects, and graphics fixes in levels such as Aztec, Bunker 1, Control and Train
+- **Missions and levels:** progression fixes including Cradle and Runway, restored geometry and effects, and graphics fixes in levels such as Aztec, Bunker 1, Control, Cradle, Egyptian, Jungle and Train
 - **Characters and weapons:** improved NPC behaviour, guard bodies, bullet holes and weapon effects
 - **Multiplayer:** collision fixes in Bunker and Frigate and corrected shotgun damage and character selection
 - **Audio and menus:** music, sound effect and menu fixes
