@@ -399,7 +399,20 @@ Drone guns and hats (44168e6, 2026-12-24; dronegun.py, hats.py, broken.py):
   close up: median 1 and 3 units apart, most 113 (the guard drawn on one PC only, so the hat starts up to 18 units aside and may
   then hit something else); 65 to 419 before.
 - Regression on 44168e6: Dam 1111 (3 of 3), Facility 11111 (twice), normal System Link match, solo Dam and Facility: fine, no
-  crash. Not run on the Deck (it did not answer).
+  crash. On a Steam Deck (native Linux build of bd51e56, two copies there): Dam 1111 twice, Facility 11111, no crash.
+
+Two real machines (2026-12-24, twopc.py): a Windows PC and a Steam Deck on one home network (ping 1 to 6 ms), 44168e6 on both:
+- Deck hosts, PC joins: Dam 1111, mission complete on both. PC hosts, Deck joins: Dam 1111 and Facility 11111, mission complete on
+  both. No crash. The guest did every objective by script, both Bonds in god mode; nobody has played by hand.
+- Drone guns (Jungle, PC hosts): within 5 degrees of each other 85% of the time, median 0.7 (the two machines are read one after the
+  other, so a turning gun reads a little apart). Worst step 11%: a guest at the edge of a gun's view, the host's gun mostly not firing.
+- Speed: 60 pictures a second on both when the PC hosts; the Deck hosting Dam ran at 54 to 59, with the test reading its memory.
+- Windows Firewall has to allow the game on the PC, to join as well as to host: without it the Deck heard the PC but its answers were
+  blocked, and the match list stayed empty.
+- LAN Address (Online Settings) not set, on a PC that also has Radmin VPN: the game announces the Radmin address. The PC can join a
+  match on the home network; when it hosts, a guest without Radmin finds the match but can't join (the log says why). Set to the
+  home network's address it works. The same for every System Link match, not only co-op. Open: a guest could use the address the
+  announcement came from.
 Test traps: --ge_coop_test_god only refilled the health, one big explosion still killed the Bond (it now caps the hit); two
 copies started in the same instant can crash at once (two of eight on 04:13: probably the same name, a clock tick, for their guest memory).
 
@@ -422,8 +435,8 @@ dropped weapons only on the host once (Bunker 1).
 
 | Issue | Severity | Status |
 |---|---|---|
-| Objectives completed end to end in co-op | high | PASS for all 20 missions by script with two copies, Facility and Depot with three (section 15); not played by hand, not on two real PCs |
-| Failures caused by a guest, allies and vehicles | medium | PASS (sections 14, 15); a real two-PC setup NOT RUN |
+| Objectives completed end to end in co-op | high | PASS for all 20 missions by script with two copies, Facility and Depot with three (section 15), Dam and Facility also between a PC and a Steam Deck; not played by hand |
+| Failures caused by a guest, allies and vehicles | medium | PASS (sections 14, 15), copies on one PC; two real machines: only Dam and Facility |
 | A drone gun can look still on the other PC: each PC aims it at its own Bond | low | FIXED 44168e6 |
 | Some guards drawn without their gun on the guest (j's pictures, Dam computer room, before fdc5b4a): guns held on both PCs, and in ~20,000 frames replaying that run (fixes off and on) every guard drawn had its gun model drawn (ge_model_draw_fixes counts) | medium | open, not reproduced |
 | A guard's thrown grenade is an item on the guest's PC: the guest picks it up at once while it explodes on the host (Archives) | low | FIXED c562137 (its fuse is sent; it goes off on the guest too) |
