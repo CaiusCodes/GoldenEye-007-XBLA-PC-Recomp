@@ -2238,8 +2238,30 @@ int LocalBond(uint8_t* base) {
 }
 }  // namespace
 
+// A line of the level's own scripts: every PC runs them, but some of what they
+// count happens on the host only (Streets' dead civilians: the guest was never
+// warned, 2026-12-23), so the host sends these too. A PC shows such a line
+// once: whichever comes first of its own script's and the host's, the other
+// within ten seconds is left out.
+namespace {
+std::map<uint32_t, uint32_t> g_own_line, g_host_line;  // text id -> the frame it was shown
+bool ShownAlready(std::map<uint32_t, uint32_t>& other, std::map<uint32_t, uint32_t>& mine, uint32_t id, uint32_t frame) {
+  if (const auto it = other.find(id); it != other.end()) {
+    const bool recent = frame >= it->second && frame - it->second < 600;
+    other.erase(it);
+    if (recent) return true;
+  }
+  mine[id] = frame;
+  return false;
+}
+}  // namespace
+
 namespace ge::coop {
 bool CoopMissionEnded() { return g_mission_ended; }
+
+void HostLevelText(PPCContext& ctx, uint8_t* base, uint32_t id, bool top) {
+  if (!ShownAlready(g_own_line, g_host_line, id, LD32(base, 0x82F1E71Cu))) ShowScriptText(ctx, base, id, top);
+}
 
 void ShowScriptText(PPCContext& ctx, uint8_t* base, uint32_t id, bool top) {
   GuestFrame frame(ctx);
@@ -2254,7 +2276,8 @@ void ShowScriptText(PPCContext& ctx, uint8_t* base, uint32_t id, bool top) {
 extern "C" REX_FUNC(sub_820B4260) {
   if (ge::coop::g_net && ctx.lr == kAiTextBottomReturn) {
     const uint32_t id = uint32_t(base[ctx.r31.u32 + 1]) << 8 | base[ctx.r31.u32 + 2];
-    if (g_guard_ai_depth > 0 && ge::coop::NetIsHost()) ge::coop::NetHostText(base, id, false);
+    if (ge::coop::NetIsHost()) ge::coop::NetHostText(base, id, false, g_guard_ai_depth == 0);
+    if (ge::coop::NetIsClient() && ShownAlready(g_host_line, g_own_line, id, LD32(base, 0x82F1E71Cu))) return;
     ge::coop::ShowScriptText(ctx, base, id, false);
     return;
   }
@@ -2262,9 +2285,10 @@ extern "C" REX_FUNC(sub_820B4260) {
 }
 
 extern "C" REX_FUNC(sub_820B4630) {
-  if (ge::coop::g_net && ctx.lr == kAiTextTopReturn && g_guard_ai_depth > 0 && ge::coop::NetIsHost()) {
+  if (ge::coop::g_net && ctx.lr == kAiTextTopReturn) {
     const uint32_t id = uint32_t(base[ctx.r31.u32 + 1]) << 8 | base[ctx.r31.u32 + 2];
-    ge::coop::NetHostText(base, id, true);
+    if (ge::coop::NetIsHost()) ge::coop::NetHostText(base, id, true, g_guard_ai_depth == 0);
+    if (ge::coop::NetIsClient() && ShownAlready(g_host_line, g_own_line, id, LD32(base, 0x82F1E71Cu))) return;
   }
   __imp__sub_820B4630(ctx, base);
 }

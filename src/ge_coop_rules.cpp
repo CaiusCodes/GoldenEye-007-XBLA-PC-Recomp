@@ -158,6 +158,7 @@ constexpr int32_t kTickOpDisable = 2;
 
 // Call sites (return addresses).
 constexpr uint32_t kWalkOverPickup = 0x820E2348;   // sub_820E1E08: Bond walks over a pickup
+constexpr uint32_t kScriptPickup = 0x82133530;    // sub_82131968: a script's "Bond collects object"
 constexpr uint32_t kInteractPickup = 0x820E3E78;   // propobjInteract: an object picked up when used
 constexpr uint32_t kPlayerInteract = 0x820CF538;   // bond_interact_object -> propobjInteract
 constexpr uint32_t kGadgetFind = 0x820AD4F8;       // a gadget used: the object it is used on
@@ -401,10 +402,14 @@ bool OutOfRespawns(int player) {
   return g_net && g_rules.respawns >= 0 && player >= 0 && player < 4 && g_respawns_used[player] >= g_rules.respawns;
 }
 
+// Objects a guard's script gave this PC's Bond, taken once he is up.
+static std::vector<uint32_t> g_gifts;
+
 void RulesStageStart(uint8_t* base, bool net, const LobbyChoice& lobby) {
   (void)base;
   std::fill(std::begin(g_respawns_used), std::end(g_respawns_used), 0);
   g_script_logged.clear();
+  g_gifts.clear();
   g_rules = Rules{};
   if (!net) return;
   if (lobby.on) {
@@ -487,6 +492,50 @@ void ApplyShare(PPCContext& ctx, uint8_t* base, ShareKind kind, const ShareInfo&
   REXKRNL_INFO("GECOOP switch: player {} used {:08X} (object type {}); used here too", origin, found, base[obj + 3]);
 }
 
+void TakeGifts(PPCContext& ctx, uint8_t* base, int me) {
+  if (g_gifts.empty()) return;
+  const uint32_t player = Player(base, me);
+  if (player == 0 || LD32(base, player + kDead) != 0) return;
+  const std::vector<uint32_t> gifts = std::move(g_gifts);
+  g_gifts.clear();
+  const uint32_t cur = LD32(base, kCurrentPlayerIndex);
+  GuestFrame frame(ctx);
+  ctx.r3.u64 = uint32_t(me);
+  sub_820C9B40(ctx, base);  // this PC's Bond is the current player
+  for (const uint32_t prop : gifts) {
+    if (LD32(base, prop + 8) == 0) continue;
+    ctx.r3.u64 = prop;
+    ctx.r4.u64 = 0;
+    PickupShared(ctx, base, DescribeProp(base, prop), false);
+    ctx.r4.u64 = ctx.r3.u32;
+    ctx.r3.u64 = prop;
+    sub_820CF358(ctx, base);  // as the script's command does with the pickup's answer
+  }
+  ctx.r3.u64 = cur;
+  sub_820C9B40(ctx, base);
+}
+
+// A guard's script gave a Bond an object (NetHostGiveObject): that Bond's PC
+// takes it, on the others it leaves the guard.
+void ObjectGiven(PPCContext& ctx, uint8_t* base, uint32_t prop, int player) {
+  if (prop < 0x82000000u || (base[prop] != 1 && base[prop] != 4) || LD32(base, prop + 8) == 0) {
+    REXKRNL_INFO("GECOOP gift: object {:08X} for player {} is not here", prop, player);
+    return;
+  }
+  if (player == LocalBond(base)) {
+    g_gifts.push_back(prop);
+    return;
+  }
+  GuestFrame frame(ctx);
+  if (LD32(base, prop + 32) != 0) {
+    ctx.r3.u64 = prop;
+    sub_820DA578(ctx, base);  // off the guard who carries it
+  }
+  ctx.r3.u64 = prop;
+  ctx.r4.u64 = uint32_t(kTickOpDisable);
+  sub_820CF358(ctx, base);
+}
+
 void RulesFrame(PPCContext& ctx, uint8_t* base) {
   if (!g_net) return;
   if (REXCVAR_GET(ge_coop_test_inventory)) {
@@ -498,6 +547,7 @@ void RulesFrame(PPCContext& ctx, uint8_t* base) {
   }
   const int me = LocalBond(base);
   if (me < 0) return;
+  TakeGifts(ctx, base, me);
   if (const int tags = REXCVAR_GET(ge_coop_test_list_tags); tags > 0) {
     REXCVAR_SET(ge_coop_test_list_tags, 0);
     for (int t = 0; t < tags; ++t) {
@@ -687,14 +737,6 @@ void RulesFrame(PPCContext& ctx, uint8_t* base) {
 
 // ---------------------------------------------------------------- hooks ---
 
-// bondinvReinitInv: empties the current player's inventory.
-extern "C" REX_FUNC(sub_820C08D8) {
-  if (LogInv())
-    REXKRNL_INFO("GECOOP inv emptied: player {} lr {:08X} frame {} had{}", LD32(base, kCurrentPlayerIndex),
-                 uint32_t(ctx.lr), LD32(base, kLevelFrame), InventoryText(base, LD32(base, kCurrentPlayer)));
-  __imp__sub_820C08D8(ctx, base);
-}
-
 // bondinvAddInvItem (r3 the item).
 extern "C" REX_FUNC(sub_820C0E00) {
   const uint32_t item = ctx.r3.u32, lr = uint32_t(ctx.lr);
@@ -733,6 +775,27 @@ static void FaceStartPad(PPCContext& ctx, uint8_t* base, uint32_t player) {
     STF(base, player + 1480u, std::cos(yaw));
     return;
   }
+}
+
+// bondinvReinitInv: empties the current player's inventory. It drops the level's list of names
+// (+4764) too: records that say what an object of this level is called and
+// which item it is in the hand. The level's load puts them there; solo never
+// empties the inventory after that, a match does at every spawn, so in co-op
+// Aztec's tape could not be taken in hand, nor used (2026-12-23). The load
+// gives the list to one player; every Bond has it.
+extern "C" REX_FUNC(sub_820C08D8) {
+  constexpr uint32_t kNames = 4764;
+  if (LogInv())
+    REXKRNL_INFO("GECOOP inv emptied: player {} lr {:08X} frame {} had{}", LD32(base, kCurrentPlayerIndex),
+                 uint32_t(ctx.lr), LD32(base, kLevelFrame), InventoryText(base, LD32(base, kCurrentPlayer)));
+  uint32_t names = 0;
+  if (ge::coop::g_net) {
+    names = LD32(base, LD32(base, kCurrentPlayer) + kNames);
+    for (int i = 0; i < 4 && names == 0; ++i)
+      if (const uint32_t p = Player(base, i)) names = LD32(base, p + kNames);
+  }
+  __imp__sub_820C08D8(ctx, base);
+  if (names != 0) ST32(base, LD32(base, kCurrentPlayer) + kNames, names);
 }
 
 // The match's spawn and respawn of the current player (N64 mp_respawn_handler).
@@ -862,6 +925,22 @@ extern "C" REX_FUNC(sub_820C9F20) {
 // Bond it is takes a pickup; the others hear of it.
 extern "C" REX_FUNC(sub_820E1868) {
   const uint32_t lr = uint32_t(ctx.lr);
+  // A guard's script gives the Bond an object (command 0x63: Mishkin's safe key
+  // in Archives, Dr. Doak's decoder in Facility; r22 the guard). It runs on the
+  // host only, for the Bond the guard deals with: another PC's Bond never had
+  // it, and nobody could open the safe (2026-12-23). A Bond who is down gets
+  // nothing in the game: the next one who is up does.
+  if (ge::coop::NetIsHost() && lr == kScriptPickup && ctx.r22.u32 != 0) {
+    const uint32_t prop = ctx.r3.u32;
+    int to = int(LD32(base, kCurrentPlayerIndex));
+    const auto up = [&](int i) { const uint32_t p = Player(base, i); return p != 0 && LD32(base, p + kDead) == 0; };
+    for (int i = 0; i < 4 && !up(to); ++i)
+      if (up(i)) to = i;
+    ge::coop::NetHostGiveObject(base, prop, to);
+    ge::coop::ObjectGiven(ctx, base, prop, to);
+    ctx.r3.u64 = 0;  // nothing left to do for the command
+    return;
+  }
   const bool by_bond = lr == kWalkOverPickup || (lr == kInteractPickup && g_player_interact);
   if (!ge::coop::g_net || !by_bond) {
     __imp__sub_820E1868(ctx, base);
@@ -904,13 +983,37 @@ extern "C" REX_FUNC(sub_820E3DF0) {
                info.objtype);
 }
 
+// The object in front of this PC's Bond. The game looks for it in the list of
+// what is on the screen, which every player's own pass makes anew
+// (sub_820CF1D8). A gadget is used at the start of a player's turn, from the
+// list its last pass left; in a match the last pass was another Bond's, with no
+// view here, and gadgets found nothing to work on: Aztec's floppy and tape
+// (2026-12-23). So it is looked for right after this PC's Bond's own pass.
+namespace { uint32_t g_in_front = 0; }
+extern "C" REX_FUNC(sub_820CF1D8) {
+  __imp__sub_820CF1D8(ctx, base);
+  if (!ge::coop::g_net || !ge::coop::CurrentPlayerLocal(base)) return;
+  constexpr uint32_t kFound = 0x82F30388u;
+  const uint32_t was = LD32(base, kFound);
+  ge::coop::GuestFrame frame(ctx);
+  __imp__sub_820CDE10(ctx, base);
+  g_in_front = ctx.r3.u32;
+  ST32(base, kFound, was);
+}
+
 // propFindForInteract: at a gadget's use, the object the gadget is used on (the
 // caller then sets its state bit 0x40).
 extern "C" REX_FUNC(sub_820CDE10) {
   const bool gadget = ge::coop::g_net && ctx.lr == kGadgetFind;
-  __imp__sub_820CDE10(ctx, base);
-  if (!gadget || ctx.r3.u32 == 0 || !ge::coop::CurrentPlayerLocal(base)) return;
-  const uint32_t prop = ctx.r3.u32;
+  if (!gadget || !ge::coop::CurrentPlayerLocal(base)) {
+    __imp__sub_820CDE10(ctx, base);
+    return;
+  }
+  uint32_t prop = LD32(base, kPropList);
+  for (int n = 0; prop != 0 && prop != g_in_front && n < 4000; ++n) prop = LD32(base, prop + 40);
+  if (prop != g_in_front || (prop != 0 && LD32(base, prop + 8) == 0)) prop = 0;  // gone since
+  ctx.r3.u64 = prop;
+  if (prop == 0) return;
   ge::coop::NetShare(base, ge::coop::kShareGadget, DescribeProp(base, prop));
   REXKRNL_INFO("GECOOP gadget: player {} used a gadget on {:08X}", LD32(base, kCurrentPlayerIndex), prop);
 }

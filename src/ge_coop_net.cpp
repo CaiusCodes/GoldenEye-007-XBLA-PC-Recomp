@@ -143,7 +143,7 @@ constexpr uint32_t kInventory = 4744;             // player: inventory list (ent
 constexpr uint32_t kKeyAnalyzer = 4376;           // player: key analyzer used (COPY_ITEM objectives)
 
 constexpr char kMagic[4] = {'G', 'E', 'C', 'O'};
-constexpr uint8_t kVersion = 15;
+constexpr uint8_t kVersion = 16;
 enum : uint8_t { kHello = 1, kAck = 2, kGuards = 3, kHits = 4, kRemoved = 5, kBondDamage = 6, kObjState = 7, kObjReport = 8,
                  kObjHits = 9, kObjDestroyed = 10, kEvents = 11, kVehicles = 12, kResult = 13, kShare = 14,
                  kStats = 15, kIntro = 16, kTank = 17, kView = 18, kStuck = 19 };
@@ -1777,12 +1777,20 @@ void ApplyEvents(PPCContext& frame_ctx, uint8_t* base) {
   std::vector<std::pair<EventEntry, uint32_t>> waiting;
   for (const auto& [e, came] : g.events_in) {
     if (e.kind == kEvText) {
-      if (frame - came < 300) ShowScriptText(frame_ctx, base, uint32_t(e.a), e.b != 0);  // stale ones are dropped
+      if (frame - came < 300) {  // stale ones are dropped
+        if (e.b & 2) HostLevelText(frame_ctx, base, uint32_t(e.a), (e.b & 1) != 0);
+        else ShowScriptText(frame_ctx, base, uint32_t(e.a), (e.b & 1) != 0);
+      }
       ++g.events_applied;
       continue;
     }
     if (e.kind == kEvObjectToPad) {
       PlaceObjectOnPad(frame_ctx, base, e.prop, e.a);
+      ++g.events_applied;
+      continue;
+    }
+    if (e.kind == kEvGiveObject) {
+      ObjectGiven(frame_ctx, base, e.prop, e.a);
       ++g.events_applied;
       continue;
     }
@@ -1893,17 +1901,18 @@ void NetHostGuardEvent(uint8_t* base, uint32_t chr, GuardEventKind kind, int32_t
     REXKRNL_INFO("GECOOP net: guard {:08X} (spawn {}) event {} ({}, {}, {})", prop, e.spawn, int(kind), a, b, c);
 }
 
-void NetHostText(uint8_t* base, uint32_t id, bool top) {
+void NetHostText(uint8_t* base, uint32_t id, bool top, bool level) {
   if (!NetIsHost()) return;
   EventEntry e{};
   e.seq = g.next_event_seq++;
   e.kind = kEvText;
   e.a = int32_t(id);
-  e.b = top ? 1 : 0;
+  e.b = (top ? 1 : 0) | (level ? 2 : 0);
   e.c = int32_t(LD32(base, kLevelFrame));  // when: a text that comes late is not shown
   g.events_out.push_back({e, LD32(base, kLevelFrame)});
   g.events_new = true;
-  REXKRNL_INFO("GECOOP net: the level's script prints text {:04X} ({}), sent to the clients", id, top ? "top" : "bottom");
+  REXKRNL_INFO("GECOOP net: a {} script prints text {:04X} ({}), sent to the clients", level ? "level" : "guard's", id,
+               top ? "top" : "bottom");
 }
 
 void NetHostSceneCommand(uint8_t* base, uint32_t chr, uint32_t command) {
@@ -1942,6 +1951,19 @@ void NetHostObjectToPad(uint8_t* base, uint32_t prop, int32_t pad) {
   g.events_out.push_back({e, LD32(base, kLevelFrame)});
   g.events_new = true;
   REXKRNL_INFO("GECOOP net: a script put object {:08X} on pad {}, sent to the clients", prop, pad);
+}
+
+void NetHostGiveObject(uint8_t* base, uint32_t prop, int player) {
+  if (!NetIsHost() || prop == 0) return;
+  if (player != LocalPlayerIndex(base)) g.held_by[prop] = player;
+  EventEntry e{};
+  e.seq = g.next_event_seq++;
+  e.prop = prop;
+  e.kind = kEvGiveObject;
+  e.a = player;
+  g.events_out.push_back({e, LD32(base, kLevelFrame)});
+  g.events_new = true;
+  REXKRNL_INFO("GECOOP net: a guard's script gives object {:08X} to player {}, sent to the clients", prop, player);
 }
 
 // The rooms a prop is in (+0x30, up to 7 and 255) as its own PC has them. Each
@@ -2526,7 +2548,7 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
     if (REXCVAR_GET(ge_coop_test_text) >= 0) {
       const uint32_t id = uint32_t(REXCVAR_GET(ge_coop_test_text));
       REXCVAR_SET(ge_coop_test_text, -1);
-      NetHostText(base, id, false);
+      NetHostText(base, id, false, false);
       ShowScriptText(ctx, base, id, false);
     }
     HostSend(base);

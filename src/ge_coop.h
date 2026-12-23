@@ -143,6 +143,7 @@ enum GuardEventKind : uint8_t {
   kEvDropItem = 5,    // chrDropItem sub_82127680: a model, b weapon
   kEvText = 6,        // not a guard: a message from the level's script, a text id, b 1 top / 0 bottom
   kEvObjectToPad = 7,  // not a guard: a script put an object (prop) on a pad, a its number (10000 on: a bound pad)
+  kEvGiveObject = 9,   // not a guard: a guard's script gives an object (prop) to a Bond, a the player
   kEvSceneCommand = 8,  // a guard's script's command for the picture in a closing scene: a, b its bytes, c their number
 };
 void NetHostGuardEvent(uint8_t* base, uint32_t chr, GuardEventKind kind, int32_t a, int32_t b, int32_t c);
@@ -151,8 +152,9 @@ void NetHostGuardEvent(uint8_t* base, uint32_t chr, GuardEventKind kind, int32_t
 // id). The host's scripts print it for the player they run as; every PC shows
 // it for its own Bond. Host: send it to the clients. ShowScriptText shows it
 // on this PC (ge_coop.cpp).
-void NetHostText(uint8_t* base, uint32_t id, bool top);
+void NetHostText(uint8_t* base, uint32_t id, bool top, bool level);  // level: of the level's own script
 void ShowScriptText(PPCContext& ctx, uint8_t* base, uint32_t id, bool top);
+void HostLevelText(PPCContext& ctx, uint8_t* base, uint32_t id, bool top);  // client: the host's level script printed it
 
 // Vehicles and aircraft (object types 39, 40) run a script of their own; online
 // only the host runs it, and the clients show the host's. Client: put this
@@ -249,6 +251,8 @@ struct ShareInfo {
   bool holds = false;    // the pickup is in the Bond's inventory as an item (a key, a mission item)
 };
 void NetShare(uint8_t* base, ShareKind kind, const ShareInfo& info);
+void NetHostGiveObject(uint8_t* base, uint32_t prop, int player);  // host: a guard's script gives a Bond an object
+void ObjectGiven(PPCContext& ctx, uint8_t* base, uint32_t prop, int player);  // every PC: that happened
 // Called by ge_coop_net for each entry that comes from another PC.
 void ApplyShare(PPCContext& ctx, uint8_t* base, ShareKind kind, const ShareInfo& info, int origin);
 // A Bond on another PC carries this prop (a pickup it took, as its PC said).
