@@ -367,6 +367,8 @@ struct Debrief {
   uint32_t frames = 0;
   bool entry0_saved = false;  // a client: player 0's statistics, replaced by its own Bond's for the debrief
   uint8_t entry0[112] = {};
+  int me = -1;  // this PC's player
+  uint32_t kills = 0;  // its kills: the match puts the host's back into word 7 every frame
 };
 Debrief g_debrief;
 constexpr uint32_t kPlayerData = 0x82F1FAB0u;  // the players' statistics, 112 bytes each (N64 player data)
@@ -378,7 +380,38 @@ int MissionRow(uint8_t* base, uint32_t stage) {
 }
 }  // namespace
 
-static void DebriefReset() { g_debrief = {}; }
+// The guards each Bond killed, counted on the host. The game's own count (word
+// 7 of a player's statistics) is part of what the match sends round: every PC
+// sends its own player's, so a guest's went back to 0 a frame later.
+static uint32_t g_kills[4] = {};
+uint32_t ge::coop::BondKills(int player) { return player >= 0 && player < 4 ? g_kills[player] : 0; }
+
+static void DebriefReset() {
+  g_debrief = {};
+  std::memset(g_kills, 0, sizeof(g_kills));
+}
+
+// The level's end: each player's "weapon of choice" for the report (the pair
+// of weapons held longest: ten of right, left, time at player +4768) goes into
+// a table by player. The report shows player 0's, on a guest's PC the host's
+// Bond: its own goes there.
+extern "C" REX_FUNC(sub_820C21D8) {
+  __imp__sub_820C21D8(ctx, base);
+  if (g_debrief.state != 1 || g_debrief.me <= 0) return;
+  const uint32_t p = LD32(base, kPlayerTable + 4u * uint32_t(g_debrief.me));
+  if (p == 0) return;
+  constexpr uint32_t kHeldLongest = 0x82F60F70u;
+  int32_t best = -1;
+  for (uint32_t at = p + 4768; at < p + 4768 + 120; at += 12) {
+    const int32_t time = int32_t(LD32(base, at + 8));
+    if (time <= best) continue;
+    best = time;
+    ST32(base, kHeldLongest, LD32(base, at));
+    ST32(base, kHeldLongest + 4, LD32(base, at + 4));
+  }
+  REXKRNL_INFO("GECOOP debrief: player {}'s weapon of choice {} {} ({} frames)", g_debrief.me, LD32(base, kHeldLongest),
+               LD32(base, kHeldLongest + 4), best);
+}
 
 static void DebriefFrame(PPCContext& ctx, uint8_t* base) {
   const int result = ge::coop::NetMissionResult();
@@ -422,6 +455,7 @@ static void DebriefFrame(PPCContext& ctx, uint8_t* base) {
       const uint32_t p = LD32(base, kPlayerTable + 4u * uint32_t(i));
       if (p != 0 && int32_t(LD32(base, p + 8528u)) >= 0) me = i;
     }
+    g_debrief.me = me;
     if (me > 0) {
       uint8_t mine[112];
       std::memcpy(mine, base + kPlayerData + 112u * uint32_t(me), sizeof(mine));
@@ -430,6 +464,7 @@ static void DebriefFrame(PPCContext& ctx, uint8_t* base) {
       std::memcpy(g_debrief.entry0, base + kPlayerData, sizeof(g_debrief.entry0));
       std::memcpy(base + kPlayerData, mine, sizeof(mine));
       g_debrief.entry0_saved = true;
+      g_debrief.kills = LD32(base, kPlayerData + 28u);
       REXKRNL_INFO("GECOOP debrief: player {}'s statistics shown ({} shots, kills {}){}", me, LD32(base, kPlayerData),
                    LD32(base, kPlayerData + 28u), host != nullptr ? "" : "; the host's count of its hits never came");
     }
@@ -475,7 +510,10 @@ extern "C" REX_FUNC(sub_82107970) {
   // difficulty (sub_820CC338, g_SelectedDifficulty), which the menus' stage
   // start put back to what it was before the match: the mission's while the
   // debrief is up (as after a solo mission, it stays so in the menus).
-  if (g_debrief.state == 2) ST32(base, kSelectedDifficulty, uint32_t(g_debrief.difficulty));
+  if (g_debrief.state == 2) {
+    ST32(base, kSelectedDifficulty, uint32_t(g_debrief.difficulty));
+    if (g_debrief.entry0_saved) ST32(base, kPlayerData + 28u, g_debrief.kills);
+  }
   __imp__sub_82107970(ctx, base);
   if (g_debrief.state != 2) return;
   // The debrief's way on (NEXT on its last page: the next mission's briefing,
@@ -2120,6 +2158,25 @@ extern "C" REX_FUNC(sub_8212E1C8) {
   __imp__sub_8212E1C8(ctx, base);
 }
 
+// Does the current player carry these keys (sub_820C14C0: r3 the key flags a
+// lock wants, all of them)? Online co-op: every Bond's keys count. A key exists
+// once, and a lock that wants two (Bunker 2's safe) never opened when two Bonds
+// had one each (2026-12-23).
+extern "C" REX_FUNC(sub_820C14C0) {
+  const uint32_t want = ctx.r3.u32;
+  __imp__sub_820C14C0(ctx, base);
+  if (ctx.r3.u32 != 0 || !ge::coop::g_net) return;
+  uint32_t have = ge::coop::NetKeysHeld(base);
+  const uint32_t first = LD32(base, LD32(base, 0x82F1FAACu) + 4744);
+  uint32_t item = first;
+  for (int n = 0; item != 0 && n < 200; ++n) {
+    if (LD32(base, item) == 2) have |= ge::coop::KeyFlags(base, LD32(base, item + 4));
+    item = LD32(base, item + 12);
+    if (item == first) break;
+  }
+  if ((have & want) == want) ctx.r3.u64 = 1;
+}
+
 // A guard's bullet that hits a Bond (sub_8212D5F0) asks whether that Bond's
 // player is on this PC (sub_820CA520, the call returning to 0x8212DFC4) and
 // drops the hit if not: in a versus game each PC only hurts its own player.
@@ -2134,7 +2191,11 @@ extern "C" REX_FUNC(sub_820CA520) {
   // The kill count (sub_820A66B0) also only takes this PC's own player. The
   // host applies every Bond's hits on guards: a guest's kills were in no count
   // at all, the report said 0 (2026-12-23).
-  if (lr == 0x820A66D0u && ge::coop::NetIsHost()) ctx.r3.u64 = 1;
+  if (lr == 0x820A66D0u && ge::coop::NetIsHost()) {
+    ctx.r3.u64 = 1;
+    const uint32_t player = LD32(base, 0x82F1FC70u);  // the current one
+    if (player < 4) ++g_kills[player];
+  }
 }
 
 // A Bond takes damage (sub_820BED38: the current player; f1 amount, f2/f3 the

@@ -247,5 +247,11 @@ void NetShare(uint8_t* base, ShareKind kind, const ShareInfo& info);
 void ApplyShare(PPCContext& ctx, uint8_t* base, ShareKind kind, const ShareInfo& info, int origin);
 // A Bond on another PC carries this prop (a pickup it took, as its PC said).
 bool NetAnyoneHolds(uint32_t prop);
+// The key flags of a key's prop (0: not a key), and of all the keys the Bonds
+// on other PCs carry.
+uint32_t KeyFlags(uint8_t* base, uint32_t prop);
+uint32_t NetKeysHeld(uint8_t* base);
+// The host: guards this player's Bond has killed in this mission.
+uint32_t BondKills(int player);
 
 }  // namespace ge::coop

@@ -1021,6 +1021,10 @@ void HostSend(uint8_t* base) {
     const Header hs = MakeHeader(base, kStats, 4);
     std::memcpy(pkt.data(), &hs, sizeof(hs));
     std::memcpy(pkt.data() + sizeof(hs), base + kPlayerDataBase, sizeof(g.host_stats));
+    for (int i = 1; i < 4; ++i) {
+      const uint32_t kills = __builtin_bswap32(BondKills(i));  // word 7
+      std::memcpy(pkt.data() + sizeof(hs) + 112 * i + 28, &kills, 4);
+    }
     for (auto& [player, addr] : g.clients) SendTo(addr, pkt.data(), pkt.size());
   }
 }
@@ -1938,6 +1942,16 @@ bool NetRemoteHolds(uint32_t prop) {
   return (NetIsHost() && g.remote_held.count(prop) != 0) || NetAnyoneHolds(prop);
 }
 bool NetAnyoneHolds(uint32_t prop) { return g_net && g.held_by.count(prop) != 0; }
+
+uint32_t KeyFlags(uint8_t* base, uint32_t prop) {
+  const uint32_t obj = prop != 0 && base[prop] == 1 ? LD32(base, prop + 8) : 0;
+  return obj != 0 && base[obj + 3] == 4 ? LD32(base, obj + 128) : 0;
+}
+uint32_t NetKeysHeld(uint8_t* base) {
+  uint32_t flags = 0;
+  for (const auto& [prop, player] : g.held_by) flags |= KeyFlags(base, prop);
+  return flags;
+}
 
 void NetShare(uint8_t* base, ShareKind kind, const ShareInfo& info) {
   if (!g_net || g.sock == kNoSocket) return;
