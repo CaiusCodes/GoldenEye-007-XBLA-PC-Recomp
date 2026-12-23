@@ -1051,3 +1051,17 @@ address = 0x820B33B0
 name = "ge_wide_health_bars"
 registers = ["f3", "f4"]
 after_instruction = false
+
+# Online co-op (ge_coop.cpp): the AI scripts' "guard on screen" (0x42, the
+# prop's flags just read into r11) and "my room on screen" (0x43, r3 the room,
+# r11 its flag) also count what the other players' PCs show.
+[[midasm_hook]]
+address = 0x82132B84
+name = "ge_coop_ai_chr_on_screen"
+registers = ["r22", "r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82132BC0
+name = "ge_coop_ai_room_on_screen"
+registers = ["r3", "r11"]
+after_instruction = true

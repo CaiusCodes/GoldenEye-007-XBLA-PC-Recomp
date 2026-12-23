@@ -142,10 +142,12 @@ constexpr uint32_t kInventory = 4744;             // player: inventory list (ent
 constexpr uint32_t kKeyAnalyzer = 4376;           // player: key analyzer used (COPY_ITEM objectives)
 
 constexpr char kMagic[4] = {'G', 'E', 'C', 'O'};
-constexpr uint8_t kVersion = 13;
+constexpr uint8_t kVersion = 14;
 enum : uint8_t { kHello = 1, kAck = 2, kGuards = 3, kHits = 4, kRemoved = 5, kBondDamage = 6, kObjState = 7, kObjReport = 8,
                  kObjHits = 9, kObjDestroyed = 10, kEvents = 11, kVehicles = 12, kResult = 13, kShare = 14,
-                 kStats = 15, kIntro = 16, kTank = 17 };
+                 kStats = 15, kIntro = 16, kTank = 17, kView = 18, kStuck = 19 };
+constexpr uint32_t kGoldenEyeKey = 61;
+constexpr uint32_t kRoomInfo = 0x82F6D980, kRoomInfoSize = 156;  // the level's rooms: +0 on screen
 
 #pragma pack(push, 1)
 struct Header {
@@ -216,6 +218,16 @@ struct HitEntry {
   int32_t hitpart, weapon, isplayer;
   uint8_t shooter, has_vec, pad[2];
   uint8_t vec[12];  // big-endian floats, as in guest memory
+};
+// A thrown item that came to rest on its thrower's PC (NetItemTick).
+struct StuckEntry {
+  uint32_t id;      // prop+64: the match's number for it, the thrower in the low 2 bits
+  uint32_t weapon;
+  uint32_t prop;    // Bunker 1's key: the level's own object, thrown away; else 0
+  uint32_t parent;  // the prop it stuck to (a level object, the same on every PC), 0 none
+  uint32_t node;    // the part of its model, from the start of the model's file
+  uint8_t pos[12], mtx[64], stan[4], rooms[8];
+  uint8_t embed[64];  // where it sits on that part
 };
 struct RemovedEntry {
   uint32_t prop;
@@ -411,6 +423,23 @@ struct State {
   using GuardKey = std::pair<uint32_t, uint32_t>;  // client: (host prop, spawn number)
   std::map<GuardKey, uint32_t> local_of;  // client: host guard -> this PC's copy
   std::map<uint32_t, GuardKey> host_of;   // client: this PC's copy -> host guard
+  struct View {
+    uint8_t rooms[32] = {};
+    std::set<uint32_t> guards;
+    std::chrono::steady_clock::time_point at{};
+  };
+  std::map<int, View> views;  // host: what each client's screen shows
+  // thrown items that stuck: this PC's still flying, waiting to go out, come
+  // in, and the other PCs' already put in their place here
+  struct PendingStuck {
+    StuckEntry e;
+    int sends_left;
+  };
+  std::set<uint32_t> stuck_flying, stuck_seen, stuck_placed;
+  std::vector<PendingStuck> stuck_out, stuck_in;
+  std::map<uint32_t, std::chrono::steady_clock::time_point> stuck_waiting;
+  uint8_t rooms[32] = {};     // client: the rooms its Bond's pass saw
+  uint32_t rooms_frame = 0;
   std::map<GuardKey, uint32_t> spawn_retry;  // client: level frame to try making a copy again
   std::map<GuardKey, uint32_t> last_seen;    // client: level frame the host last sent it
   uint32_t copies_made = 0;
@@ -713,6 +742,33 @@ void Receive(uint8_t* base) {
         g.share_in.push_back(e);
         if (g.host) g.share_out.push_back({e, 4});  // pass it on to the other clients
       }
+    } else if (h.type == kStuck) {
+      if (size_t(n) < sizeof(Header) + size_t(h.count) * sizeof(StuckEntry)) continue;
+      for (uint16_t i = 0; i < h.count; ++i) {
+        StuckEntry e;
+        std::memcpy(&e, buf.data() + sizeof(Header) + i * sizeof(StuckEntry), sizeof(e));
+        const int thrower = int(e.id & 3);
+        if (int32_t(e.id) < 0 || (g.host && thrower != sender) || (!g.host && thrower == LocalPlayerIndex(base)) ||
+            (e.parent != 0 && !GuestAddrOk(e.parent)) || (e.prop != 0 && !GuestAddrOk(e.prop))) {
+          ++g.rejected;
+          continue;
+        }
+        if (g.stuck_seen.count(e.id)) continue;
+        g.stuck_seen.insert(e.id);
+        g.stuck_in.push_back({e, 300});
+        if (g.host) g.stuck_out.push_back({e, 4});  // pass it on to the other clients
+      }
+    } else if (g.host && h.type == kView) {
+      if (h.count > 256 || size_t(n) < sizeof(Header) + 32 + size_t(h.count) * 4) continue;
+      auto& v = g.views[sender];
+      std::memcpy(v.rooms, buf.data() + sizeof(Header), 32);
+      v.guards.clear();
+      for (uint16_t i = 0; i < h.count; ++i) {
+        uint32_t prop;
+        std::memcpy(&prop, buf.data() + sizeof(Header) + 32 + 4 * i, 4);
+        v.guards.insert(prop);
+      }
+      v.at = std::chrono::steady_clock::now();
     } else if (h.type == kTank) {
       if (size_t(n) < sizeof(Header) + sizeof(TankEntry)) continue;
       TankEntry e;
@@ -1397,6 +1453,27 @@ void ApplyObjectDamage(PPCContext& frame_ctx, uint8_t* base, uint32_t prop, doub
   g.applying_object = false;
 }
 
+// Client: the guards and rooms on this PC's screen, ten times a second, while
+// its Bond is alive.
+void ClientSendView(uint8_t* base) {
+  if (!g.acked) return;
+  const uint32_t player = LD32(base, kPlayerTable + 4 * uint32_t(std::max(LocalPlayerIndex(base), 0)));
+  if (player == 0 || LD32(base, player + 480) != 0) return;
+  std::vector<uint32_t> seen;
+  for (const auto& [local, key] : g.host_of)
+    if (base[local] == 3 && (base[local + 1] & 2) && seen.size() < 256) seen.push_back(key.first);
+  std::vector<uint8_t> pkt(sizeof(Header) + 32 + 4 * seen.size());
+  const Header h = MakeHeader(base, kView, uint16_t(seen.size()));
+  std::memcpy(pkt.data(), &h, sizeof(h));
+  std::memcpy(pkt.data() + sizeof(h), g.rooms, 32);
+  if (!seen.empty()) std::memcpy(pkt.data() + sizeof(h) + 32, seen.data(), 4 * seen.size());
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(uint16_t(REXCVAR_GET(ge_coop_net_port)));
+  to.sin_addr.s_addr = htonl(g.host_ip);
+  SendTo(to, pkt.data(), pkt.size());
+}
+
 void ClientSendObjectHits(uint8_t* base) {
   if (g.obj_hits_out.empty()) return;
   const size_t count = std::min<size_t>(g.obj_hits_out.size(), 40);
@@ -1881,6 +1958,149 @@ void NetClientLevelEnd() {
 }
 int NetLevelLeftBy() { return NetIsHost() ? g.level_left_by : -1; }
 
+uint32_t FindThrown(uint8_t* base, uint32_t id, uint32_t prop, int depth) {
+  for (int n = 0; prop != 0 && n < 3000; ++n, prop = LD32(base, prop + 40)) {
+    if (base[prop] == 4 && LD32(base, prop + 64) == id) return prop;
+    if (depth < 3 && LD32(base, prop + 36) != 0)
+      if (const uint32_t child = FindThrown(base, id, LD32(base, prop + 36), depth + 1)) return child;
+  }
+  return 0;
+}
+
+// Put this PC's copy of a thrown item where the thrower's PC has it. False:
+// no copy here (yet).
+bool ApplyStuck(PPCContext& frame_ctx, uint8_t* base, const StuckEntry& e) {
+  uint32_t prop = FindThrown(base, e.id, LD32(base, kPropList), 0);
+  if (e.prop != 0) {
+    // The key: the match's message about the throw makes no copy of it. The
+    // level's own was taken out here when that Bond picked it up; it is no
+    // longer carried, and comes back where it was thrown.
+    if (base[e.prop] != 4 || LD32(base, e.prop + 8) == 0 || base[LD32(base, e.prop + 8) + 128] != e.weapon) return false;
+    prop = e.prop;
+    g.held_by.erase(prop);
+    bool active = false;
+    uint32_t p = LD32(base, kPropList);
+    for (int n = 0; p != 0 && n < 4000 && !active; ++n, p = LD32(base, p + 40)) active = p == prop;
+    if (!active) {
+      GuestFrame call(frame_ctx);
+      frame_ctx.r3.u64 = prop;
+      sub_820CCB68(frame_ctx, base);  // into the prop list
+      frame_ctx.r3.u64 = prop;
+      sub_820CCA18(frame_ctx, base);  // enabled
+    }
+  }
+  const uint32_t obj = prop != 0 ? LD32(base, prop + 8) : 0;
+  if (obj == 0 || LD32(base, obj + 20) == 0) return false;
+  const uint32_t was_flags = LD32(base, obj + 100), was_parent = LD32(base, prop + 32);
+  const auto put32 = [&](uint32_t at, uint32_t v) {
+    v = __builtin_bswap32(v);
+    std::memcpy(base + at, &v, 4);
+  };
+  GuestFrame call(frame_ctx);
+  PPCContext& ctx = frame_ctx;
+  if ((was_flags & 0x40) && was_parent != e.parent) {
+    REXKRNL_WARN("GECOOP net: item {} (id {:X}) hangs on {:08X} here, on {:08X} on its thrower's PC; left", e.weapon, e.id,
+                 was_parent, e.parent);
+    return true;
+  }
+  if (!(was_flags & 0x40)) {
+    if (was_flags & 0x80) {  // still flying here
+      ctx.r3.u64 = LD32(base, obj + 108);
+      if (ctx.r3.u32 != 0) sub_820D4870(ctx, base);  // projectileFree
+      put32(obj + 108, 0);
+      put32(obj + 100, was_flags & ~0x80u);
+    }
+    std::memcpy(base + obj + 24, e.mtx, 64);
+    std::memcpy(base + obj + 88, e.pos, 12);
+    std::memcpy(base + prop + 12, e.pos, 12);
+    // One that hangs on a prop has no floor tile of its own.
+    uint32_t stan;
+    std::memcpy(&stan, e.stan, 4);
+    if (stan != 0) std::memcpy(base + prop + 24, e.stan, 4);
+    if (e.parent == 0 && LD32(base, prop + 24) != 0) {
+      ctx.r3.u64 = obj;
+      sub_820D4D08(ctx, base);  // its collision and rooms, as for a moved tank
+      ctx.r3.u64 = obj;
+      sub_820D0458(ctx, base);
+    }
+    const uint32_t pobj = e.parent != 0 && (base[e.parent] == 1 || base[e.parent] == 2) ? LD32(base, e.parent + 8) : 0;
+    const uint32_t model = pobj != 0 ? LD32(base, pobj + 20) : 0;
+    if (model != 0 && LD32(base, model + 8) != 0) {
+      // objEmbed (sub_820D7648) wants the prop on screen and reads its drawn
+      // matrices (model+12), which may not exist here: plain ones for the
+      // call, then the thrower's own result.
+      static uint32_t plain = 0;
+      constexpr uint32_t kParts = 128;
+      if (plain == 0) {
+        plain = rex::system::kernel_state()->memory()->SystemHeapAlloc(kParts * 64);
+        if (plain == 0) return true;
+        std::memset(base + plain, 0, kParts * 64);
+        for (uint32_t k = 0; k < kParts; ++k)
+          for (uint32_t d = 0; d < 4; ++d) put32(plain + 64 * k + 20 * d, 0x3F800000u);
+      }
+      const uint32_t drawn = LD32(base, model + 12);
+      const uint8_t seen = base[e.parent + 1] & 2;
+      put32(model + 12, plain);
+      base[e.parent + 1] |= 2;
+      ctx.r3.u64 = prop;
+      ctx.r4.u64 = e.parent;
+      ctx.r5.u64 = model;
+      ctx.r6.u64 = LD32(base, model + 8) + e.node;
+      __imp__sub_820D7648(ctx, base);
+      const bool stuck = ctx.r3.u32 != 0;
+      put32(model + 12, drawn);
+      if (!seen) base[e.parent + 1] &= uint8_t(~2);
+      if (!stuck) REXKRNL_WARN("GECOOP net: item {} (id {:X}) could not be put on {:08X}", e.weapon, e.id, e.parent);
+    }
+  }
+  if ((LD32(base, obj + 100) & 0x40) && LD32(base, obj + 108) != 0) std::memcpy(base + LD32(base, obj + 108) + 4, e.embed, 64);
+  REXKRNL_INFO("GECOOP net: item {} (id {:X}, prop {:08X}) put where its thrower has it, on {:08X} (here: {} {:08X})",
+               e.weapon, e.id, prop, e.parent, (was_flags & 0x80) ? "flying" : "still, on", was_parent);
+  return true;
+}
+
+void StuckFrame(PPCContext& ctx, uint8_t* base) {
+  for (auto it = g.stuck_in.begin(); it != g.stuck_in.end();) {
+    if (ApplyStuck(ctx, base, it->e)) {
+      g.stuck_placed.insert(it->e.id);
+      it = g.stuck_in.erase(it);
+    } else if (--it->sends_left <= 0) {
+      REXKRNL_WARN("GECOOP net: item {} (id {:X}) thrown by player {} was never seen here", it->e.weapon, it->e.id,
+                   it->e.id & 3);
+      it = g.stuck_in.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (g.stuck_out.empty() || LD32(base, kLevelFrame) % 4 != 0) return;
+  const auto send = [&](const sockaddr_in& to, int skip) {
+    std::vector<StuckEntry> list;
+    for (const auto& p : g.stuck_out)
+      if (int(p.e.id & 3) != skip && list.size() < 7) list.push_back(p.e);
+    if (list.empty()) return;
+    const Header h = MakeHeader(base, kStuck, uint16_t(list.size()));
+    std::vector<uint8_t> pkt(sizeof(h) + list.size() * sizeof(StuckEntry));
+    std::memcpy(pkt.data(), &h, sizeof(h));
+    std::memcpy(pkt.data() + sizeof(h), list.data(), list.size() * sizeof(StuckEntry));
+    SendTo(to, pkt.data(), pkt.size());
+  };
+  if (g.host) {
+    for (auto& [player, addr] : g.clients) send(addr, player);
+  } else {
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(uint16_t(REXCVAR_GET(ge_coop_net_port)));
+    to.sin_addr.s_addr = htonl(g.host_ip);
+    send(to, -1);
+  }
+  size_t sent = 0;
+  for (auto& p : g.stuck_out)
+    if (sent++ < 7) --p.sends_left;
+  g.stuck_out.erase(std::remove_if(g.stuck_out.begin(), g.stuck_out.end(),
+                                   [](const State::PendingStuck& p) { return p.sends_left <= 0; }),
+                    g.stuck_out.end());
+}
+
 // Shares waiting to go out, every 4 frames: a client's to the host; the
 // host's own and the ones it passes on to every client but the one it came from.
 void SendShares(uint8_t* base) {
@@ -2133,8 +2353,10 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
   } else {
     ClientSendObjectHits(base);
     ClientApplyDestroyed(ctx, base);
+    if (frame % 6 == 2) ClientSendView(base);
   }
   TankSend(base);
+  StuckFrame(ctx, base);
   for (const ShareEntry& e : g.share_in) {
     ShareInfo info;
     info.prop = e.prop;
@@ -2268,6 +2490,79 @@ void NetHostGuardFire(uint8_t* base, uint32_t chr, int target) {
 int NetClientFireTarget(uint32_t prop) {
   const auto it = g.fire_target.find(prop);
   return it == g.fire_target.end() || it->second >= 4 ? -1 : it->second;
+}
+
+bool StickyItem(int32_t item) {  // as the object tick's list (0x820E45C0)
+  return item == 27 || item == 28 || item == 29 || item == 33 || item == 34 || item == 47 || item == 48 ||
+         item == int32_t(kGoldenEyeKey);  // thrown away in Bunker 1 (the level's own object)
+}
+
+void NetItemTick(uint8_t* base, uint32_t prop) {
+  if (!g_net || !g.role_known) return;
+  const uint32_t obj = LD32(base, prop + 8), id = LD32(base, prop + 64);
+  if (obj == 0 || int32_t(id) < 0 || !StickyItem(int8_t(base[obj + 128])) || int(id & 3) != LocalPlayerIndex(base)) return;
+  const uint32_t flags = LD32(base, obj + 100);
+  if (flags & 0x80) {
+    g.stuck_flying.insert(id);
+    return;
+  }
+  if (g.stuck_flying.erase(id) == 0) return;
+  StuckEntry e{};
+  e.id = id;
+  e.weapon = base[obj + 128];
+  if (e.weapon == kGoldenEyeKey) e.prop = prop;
+  std::memcpy(e.pos, base + obj + 88, 12);
+  std::memcpy(e.mtx, base + obj + 24, 64);
+  std::memcpy(e.stan, base + prop + 24, 4);
+  std::memcpy(e.rooms, base + prop + 48, 8);
+  const uint32_t parent = LD32(base, prop + 32), own = LD32(base, obj + 20);
+  if ((flags & 0x40) && parent != 0 && (base[parent] == 1 || base[parent] == 2) && LD32(base, obj + 108) != 0 && own != 0) {
+    const uint32_t model = LD32(base, own + 24), node = LD32(base, own + 28);
+    const uint32_t file = model != 0 ? LD32(base, model + 8) : 0;
+    if (file != 0 && model == LD32(base, LD32(base, parent + 8) + 20)) {
+      e.parent = parent;
+      e.node = node - file;
+      std::memcpy(e.embed, base + LD32(base, obj + 108) + 4, 64);
+    }
+  }
+  g.stuck_out.push_back({e, 4});
+  REXKRNL_INFO("GECOOP net: item {} (id {:X}) came to rest on {:08X}; the others are told", e.weapon, id, e.parent);
+}
+
+bool NetItemUnplaced(uint8_t* base, uint32_t prop) {
+  const int32_t id = prop != 0 ? int32_t(LD32(base, prop + 64)) : -1;
+  if (!g_net || !g.role_known || id < 0 || (id & 3) == LocalPlayerIndex(base)) return false;
+  const uint32_t obj = LD32(base, prop + 8);
+  if (obj == 0 || !StickyItem(int8_t(base[obj + 128])) || g.stuck_placed.count(uint32_t(id))) return false;
+  if (LD32(base, kPlayerTable + 4 * uint32_t(id & 3)) == 0) return false;
+  // If the message never comes it counts as it lies after 5 seconds.
+  const auto now = std::chrono::steady_clock::now();
+  const auto first = g.stuck_waiting.emplace(uint32_t(id), now).first->second;
+  return now - first < std::chrono::seconds(5);
+}
+
+void NetKeepRooms(uint8_t* base, uint32_t frame) {
+  if (!NetIsClient() || g.rooms_frame == frame) return;
+  g.rooms_frame = frame;
+  std::memset(g.rooms, 0, sizeof(g.rooms));
+  for (uint32_t r = 0; r < 256; ++r)
+    if (base[kRoomInfo + kRoomInfoSize * r] != 0) g.rooms[r / 8] |= uint8_t(1u << (r % 8));
+}
+
+bool NetClientSeesGuard(uint32_t prop) {
+  if (!NetIsHost()) return false;
+  const auto now = std::chrono::steady_clock::now();
+  for (const auto& [player, v] : g.views)
+    if (now - v.at < std::chrono::seconds(1) && v.guards.count(prop)) return true;
+  return false;
+}
+
+bool NetClientSeesRoom(uint32_t room) {
+  if (!NetIsHost() || room > 255) return false;
+  const auto now = std::chrono::steady_clock::now();
+  for (const auto& [player, v] : g.views)
+    if (now - v.at < std::chrono::seconds(1) && (v.rooms[room / 8] & (1u << (room % 8)))) return true;
+  return false;
 }
 
 void NetClientHit(uint8_t* base, uint32_t prop, int32_t hitpart, uint32_t vec, int32_t weapon, int32_t isplayer) {

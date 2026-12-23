@@ -70,6 +70,20 @@ bool NetApplyGuard(uint8_t* base, uint32_t prop);
 // Client: this PC's Bond hit a guard (the arguments of the game's damage
 // function sub_82128FA8: hit part, direction vector address or 0, weapon,
 // shooter-is-a-player). Sent to the host, which applies it.
+// Mines, bugs and the other things that stick where they are thrown. Each PC
+// works out every throw itself, and only the thrower's is sure to be right (a
+// hit on a prop is tested against its drawn model, which another PC may not
+// have). The thrower's PC tells the others where its item stuck: NetItemTick
+// after every tick of a weapon lying about; NetItemUnplaced: an item another
+// PC threw, not heard of yet (the host's scripts leave it out until then).
+bool StickyItem(int32_t item);
+void NetItemTick(uint8_t* base, uint32_t prop);
+bool NetItemUnplaced(uint8_t* base, uint32_t prop);
+// What a client's screen shows, for the host's scripts: NetKeepRooms (client)
+// takes the rooms its own Bond's pass sees, once a level frame.
+void NetKeepRooms(uint8_t* base, uint32_t frame);
+bool NetClientSeesGuard(uint32_t prop);
+bool NetClientSeesRoom(uint32_t room);
 // hitpart kBlastPart: run over or blown up (sub_82129610), vec where from, weapon the damage in thousandths.
 constexpr int32_t kBlastPart = 1000;
 void NetClientHit(uint8_t* base, uint32_t prop, int32_t hitpart, uint32_t vec, int32_t weapon, int32_t isplayer);
