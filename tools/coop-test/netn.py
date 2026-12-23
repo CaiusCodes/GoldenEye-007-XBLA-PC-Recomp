@@ -3,7 +3,7 @@
 #   NET_GUEST_CLICKS (first guest's lobby), NET_HOLD=<file> (wait for it before the guests ready up)
 import sys, time, os, math
 sys.path.insert(0, os.path.dirname(__file__))
-from rig import Game, players
+from rig import Game, players, LANE
 
 M = os.environ.get('GE_COOP_TEST_DIR', os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'mp-test'))).replace('\\', '/') + '/'
 n, tag = int(sys.argv[1]), sys.argv[2]
@@ -17,7 +17,7 @@ common = ['--ge_debug_pads=1', '--ge_mouselook_enable=false'] + sites + stage_ar
 copies = []
 for i in range(n):
     folder = M + 'COOP' + 'ABCD'[i]
-    copies.append(Game(folder, extra_args=common + ['--net_address=127.0.0.%d' % (5 + i)]).start())
+    copies.append(Game(folder, extra_args=common + ['--net_address=127.0.%d.%d' % (LANE, 5 + i)]).start())
     time.sleep(2)
 h = copies[0]
 log = open(os.path.join(h.folder, tag + '-net.txt'), 'w')

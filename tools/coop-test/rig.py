@@ -41,7 +41,10 @@ def GuestBase(h):
 # my screen in a small window"): 640x360, in a row along the bottom right of the main screen, the first copy
 # (COOPA) in the corner. GE_TEST_BIG=1 keeps the game's own 1280x720 where it puts it.
 SMALL = os.environ.get('GE_TEST_BIG', '') != '1'
-SMALL_W, SMALL_H = 640, 360
+# GE_COOP_LANE=1..8 (lane.sh): several matches side by side, 480x270, one row per lane, four rows a column.
+LANE = int(os.environ.get('GE_COOP_LANE') or 0)
+SMALL_W, SMALL_H = (480, 270) if LANE else (640, 360)
+HWND_BOTTOM = 1  # behind the windows someone is working in; a click still brings a copy forward
 SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0001, 0x0004, 0x0010
 u32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
 u32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
@@ -81,9 +84,10 @@ def PlaceSmall(pid, slot):
     r = wt.RECT()
     u32.GetWindowRect(hwnd, ctypes.byref(r))
     w, h = r.right - r.left, r.bottom - r.top
-    x, y = work.right - (slot + 1) * w, work.bottom - h
+    row, col = (LANE - 1) % 4 if LANE else 0, 2 * ((LANE - 1) // 4) if LANE else 0
+    x, y = work.right - (col + slot + 1) * w, work.bottom - h * (row + 1)
     if (r.left, r.top) != (x, y):
-        u32.SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        u32.SetWindowPos(hwnd, HWND_BOTTOM, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
     return True
 
 

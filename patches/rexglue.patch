@@ -7206,7 +7206,7 @@ index 0000000..72932dc
 +  if (LoopbackMode()) {
 +    const uint32_t self = LocalAddress();
 +    for (uint32_t n = 1; n <= 8; ++n) {
-+      const uint32_t a = 0x7F000000u | n;
++      const uint32_t a = (self & 0xFFFFFF00u) | n;
 +      if (a != self) targets.push_back(a);
 +    }
 +    return targets;

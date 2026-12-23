@@ -8,12 +8,14 @@ n=$1; tag=$2; shift 2
 S="$(cd "$(dirname "$0")" && pwd)"
 M="${GE_COOP_TEST_DIR:-$S/../../../mp-test}"
 BUILD="${GE_COOP_BUILD:-$S/../../out/build/win-amd64-release/GoldenEye 007.exe}"
+# In a lane (lane.sh): the build publish.sh put out last.
+if [ -n "${GE_COOP_LANE:-}" ] && [ -z "${GE_COOP_BUILD:-}" ]; then BUILD="$(cat "$S/../../../mp-test/COOPBUILD/current.txt")/GoldenEye 007.exe"; fi
 cd "$S" || exit 1
 powershell -NoProfile -ExecutionPolicy Bypass -File stopcopies.ps1
 sleep 1
 for c in COOPA COOPB COOPC COOPD; do
   test -d "$M/$c" || continue
-  cp "$BUILD" "$M/$c/" || exit 1
+  cp "$BUILD" "$(dirname "$BUILD")"/*.dll "$M/$c/" || exit 1
   rm -rf "$M/$c/userdata" "$M/$c/screenshots"
   cp -r "$M/HFS/userdata" "$M/$c/" || exit 1
 done
