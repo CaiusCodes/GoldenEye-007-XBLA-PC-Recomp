@@ -169,6 +169,7 @@ enum : uint32_t {
   kTxtUpdates,
   kTxtGamepadLook,
   kTxtAudio,
+  kTxtLevelTitles,  // three: Dam, Frigate, Depot
   kTxtFirstDynamic = kCustomBase + 16,  // page labels and values, rewritten per frame
 };
 
@@ -2397,6 +2398,26 @@ void ge_controller_tick() {
   last = static_cast<int>(connected);
   rex::cvar::SetFlagByName("ge_hide_button_icons", connected ? "false" : "true");
   REXKRNL_INFO("GECONTROLLER {}", connected ? "connected: button icons shown" : "none: button icons hidden");
+}
+
+// The multiplayer level list (24 bytes a level: name id, title id, ...) uses the
+// plain name as the title of Dam, Frigate and Depot, where every other level has
+// its title in capitals. Once at boot. The order stays Rare's: the number of the
+// chosen level is what a LAN host sends to the other PCs.
+void ge_multiplayer_level_titles(uint8_t* base) {
+  constexpr uint32_t kLevelList = 0x8272B918u;
+  struct Title { uint32_t row; uint16_t name; const char* text; };
+  static constexpr Title kTitles[] = {{7, 0x9C79, "DAM"}, {10, 0x9C83, "FRIGATE"}, {12, 0x9C8A, "DEPOT"}};
+  if (!EnsureGuestBlocks(base)) return;
+  uint32_t id = kTxtLevelTitles;
+  for (const Title& t : kTitles) {
+    const uint32_t at = kLevelList + 24 * t.row;
+    if (LD16(base, at) == t.name && LD16(base, at + 2) == t.name) {
+      SetCustomText(base, id, t.text);
+      ST16(base, at + 2, static_cast<uint16_t>(id));
+    }
+    ++id;
+  }
 }
 
 void ge_main_menu_version() {

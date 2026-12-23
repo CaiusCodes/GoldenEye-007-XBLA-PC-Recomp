@@ -6597,6 +6597,8 @@ std::string TakeWheelNotch() {
 // left stick / triggers when their keys are held (pad input is preserved).
 void ge_mouse_camera(uint8_t* base);  // defined above
 void ge_apply_ce_data_patches(uint8_t* base);  // ge_ce_patches.cpp
+void ge_fix_level_doorways(uint8_t* base);     // ge_level_doorways.cpp
+void ge_multiplayer_level_titles(uint8_t* base);  // ge_native_menu.cpp
 namespace ge { void ApplyPortraitTable(uint8_t* base); }  // ge_portraits.cpp
 
 // Pause menu > Keyboard Controls page: up / down choose a bind, A (E, Enter, a
@@ -7222,6 +7224,8 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   if (!ce_patched) {
     ce_patched = true;
     ge_apply_ce_data_patches(base);
+    ge_fix_level_doorways(base);
+    ge_multiplayer_level_titles(base);
     ge::ApplyPortraitTable(base);  // ge_portraits.cpp: picture numbers in that list
     ge_frigate_mp_doors(base);
     ge_credits_jungle_plants(base);
