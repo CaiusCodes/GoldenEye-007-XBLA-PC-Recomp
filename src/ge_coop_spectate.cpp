@@ -656,6 +656,9 @@ extern "C" REX_FUNC(sub_820BF968) {
 // death screen's "press start" box): left out while this Bond spectates.
 extern "C" REX_FUNC(sub_8213C680) {
   if (ge::coop::g_net && ge::coop::SpectateIsMe(base, LD32(base, kCurrentPlayer))) return;
+  // The match's scores (always 0 in a mission) for the second before the
+  // report comes up: a solo mission has no such screen (2026-12-23).
+  if (ge::coop::g_net && LD32(base, 0x830878DCu) == 11 && ge::coop::DebriefComing()) return;
   __imp__sub_8213C680(ctx, base);
 }
 

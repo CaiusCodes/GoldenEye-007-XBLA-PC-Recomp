@@ -143,6 +143,7 @@ enum GuardEventKind : uint8_t {
   kEvDropItem = 5,    // chrDropItem sub_82127680: a model, b weapon
   kEvText = 6,        // not a guard: a message from the level's script, a text id, b 1 top / 0 bottom
   kEvObjectToPad = 7,  // not a guard: a script put an object (prop) on a pad, a its number (10000 on: a bound pad)
+  kEvSceneCommand = 8,  // a guard's script's command for the picture in a closing scene: a, b its bytes, c their number
 };
 void NetHostGuardEvent(uint8_t* base, uint32_t chr, GuardEventKind kind, int32_t a, int32_t b, int32_t c);
 
@@ -161,6 +162,7 @@ bool NetApplyVehicle(uint8_t* base, uint32_t prop);
 
 // The mission's end as the host decided it: 0 not over, 1 complete, 2 failed.
 int NetMissionResult();
+bool DebriefComing();  // the match is over and the solo report follows it
 // A client: player `player`'s statistics as the host has them (112 bytes of
 // player data), once the host has sent them at the mission's end; else null.
 const uint8_t* NetHostStats(int player);
@@ -198,6 +200,7 @@ void TankLocalAfterTick(PPCContext& ctx, uint8_t* base);  // this PC's Bond got 
 // PC has it (prop matches: true once applied).
 bool NetTankDrivenElsewhere();
 bool NetApplyTank(uint8_t* base, uint32_t prop);
+void NetHostSceneCommand(uint8_t* base, uint32_t chr, uint32_t command);  // host: at a guard's script's command
 void NetHostObjectToPad(uint8_t* base, uint32_t prop, int32_t pad);  // host: a script moved a level object
 bool NetPlayerPresent(uint8_t* base, int player);  // host: this PC's own Bond, or a client that still answers
 bool NetClientHostLost(uint8_t* base);  // client: the host has been silent 20 s; ends the mission once

@@ -147,6 +147,7 @@ constexpr uint8_t kVersion = 15;
 enum : uint8_t { kHello = 1, kAck = 2, kGuards = 3, kHits = 4, kRemoved = 5, kBondDamage = 6, kObjState = 7, kObjReport = 8,
                  kObjHits = 9, kObjDestroyed = 10, kEvents = 11, kVehicles = 12, kResult = 13, kShare = 14,
                  kStats = 15, kIntro = 16, kTank = 17, kView = 18, kStuck = 19 };
+constexpr uint32_t kSceneCameraMode = 0x82F1F920;  // 7 in a closing scene
 constexpr uint32_t kGoldenEyeKey = 61;
 constexpr uint32_t kThrowingKnife = 3;
 constexpr uint32_t kRoomInfo = 0x82F6D980, kRoomInfoSize = 156;  // the level's rooms: +0 on screen
@@ -1795,6 +1796,30 @@ void ApplyEvents(PPCContext& frame_ctx, uint8_t* base) {
     GuestFrame call(frame_ctx);
     PPCContext& ctx = frame_ctx;
     switch (e.kind) {
+      case kEvSceneCommand: {
+        // Run by the copy's own interpreter: a script of that command and
+        // "yield" (0x03) in place of its own for one call.
+        const uint8_t first = uint8_t(e.a & 0xFF);
+        if (LD32(base, kSceneCameraMode) != 7 || e.c < 1 || e.c > 6 ||
+            (first != 0xC4 && first != 0xD5 && first != 0xDA && first != 0xDB))
+          break;
+        uint8_t bytes[8] = {};
+        std::memcpy(bytes, &e.a, 4);
+        std::memcpy(bytes + 4, &e.b, 4);
+        bytes[e.c] = 0x03;
+        std::memcpy(base + call.args, bytes, 8);
+        uint8_t list[6];  // chr+260 its script, +264 the place in it
+        std::memcpy(list, base + chr + 260, sizeof(list));
+        const uint32_t script = __builtin_bswap32(call.args);
+        std::memcpy(base + chr + 260, &script, 4);
+        std::memset(base + chr + 264, 0, 2);
+        ctx.r3.u64 = chr;
+        ctx.r4.u64 = 3;
+        sub_82131968(ctx, base);
+        std::memcpy(base + chr + 260, list, sizeof(list));
+        REXKRNL_INFO("GECOOP net: closing scene command {:02X} run here", first);
+        break;
+      }
       case kEvGiveWeapon:
         ctx.r3.u64 = chr;
         ctx.r4.s64 = e.a;
@@ -1879,6 +1904,32 @@ void NetHostText(uint8_t* base, uint32_t id, bool top) {
   g.events_out.push_back({e, LD32(base, kLevelFrame)});
   g.events_new = true;
   REXKRNL_INFO("GECOOP net: the level's script prints text {:04X} ({}), sent to the clients", id, top ? "top" : "bottom");
+}
+
+void NetHostSceneCommand(uint8_t* base, uint32_t chr, uint32_t command) {
+  const uint32_t prop = LD32(base, chr + 24);
+  if (!NetIsHost() || prop == 0 || base[prop] != 3) return;  // a level script, or a Bond's
+  uint32_t size;
+  switch (base[command]) {
+    case 0xC4: size = 4; break;
+    case 0xD5: size = 6; break;
+    case 0xDA:
+    case 0xDB: size = 1; break;
+    default: return;
+  }
+  EventEntry e{};
+  e.seq = g.next_event_seq++;
+  e.prop = prop;
+  if (const auto sp = g.spawn_of.find(prop); sp != g.spawn_of.end()) e.spawn = sp->second;
+  e.kind = kEvSceneCommand;
+  uint8_t bytes[8] = {};
+  std::memcpy(bytes, base + command, size);
+  std::memcpy(&e.a, bytes, 4);
+  std::memcpy(&e.b, bytes + 4, 4);
+  e.c = int32_t(size);
+  g.events_out.push_back({e, LD32(base, kLevelFrame)});
+  g.events_new = true;
+  REXKRNL_INFO("GECOOP net: closing scene command {:02X} of guard {:08X}, sent to the clients", bytes[0], prop);
 }
 
 void NetHostObjectToPad(uint8_t* base, uint32_t prop, int32_t pad) {

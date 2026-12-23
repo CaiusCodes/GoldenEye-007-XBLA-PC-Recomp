@@ -1072,3 +1072,25 @@ address = 0x821359D4
 name = "ge_coop_ai_bond_dead"
 registers = ["r11"]
 after_instruction = true
+# A closing scene's sound (0xC4), camera switch (0xD5) and fades (0xDA, 0xDB) in
+# a guard's script (r22 the guard, r31 the command): the guests get them too.
+[[midasm_hook]]
+address = 0x82134D90
+name = "ge_coop_ai_scene_command"
+registers = ["r22", "r31"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x82135370
+name = "ge_coop_ai_scene_command"
+registers = ["r22", "r31"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x8213567C
+name = "ge_coop_ai_scene_command"
+registers = ["r22", "r31"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x821356B4
+name = "ge_coop_ai_scene_command"
+registers = ["r22", "r31"]
+after_instruction = false

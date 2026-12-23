@@ -396,6 +396,11 @@ int MissionRow(uint8_t* base, uint32_t stage) {
 static uint32_t g_kills[4] = {};
 uint32_t ge::coop::BondKills(int player) { return player >= 0 && player < 4 ? g_kills[player] : 0; }
 
+bool ge::coop::DebriefComing() {
+  const int result = NetMissionResult();
+  return REXCVAR_GET(ge_coop_debrief) && (result == 1 || result == 2);
+}
+
 static void DebriefReset() {
   g_debrief = {};
   std::memset(g_kills, 0, sizeof(g_kills));
@@ -940,6 +945,30 @@ static void ShowBondInEnding(uint8_t* base) {
   }
 }
 
+// A Bond's body tick (sub_820B4D48, r3 its prop). In a scene (camera modes 5 to
+// 7) it works out the Bond's eyes (+1500), which the camera looks at, from the
+// body as the current player's view has it. In a match every player's view
+// ticks every body, and with another Bond's view it is a point somewhere else:
+// the closing scene looked at trees and sky on the PC of the Bond who had
+// walked out (Statue, 2026-12-23). Kept as the Bond's own view has it.
+extern "C" REX_FUNC(sub_820B4D48) {
+  const uint32_t mode = LD32(base, 0x82F1F920u), prop = ctx.r3.u32;
+  uint32_t other = 0;
+  if (ge::coop::g_net && mode >= 5 && mode <= 7)
+    for (uint32_t i = 0; i < 4; ++i) {
+      const uint32_t player = LD32(base, kPlayerTable + 4 * i);
+      if (player != 0 && player != LD32(base, 0x82F1FAACu) && LD32(base, player + 428) == prop) other = player;
+    }
+  if (other == 0) {
+    __imp__sub_820B4D48(ctx, base);
+    return;
+  }
+  uint8_t eyes[12];
+  std::memcpy(eyes, base + other + 1500, sizeof(eyes));
+  __imp__sub_820B4D48(ctx, base);
+  std::memcpy(base + other + 1500, eyes, sizeof(eyes));
+}
+
 // Level frame (sub_8209EC28: every player's tick and draw). Online co-op sends
 // and receives the guard updates once it has run.
 extern "C" REX_FUNC(sub_8209EC28) {
@@ -1448,6 +1477,16 @@ void ge_coop_ai_bond_dead(PPCRegister& r11) {
         (!ge::coop::NetIsHost() || ge::coop::NetPlayerPresent(base, i)))
       r11.u64 = 0;
 }
+// A closing scene's camera switch (0xD5), fades (0xDA, 0xDB) and sounds (0xC4)
+// in a guard's script, which runs on the host only: Egyptian's ends on Baron
+// Samedi's own, and a guest's picture stayed on the shot before it
+// (2026-12-23). Sent to the clients, whose copy of the guard runs that command.
+// (Bond's own script in a scene runs on every PC.)
+void ge_coop_ai_scene_command(PPCRegister& r22, PPCRegister& r31) {
+  if (!ge::coop::g_net || r22.u32 == 0 || r31.u32 == 0) return;
+  uint8_t* base = REX_KERNEL_MEMORY()->virtual_membase();
+  if (LD32(base, 0x82F1F920u) == 7) ge::coop::NetHostSceneCommand(base, r22.u32, r31.u32);
+}
 extern "C" REX_FUNC(sub_8212B7F0) {
   const uint32_t chr = ctx.r3.u32;
   int32_t pad = ctx.r4.s32;
@@ -1459,6 +1498,30 @@ extern "C" REX_FUNC(sub_8212B7F0) {
                                    : LD32(base, 0x82F303BCu) + 68u * uint32_t(pad - 10000);
   const uint32_t tile = LD32(base, rec + 40);
   if (tile != 0 && ge::coop::NetClientSeesRoom(base[tile + 3])) ctx.r3.u64 = 1;
+}
+
+// A model's size on screen (sub_82119330: its file's radius x its scale). A
+// guest's PC crashed here twice right after throwing Bunker 1's key: the model
+// asked about was gone, or already given back (its file, +8, 0). Nothing to
+// see then: size 0, and a note of who asked (2026-12-23).
+extern "C" REX_FUNC(sub_82119330) {
+  const uint32_t model = ctx.r3.u32;
+  if (model != 0 && LD32(base, model + 8) != 0) {
+    __imp__sub_82119330(ctx, base);
+    return;
+  }
+  static int logged = 0;
+  if (logged < 40) {
+    ++logged;
+    const auto prop_of = [&](uint32_t p) {
+      return p >= 0x82000000u && p < 0x84000000u && base[p] >= 1 && base[p] <= 8 ? int(base[p]) : -1;
+    };
+    REXKRNL_WARN("GECOOP: model {:08X} has no file, asked at {:08X} (r16 {:08X} type {}, r24 {:08X}, r29 {:08X}, r30 {:08X}, "
+                 "r31 {:08X} type {})",
+                 model, uint32_t(ctx.lr), ctx.r16.u32, prop_of(ctx.r16.u32), ctx.r24.u32, ctx.r29.u32, ctx.r30.u32,
+                 ctx.r31.u32, prop_of(ctx.r31.u32));
+  }
+  ctx.f1.f64 = 0.0;
 }
 
 // The object tick (sub_820E4080, r3 = prop). Client: a vehicle or aircraft
