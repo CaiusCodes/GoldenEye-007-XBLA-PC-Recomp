@@ -939,9 +939,40 @@ static void ShowBondInEnding(uint8_t* base) {
     if (player == 0 || int32_t(LD32(base, player + 8528u)) < 0) continue;  // not on this PC
     const uint32_t prop = LD32(base, player + 428);
     const uint32_t chr = prop != 0 ? LD32(base, prop + 8) : 0;
-    if (chr == 0 || !(LD32(base, chr + 0x14) & 0x400)) continue;
+    if (chr == 0) continue;
+    // Down when a teammate left: his body had faded away (+0x0C, 255 is solid)
+    // and he saw the scene without himself (Caverns, 2026-12-23).
+    if (LD32(base, player + 480) != 0 && base[chr + 0x0C] != 255) {
+      base[chr + 0x0C] = 255;
+      REXKRNL_INFO("GECOOP closing scene: player {}'s faded body made solid", i);
+    }
+    if (!(LD32(base, chr + 0x14) & 0x400)) continue;
     ST32(base, chr + 0x14, LD32(base, chr + 0x14) & ~0x400u);
     REXKRNL_INFO("GECOOP closing scene: player {}'s body shown", i);
+  }
+}
+
+// The health display after a hit (sub_820BBC20, the current player's). While it
+// shows, the countdown (hide bits 0x82424BC8, bit 8) and the scripts' lines
+// (0x82F1F968, bit 4) are hidden, and both exist once on each PC: a teammate's
+// hit hid them here too, and for as long as he was down (Streets, 2026-12-23).
+// Only this PC's own Bond hides them, and not while he is down: he watches the
+// others play and wants to know how much time they have.
+extern "C" REX_FUNC(sub_820BBC20) {
+  constexpr uint32_t kClockHidden = 0x82424BC8u, kLinesHidden = 0x82F1F968u;
+  if (!ge::coop::g_net) {
+    __imp__sub_820BBC20(ctx, base);
+    return;
+  }
+  const uint32_t player = LD32(base, 0x82F1FAACu);
+  const uint32_t clock = LD32(base, kClockHidden), lines = LD32(base, kLinesHidden);
+  __imp__sub_820BBC20(ctx, base);
+  if (int32_t(LD32(base, player + 8528u)) < 0) {  // a teammate, not on this PC
+    ST32(base, kClockHidden, clock);
+    ST32(base, kLinesHidden, lines);
+  } else if (LD32(base, player + 480) != 0) {
+    ST32(base, kClockHidden, LD32(base, kClockHidden) & ~8u);
+    ST32(base, kLinesHidden, LD32(base, kLinesHidden) & ~4u);
   }
 }
 
@@ -1534,7 +1565,7 @@ extern "C" REX_FUNC(sub_820E4080) {
   const KeepDrawnView keep{base, prop};
   // Streets' tank driven on another PC: where that PC has it, its matrix,
   // collision and rooms worked out again as the driver's movement does.
-  if (ge::coop::g_net && prop != 0 && ge::coop::NetApplyTank(base, prop)) {
+  if (ge::coop::g_net && prop != 0 && ge::coop::NetApplyTank(ctx, base, prop)) {
     const uint32_t obj = LD32(base, prop + 8);
     {
       ge::coop::GuestFrame call(ctx);
@@ -1547,7 +1578,7 @@ extern "C" REX_FUNC(sub_820E4080) {
       sub_820D0458(ctx, base);
     }
   }
-  if (ge::coop::g_net && ge::coop::NetIsClient() && prop != 0 && ge::coop::NetApplyVehicle(base, prop)) {
+  if (ge::coop::g_net && ge::coop::NetIsClient() && prop != 0 && ge::coop::NetApplyVehicle(ctx, base, prop)) {
     constexpr uint32_t kClock[3] = {0x82F1E710, 0x82F1E714, 0x82F1E720};
     uint32_t saved[3];
     for (int k = 0; k < 3; ++k) {
@@ -2067,7 +2098,7 @@ extern "C" REX_FUNC(sub_8211E840) {
       return;
     }
   }
-  if (ge::coop::g_net && ge::coop::NetApplyGuard(base, ctx.r3.u32)) {
+  if (ge::coop::g_net && ge::coop::NetApplyGuard(ctx, base, ctx.r3.u32)) {
     // Client: the guard now has the host's pose and animation frame for this
     // frame. Tick it with the game clock at 0 (ClockTimer 0x82F1E710 and its
     // float copies) so it is prepared for drawing exactly as sent: no

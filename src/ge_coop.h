@@ -65,7 +65,7 @@ void NetFrame(PPCContext& ctx, uint8_t* base);
 
 // Client: put a guard where the host has it, just before its tick. False when
 // the host has sent nothing for this prop yet.
-bool NetApplyGuard(uint8_t* base, uint32_t prop);
+bool NetApplyGuard(PPCContext& ctx, uint8_t* base, uint32_t prop);
 
 // Client: this PC's Bond hit a guard (the arguments of the game's damage
 // function sub_82128FA8: hit part, direction vector address or 0, weapon,
@@ -158,7 +158,7 @@ void ShowScriptText(PPCContext& ctx, uint8_t* base, uint32_t id, bool top);
 // only the host runs it, and the clients show the host's. Client: put this
 // object where the host has it, just before its tick. False when nothing has
 // come for it.
-bool NetApplyVehicle(uint8_t* base, uint32_t prop);
+bool NetApplyVehicle(PPCContext& ctx, uint8_t* base, uint32_t prop);
 
 // The mission's end as the host decided it: 0 not over, 1 complete, 2 failed.
 int NetMissionResult();
@@ -199,7 +199,7 @@ void TankLocalAfterTick(PPCContext& ctx, uint8_t* base);  // this PC's Bond got 
 // is (heard in the last half second), and the object tick's copy of where that
 // PC has it (prop matches: true once applied).
 bool NetTankDrivenElsewhere();
-bool NetApplyTank(uint8_t* base, uint32_t prop);
+bool NetApplyTank(PPCContext& ctx, uint8_t* base, uint32_t prop);
 void NetHostSceneCommand(uint8_t* base, uint32_t chr, uint32_t command);  // host: at a guard's script's command
 void NetHostObjectToPad(uint8_t* base, uint32_t prop, int32_t pad);  // host: a script moved a level object
 bool NetPlayerPresent(uint8_t* base, int player);  // host: this PC's own Bond, or a client that still answers

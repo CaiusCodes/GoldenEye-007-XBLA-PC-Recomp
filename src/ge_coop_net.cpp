@@ -1944,7 +1944,28 @@ void NetHostObjectToPad(uint8_t* base, uint32_t prop, int32_t pad) {
   REXKRNL_INFO("GECOOP net: a script put object {:08X} on pad {}, sent to the clients", prop, pad);
 }
 
-bool NetApplyVehicle(uint8_t* base, uint32_t prop) {
+// The rooms a prop is in (+0x30, up to 7 and 255) as its own PC has them. Each
+// room keeps a list of its props: taken off the old rooms' and put on the new
+// ones'. Written over without that, a guest's PC kept guards on the lists of
+// every room they had ever been in, and bullets and thrown things tested them
+// there after they were gone: it crashed on one's missing model (Bunker 1's
+// key, 2026-12-23; tools/coop-test/roomlist.py looks for such entries).
+static void SetRooms(PPCContext& frame_ctx, uint8_t* base, uint32_t prop, const uint8_t* from) {
+  uint8_t rooms[8];
+  std::memcpy(rooms, from, 8);
+  rooms[7] = 0xFF;
+  const uint8_t* now = base + prop + 0x30;
+  for (int i = 0; now[i] == rooms[i]; ++i)
+    if (rooms[i] == 0xFF) return;
+  GuestFrame call(frame_ctx);
+  frame_ctx.r3.u64 = prop;
+  sub_820CED38(frame_ctx, base);
+  std::memcpy(base + prop + 0x30, rooms, 8);
+  frame_ctx.r3.u64 = prop;
+  sub_820CED98(frame_ctx, base);
+}
+
+bool NetApplyVehicle(PPCContext& ctx, uint8_t* base, uint32_t prop) {
   if (!NetIsClient() || base[prop] != 1) return false;
   const auto it = g.vehicles.find(prop);
   if (it == g.vehicles.end()) return false;
@@ -1953,7 +1974,7 @@ bool NetApplyVehicle(uint8_t* base, uint32_t prop) {
   const VehicleEntry& e = it->second;
   std::memcpy(base + prop + 0x0C, e.pos, 12);
   std::memcpy(base + prop + 0x18, e.stan, 4);
-  std::memcpy(base + prop + 0x30, e.rooms, 8);
+  SetRooms(ctx, base, prop, e.rooms);
   std::memcpy(base + obj + 0x18, e.mtx, 64);
   std::memcpy(base + obj + 0x58, e.rpos, 12);
   std::memcpy(base + obj + kVehicleTail, e.tail, e.type == 39 ? kVehicleTailSize : kAircraftTailSize);
@@ -2372,7 +2393,7 @@ bool NetTankDrivenElsewhere() {
   return g_net && g.tank_in_valid && g.tank_in.driving != 0 && TankAge() < 0.5;
 }
 
-bool NetApplyTank(uint8_t* base, uint32_t prop) {
+bool NetApplyTank(PPCContext& ctx, uint8_t* base, uint32_t prop) {
   if (!g_net || !g.tank_in_valid || g.tank_in.prop != prop || base[prop] != 1) return false;
   if (TankAge() > (g.tank_in.driving ? 0.5 : 1.5)) return false;
   const uint32_t obj = LD32(base, prop + 8);
@@ -2380,7 +2401,7 @@ bool NetApplyTank(uint8_t* base, uint32_t prop) {
   const TankEntry& e = g.tank_in;
   std::memcpy(base + prop + 0x0C, e.pos, 12);
   std::memcpy(base + prop + 0x18, e.stan, 4);
-  std::memcpy(base + prop + 0x30, e.rooms, 8);
+  SetRooms(ctx, base, prop, e.rooms);
   std::memcpy(base + obj + 0x18, e.mtx, 64);
   std::memcpy(base + obj + 0x58, e.rpos, 12);
   std::memcpy(base + obj + kTankTail, e.tail, kTankTailSize);
@@ -2601,7 +2622,7 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
   }
 }
 
-bool NetApplyGuard(uint8_t* base, uint32_t prop) {
+bool NetApplyGuard(PPCContext& ctx, uint8_t* base, uint32_t prop) {
   if (!NetIsClient()) return false;
   const auto key = g.host_of.find(prop);  // the host guard this PC's guard shows
   if (key == g.host_of.end()) return false;
@@ -2618,7 +2639,7 @@ bool NetApplyGuard(uint8_t* base, uint32_t prop) {
   if (model == 0 || host_anim == 0) return false;
   std::memcpy(base + prop + 0x0C, e.pos, 12);
   std::memcpy(base + prop + 0x18, e.stan, 4);
-  std::memcpy(base + prop + 0x30, e.rooms, 8);
+  SetRooms(ctx, base, prop, e.rooms);
   const uint32_t root = LD32(base, model + 0x10);
   if (root != 0) {
     std::memcpy(base + root, e.root, kRootDataSize);
