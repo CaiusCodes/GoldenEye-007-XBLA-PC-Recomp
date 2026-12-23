@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1711,6 +1712,44 @@ void LightFuse(uint8_t* base, uint32_t held, int32_t fuse) {
   base[obj + 102] &= uint8_t(~0x08);  // flag 0x800, as chrTickThrowGrenade clears it before the throw
 }
 
+// Client: a script moved a level object to a pad on the host; moved here as the
+// script's command does it (0x65, 0x821335D8 in sub_82131968).
+void PlaceObjectOnPad(PPCContext& frame_ctx, uint8_t* base, uint32_t prop, int32_t number) {
+  if (!GuestAddrOk(prop) || base[prop] != 1 || number < 0 || number >= 11000) return;
+  const uint32_t obj = LD32(base, prop + 8);
+  const uint32_t pads = LD32(base, number < 10000 ? 0x82F303B8u : 0x82F303BCu);
+  if (obj == 0 || LD32(base, obj + 16) != prop || pads == 0) return;
+  const uint32_t pad = pads + (number < 10000 ? 44u * uint32_t(number) : 68u * uint32_t(number - 10000));
+  if (LD32(base, pad + 40) == 0) return;  // no floor tile: not a pad
+  GuestFrame call(frame_ctx);
+  PPCContext& ctx = frame_ctx;
+  const uint32_t mtx = call.args;
+  const auto f = [&](uint32_t at) { return double(std::bit_cast<float>(LD32(base, at))); };
+  ctx.r3.u64 = mtx;
+  ctx.f1.f64 = ctx.f2.f64 = ctx.f3.f64 = 0.0;
+  ctx.f4.f64 = -f(pad + 24);
+  ctx.f5.f64 = -f(pad + 28);
+  ctx.f6.f64 = -f(pad + 32);
+  ctx.f7.f64 = f(pad + 12);
+  ctx.f8.f64 = f(pad + 16);
+  ctx.f9.f64 = f(pad + 20);
+  sub_8210C040(ctx, base);
+  if (const uint32_t model = LD32(base, obj + 20); model != 0) {
+    ctx.r4.u64 = mtx;
+    ctx.f1.f64 = f(model + 20);
+    sub_8210BCC8(ctx, base);
+  }
+  ctx.r3.u64 = obj;
+  ctx.r4.u64 = pad;
+  ctx.r5.u64 = mtx;
+  ctx.r6.u64 = LD32(base, pad + 40);
+  ctx.r7.u64 = pad;
+  sub_820D5098(ctx, base);
+  ctx.r3.u64 = obj;
+  sub_820D0458(ctx, base);
+  REXKRNL_INFO("GECOOP net: the host's script put object {:08X} on pad {}", prop, number);
+}
+
 // Client: replay the host's guard events on this PC's copies.
 void ApplyEvents(PPCContext& frame_ctx, uint8_t* base) {
   if (g.events_in.empty()) return;
@@ -1719,6 +1758,11 @@ void ApplyEvents(PPCContext& frame_ctx, uint8_t* base) {
   for (const auto& [e, came] : g.events_in) {
     if (e.kind == kEvText) {
       if (frame - came < 300) ShowScriptText(frame_ctx, base, uint32_t(e.a), e.b != 0);  // stale ones are dropped
+      ++g.events_applied;
+      continue;
+    }
+    if (e.kind == kEvObjectToPad) {
+      PlaceObjectOnPad(frame_ctx, base, e.prop, e.a);
       ++g.events_applied;
       continue;
     }
@@ -1816,6 +1860,18 @@ void NetHostText(uint8_t* base, uint32_t id, bool top) {
   g.events_out.push_back({e, LD32(base, kLevelFrame)});
   g.events_new = true;
   REXKRNL_INFO("GECOOP net: the level's script prints text {:04X} ({}), sent to the clients", id, top ? "top" : "bottom");
+}
+
+void NetHostObjectToPad(uint8_t* base, uint32_t prop, int32_t pad) {
+  if (!NetIsHost() || prop == 0) return;
+  EventEntry e{};
+  e.seq = g.next_event_seq++;
+  e.prop = prop;
+  e.kind = kEvObjectToPad;
+  e.a = pad;
+  g.events_out.push_back({e, LD32(base, kLevelFrame)});
+  g.events_new = true;
+  REXKRNL_INFO("GECOOP net: a script put object {:08X} on pad {}, sent to the clients", prop, pad);
 }
 
 bool NetApplyVehicle(uint8_t* base, uint32_t prop) {

@@ -1182,6 +1182,30 @@ extern "C" REX_FUNC(sub_82131968) {
   __imp__sub_82131968(ctx, base);
 }
 
+// Scripts' "move object to pad" (AI command 0x65, sub_82131968 at 0x821335D8,
+// calling this with r3 the object and r4 the pad). Level scripts run on every PC
+// and each rolls its own random numbers: Statue's flight recorder lay at another
+// of its nine places on each PC, and the guest took one the host still had
+// (2026-12-23). Guards' scripts, which move objects too, run on the host only.
+// Online co-op: the host's move counts, and is sent to the clients (vehicles
+// and aircraft are sent every frame anyway).
+extern "C" REX_FUNC(sub_820D5098) {
+  constexpr uint32_t kScriptMove = 0x8213369C;
+  const uint32_t obj = ctx.r3.u32, pad = ctx.r4.u32;
+  const bool script = ge::coop::g_net && uint32_t(ctx.lr) == kScriptMove && obj != 0;
+  const bool vehicle = script && (base[obj + 3] == 39 || base[obj + 3] == 40);
+  if (script && !vehicle && ge::coop::NetIsClient()) return;
+  __imp__sub_820D5098(ctx, base);
+  if (!script || vehicle || !ge::coop::NetIsHost()) return;
+  const uint32_t pads = LD32(base, 0x82F303B8u), bound = LD32(base, 0x82F303BCu);
+  int32_t number = -1;
+  if (pads != 0 && pad >= pads && (pad - pads) % 44u == 0 && (pad - pads) / 44u < 10000u)
+    number = int32_t((pad - pads) / 44u);
+  if (bound != 0 && pad >= bound && (pad - bound) % 68u == 0 && (pad - bound) / 68u < 1000u && (number < 0 || bound > pads))
+    number = 10000 + int32_t((pad - bound) / 68u);
+  if (number >= 0) ge::coop::NetHostObjectToPad(base, LD32(base, obj + 16), number);
+}
+
 // Things thrown (sub_820D6278: a projectile's path this frame against the
 // props near it). An object or guard marked as on screen (prop+1 bit 2) is
 // tested against its drawn matrices, which are in the view of the Bond whose

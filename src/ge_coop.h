@@ -142,6 +142,7 @@ enum GuardEventKind : uint8_t {
   kEvSetDropped = 4,  // propobjSetDropped sub_820E0E18 on a held item: a slot (0 right, 1 left, 2 hat), b mode, c fuse
   kEvDropItem = 5,    // chrDropItem sub_82127680: a model, b weapon
   kEvText = 6,        // not a guard: a message from the level's script, a text id, b 1 top / 0 bottom
+  kEvObjectToPad = 7,  // not a guard: a script put an object (prop) on a pad, a its number (10000 on: a bound pad)
 };
 void NetHostGuardEvent(uint8_t* base, uint32_t chr, GuardEventKind kind, int32_t a, int32_t b, int32_t c);
 
@@ -197,6 +198,7 @@ void TankLocalAfterTick(PPCContext& ctx, uint8_t* base);  // this PC's Bond got 
 // PC has it (prop matches: true once applied).
 bool NetTankDrivenElsewhere();
 bool NetApplyTank(uint8_t* base, uint32_t prop);
+void NetHostObjectToPad(uint8_t* base, uint32_t prop, int32_t pad);  // host: a script moved a level object
 bool NetPlayerPresent(uint8_t* base, int player);  // host: this PC's own Bond, or a client that still answers
 bool NetClientHostLost(uint8_t* base);  // client: the host has been silent 20 s; ends the mission once
 void NetHostMissionResult(int result);
