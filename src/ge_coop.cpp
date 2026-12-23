@@ -626,12 +626,18 @@ extern "C" REX_FUNC(sub_820DE8C0) {
 // shutter in Train's last carriage. The host puts them into the table as open
 // (sub_8215CB30: the table, the door's place in it, its state) at that first
 // look; a client leaves them alone until the host's table says so.
+// A script's "open door at once" (AI command at 0x821357AC, sub_82131968) sets
+// the door itself in the same way, and the table's next look shut it again: the
+// lift doors in Control's closing scene, with Bond behind them (2026-12-23;
+// also in Caverns, Depot, Facility, Bunker 1 and Surface 2). The same is done
+// for those doors, whatever their entry says.
 namespace {
 constexpr uint32_t kDoorTableIds = 0x830796A8;  // 64 door ids (prop+56)
 constexpr uint32_t kDoorTableCount = kDoorTableIds + 256;
 constexpr uint32_t kSessionDoors = 0x830771AC;  // -> the session; +1484 the doors' states, 52 bytes each
 bool g_doors_new = false;      // the table was filled, not looked at yet
 uint64_t g_doors_open = 0;     // the doors that started open and are not open in the table yet
+uint64_t g_doors_script = 0;   // those of them that a script opened at once
 uint32_t g_doors_wait = 0;     // looks left to wait for that
 int g_doors_kept = 0;          // how many started open
 
@@ -657,7 +663,25 @@ extern "C" REX_FUNC(sub_8215CBA0) {
   __imp__sub_8215CBA0(ctx, base);
   g_doors_new = ge::coop::g_net;
   g_doors_open = 0;
+  g_doors_script = 0;
   g_doors_wait = 0;
+}
+
+// The first of the calls that command makes for the door (r3) it has opened.
+extern "C" REX_FUNC(sub_820DD278) {
+  if (ge::coop::g_net && uint32_t(ctx.lr) == 0x821357ECu && LD32(base, kSessionDoors) != 0) {
+    const uint32_t prop = LD32(base, ctx.r3.u32 + 16), id = prop != 0 ? LD32(base, prop + 56) : 0xFFFFFFFFu;
+    const uint32_t count = std::min(LD32(base, kDoorTableCount), 64u);
+    for (uint32_t i = 0; i < count; ++i) {
+      if (id == 0xFFFFFFFFu || LD32(base, kDoorTableIds + 4 * i) != id) continue;
+      g_doors_open |= uint64_t(1) << i;
+      g_doors_script |= uint64_t(1) << i;
+      g_doors_wait = 600;
+      g_doors_kept = __builtin_popcountll(g_doors_open);
+      REXKRNL_INFO("GECOOP doors: a script opened door {:X} at once", id);
+    }
+  }
+  __imp__sub_820DD278(ctx, base);
 }
 
 extern "C" REX_FUNC(sub_8215D2F8) {
@@ -688,20 +712,25 @@ extern "C" REX_FUNC(sub_8215D2F8) {
     if (runs && g_doors_wait != 0) {
       for (uint32_t i = 0; i < count; ++i) {
         if (!(g_doors_open >> i & 1)) continue;
-        if (ge::coop::NetIsHost() && DoorEntryState(ctx, base, i) == 0) {
+        const bool script = g_doors_script >> i & 1;
+        const uint32_t was = DoorEntryState(ctx, base, i);
+        if (ge::coop::NetIsHost() && (was == 0 || (script && was == 3))) {
           ge::coop::GuestFrame call(ctx);
           ctx.r3.u64 = table;
           ctx.r4.u64 = i;
           ctx.r5.u64 = 1;
           sub_8215CB30(ctx, base);
         }
-        if (DoorEntryState(ctx, base, i) != 0) g_doors_open &= ~(uint64_t(1) << i);
+        const uint32_t now = DoorEntryState(ctx, base, i);
+        if (now == 0 || (script && now == 3)) continue;
+        g_doors_open &= ~(uint64_t(1) << i);
+        g_doors_script &= ~(uint64_t(1) << i);
       }
       if (g_doors_open == 0) {
-        REXKRNL_INFO("GECOOP doors: the {} that start open are open in the match's table", g_doors_kept);
+        REXKRNL_INFO("GECOOP doors: the {} set open are open in the match's table", g_doors_kept);
         g_doors_wait = 0;
       } else if (--g_doors_wait == 0) {
-        REXKRNL_WARN("GECOOP doors: {} of the {} that start open never opened in the match's table",
+        REXKRNL_WARN("GECOOP doors: {} of the {} set open never opened in the match's table",
                      __builtin_popcountll(g_doors_open), g_doors_kept);
       }
     }

@@ -143,7 +143,7 @@ constexpr uint32_t kInventory = 4744;             // player: inventory list (ent
 constexpr uint32_t kKeyAnalyzer = 4376;           // player: key analyzer used (COPY_ITEM objectives)
 
 constexpr char kMagic[4] = {'G', 'E', 'C', 'O'};
-constexpr uint8_t kVersion = 14;
+constexpr uint8_t kVersion = 15;
 enum : uint8_t { kHello = 1, kAck = 2, kGuards = 3, kHits = 4, kRemoved = 5, kBondDamage = 6, kObjState = 7, kObjReport = 8,
                  kObjHits = 9, kObjDestroyed = 10, kEvents = 11, kVehicles = 12, kResult = 13, kShare = 14,
                  kStats = 15, kIntro = 16, kTank = 17, kView = 18, kStuck = 19 };
@@ -209,13 +209,22 @@ struct GuardEntry {
   uint32_t chrflags;     // chr+0x14
   uint8_t ground[0x24];  // chr+0xA4
   uint8_t shade[8];      // chr+0xF4
+  // chr+0 when a script gave it (AI command "set chr number", 0-255), else
+  // kNoNumber. A guard made during play gets its number from its own script,
+  // which runs on the host only; the level's scripts run on every PC and ask for
+  // guards by it. Without it "chr does not exist" was true at once on a client:
+  // Egyptian's script there saw the third Baron Samedi as dead 2 s after he
+  // appeared and completed the objective (2026-12-23, found by reading).
+  uint16_t number, spare;
 };
+constexpr uint16_t kNoNumber = 0xFFFF;
 // A guard in a script's animation (action 3): chr+0x2C and +0x3C say whether it
 // moves the guard. Without them a client moved one that stays: Trevelyan,
 // hiding in Cradle's shaft high over his floor, went up and down every frame.
 constexpr uint8_t kScriptAnim = 3;
 constexpr uint32_t kAnimMoves = 1, kAnimStays = 2;
-constexpr size_t kGuardsPerPacket = 4;  // 4 x 352 bytes + header: one datagram of 1424 bytes
+constexpr size_t kGuardsPerPacket = 4;  // 4 x 356 bytes + header: one datagram of 1440 bytes
+static_assert(sizeof(GuardEntry) == 356);
 // A client's hit on a guard: sub_82128FA8's arguments, the shooter's player
 // index and a number per shooter (each hit is sent 3 times; the host applies
 // it once).
@@ -935,6 +944,8 @@ void HostSend(uint8_t* base) {
     e.chrflags = LD32(base, chr + 0x14);
     std::memcpy(e.ground, base + chr + 0xA4, sizeof(e.ground));
     std::memcpy(e.shade, base + chr + 0xF4, sizeof(e.shade));
+    e.number = base[chr] == 0 ? base[chr + 1] : kNoNumber;
+    e.spare = 0;
     if (const auto f = g.fire_now.find(prop); f != g.fire_now.end()) {
       e.fire = f->second.bits;
       e.counters[0] = f->second.c0;
@@ -1599,6 +1610,13 @@ bool LocalGuardValid(uint8_t* base, uint32_t local, const GuardEntry& e) {
   return LD32(base, model + 0x10) != 0 && base[chr + 15] == e.body;
 }
 
+// Client: a guard's number as the host's script set it (GuardEntry::number).
+void SetChrNumber(uint8_t* base, uint32_t chr, uint16_t number) {
+  if (number > 255 || (base[chr] == 0 && base[chr + 1] == number)) return;
+  base[chr] = 0;
+  base[chr + 1] = uint8_t(number);
+}
+
 // Client: make this PC's copy of a guard the host made during play, as the
 // game's chrSpawnAtCoord (sub_821272D0) does but exactly where the host's is
 // (no search for a free spot out of sight): the body's model
@@ -1647,6 +1665,7 @@ uint32_t SpawnLocalGuard(PPCContext& frame_ctx, uint8_t* base, const GuardEntry&
   if (chr != 0) {
     base[chr + 6] = e.head;
     base[chr + 15] = e.body;
+    SetChrNumber(base, chr, e.number);
   }
   return made;
 }
@@ -2538,6 +2557,7 @@ bool NetApplyGuard(uint8_t* base, uint32_t prop) {
   const auto it = g.guards.find(key->second.first);
   if (it == g.guards.end() || it->second.spawn != key->second.second) return false;
   const GuardEntry& e = it->second;
+  if (const uint32_t c = LD32(base, prop + 8); c != 0) SetChrNumber(base, c, e.number);
   const uint32_t model = GuardModel(base, prop);
   // A guard the host made this frame has no animation yet (its AI sets one on
   // its first tick): its model must not be ticked without one (sub_8211A338
