@@ -374,11 +374,18 @@ Without co-op, same build: solo Dam, Facility (solo.py), Runway earlier; a norma
 respawns (versus.py): PASS.
 | A remote mine stuck on an object stayed on the other PCs' screens for good after it went off: the match's report looks only at props lying in the level | the commit after 7c6ac92 (missions/lane5/detloop.py: 13 such mines in 80 rounds, none left) |
 
-Not a co-op fault: a guard's stray burst can still destroy Dam's mainframes or set off a barrel beside Dr. Doak, as in solo
+Not a co-op fault: a guard's stray burst can still destroy Dam's mainframes or set off a barrel beside Dr. Doak (seen in
+co-op with each bullet counting once; that solo does the same is read from the code, not tested)
 (objfac.py may put the guest on the barrel at pad 247). Shoot the guard first.
 
 Not a fault: a trigger pull does nothing while that Bond is being hit (player+508 >= 0). The solo game's rule, kept in co-op
 (player count 1 at 820BA958); it made 3 of 39 detonator pulls look lost, all three during a hit.
+
+Not a fault: a hit from a guard pushes a Bond up to 2 m away from him, also one who touches nothing. The game's own push
+(player+652/+660, 2.0 along the bullet's way, once per damage flash); driftwatch.py measured 75 on Dam: never more than 2.0,
+host and guest alike. 6 of objdam.py's 30 modem throws missed: in the 4 whose place was printed the guest had been pushed off the
+pad the script aimed from (the first 2 were not printed). A throw from the pad landed 18 of 18 times (modemloop.py, host and guest).
+With objdam.py putting him back before he throws: Dam 12 of 12 with 1111 on ee9c7b4, two copies on one PC.
 
 Seen, small, open: drone guns aim at each PC's own Bond; hats shot off guards lie 65 to 419 units apart on Frigate; a
 bullet's tracer hung in the host's Depot scene once in six; Frigate's hostage 53 stood 408 higher on the host once; two

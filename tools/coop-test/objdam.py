@@ -44,8 +44,15 @@ if 'alarms' in steps:
 
 if 'modem' in steps:
     print('modem in hand (B):', hold(g, GUEST, 47, 'B'))
-    warp(g, 60, face=(MONITOR[0], MONITOR[2]), turn=-7)  # in front of the monitor, on the floor below
-    aim_up(g, GUEST, MONITOR, up=7)
+    # In front of the monitor, on the floor below. A guard's hit pushes a Bond up to 2 m (the game's own push), and the
+    # modem only lands from the pad: put him back until he still stands there once he has aimed.
+    for attempt in range(8):
+        warp(g, 60, face=(MONITOR[0], MONITOR[2]), turn=-7)
+        aim_up(g, GUEST, MONITOR, up=7)
+        px, _, pz = pad_pos(g, 60)
+        x, _, z = bondpos(g, GUEST)
+        if math.hypot(x - px, z - pz) < 12:
+            break
     print('throw from (%.0f %.0f %.0f)' % bondpos(g, GUEST), 'yaw %.2f pitch %.2f' % (yaw(g, GUEST), pitch(g, GUEST)))
     g.send('FIRE=1')
     t0, path = time.time(), []
