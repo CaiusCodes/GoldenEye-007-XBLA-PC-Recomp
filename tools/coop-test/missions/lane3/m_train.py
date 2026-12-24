@@ -23,11 +23,14 @@ P.report('brakes')
 if 'death' in sys.argv:  # the guest dies mid-mission with god off, comes back with START and plays on
     P.log_lines('COOPB', 'carries', 1); T.inv()
     T.god(1, False); time.sleep(.5); g.send('HARM=2')
+    for k in range(4):  # one hit can leave a little health: START would open the pause menu then
+        if T.wait(lambda: g.u32(player(g, 1) + 480) != 0, 3) is not None: break
+        g.send('HARM=2')
     T.say('guest dead after', T.wait(lambda: g.u32(player(g, 1) + 480) != 0, 8), 's; on the host PC', h.u32(player(h, 1) + 480)); T.shot('dead')
     time.sleep(4); T.say('state', g.u32(player(g, 1) + 480), h.u32(player(h, 1) + 480))
     for k in range(6):
-        g.send('START'); time.sleep(1.5)
         if g.u32(player(g, 1) + 480) == 0: break
+        g.send('START'); time.sleep(1.5)
     time.sleep(1.5)
     T.say('guest back after', k + 1, 'START; dead', g.u32(player(g, 1) + 480), 'host PC', h.u32(player(h, 1) + 480), 'at', [round(v) for v in bpos(g, 1)], 'host PC', [round(v) for v in bpos(h, 1)], 'health %.2f' % g.f32(player(g, 1) + 484))
     T.god(1, True); T.inv(); P.report('respawned'); T.shot('back'); print('gun', T.gun(1))
@@ -131,6 +134,9 @@ for rnd in range(5):
         while k < lim and time.time() - T0 < 76:
             left, was = {l[1]: l[2] for l in locks(g)}, total()
             q = (x + SPREAD[k][0], 198, z + SPREAD[k][1])
+            me = bpos(g, 1)
+            if me[0] is not None and math.hypot(me[0] + 15140, me[2] + 53) > 45:  # pushed out of the laser's reach by a hit
+                T.say('guest back to the hatch from', [round(v) for v in me]); warp(g, 189, face=(-15047, -80)); time.sleep(.2)
             T.aim(1, q, tol=0.35, steps=12); g.send('FIRE=2'); time.sleep(0.42)
             gone = [v for o, v in left.items() if o not in {l[1] for l in locks(g)}]
             if gone:
@@ -197,7 +203,10 @@ def nat():
 threading.Thread(target=nat, daemon=True).start()
 def leave(who):
     log = []
-    ok = T.go(who, OUTSIDE, near=70, secs=30, done=T.over, log=log)
+    if not T.go(who, OUTSIDE[:2], near=70, secs=5, done=T.over, log=log) and bpos(T.x[who], who)[1] > 230:  # stuck in the carriage, not under it
+        print('    Bond %d stuck at %s, back beside the hatch' % (who, at(who)), flush=True); warp(T.x[who], 189, face=(-15047, -80)); time.sleep(.3)
+        T.go(who, OUTSIDE[:2], near=70, secs=5, done=T.over, log=log)
+    ok = T.go(who, OUTSIDE[2:], near=70, secs=30, done=T.over, log=log)
     print('    Bond %d outside %s %.1f s after the rescue; way: %s' % (who, ok, time.time() - T0, log[::3]), flush=True)
 lt = [threading.Thread(target=leave, args=(w,)) for w in (1, 0)]
 lt[0].start(); time.sleep(.6); lt[1].start(); [t.join() for t in lt]

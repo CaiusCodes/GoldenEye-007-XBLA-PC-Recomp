@@ -422,6 +422,24 @@ Two real machines (2026-12-24, twopc.py): a Windows PC and a Steam Deck on one h
   1 the guest joins after 0.6 s. The port text was tried on a rule object that was not added to the firewall. NOT tested: a real rule
   made by setup, and Windows Firewall itself letting the answers in.
   Not tested: two PCs that both have Radmin, three machines, the host leaving a match with nothing set. Both copies need this version.
+All 20 missions again on the version that goes into 0.9.9 (2026-12-24, dac6049 and bd27b8c; missions/all20.sh: two copies on one PC, up to
+eight matches side by side, about 60 pictures a second in all of them). No crash in any run.
+- Passed the first time (14): Dam, Facility, Runway, Surface 1, Bunker 1, Frigate, Surface 2, Statue, Streets, Jungle, Control, Caverns,
+  Cradle, Egyptian. After another try: Silo (bugs 65 and 66), Aztec (floppy missed), Bunker 2 (cameras missed), Depot (the match loaded
+  too slowly for the script), Archives (a guard shot Natalya twice, third try passed).
+  Train, 00 Agent, failed six times on how the script played and passed twice in the next four runs with m_train.py corrected (11111 on
+  both PCs): the train blows up about 95 s after the rescue, the password is there after 75, and whoever is still on board dies.
+- Again on bd27b8c, with the two fixes below: Dam 1111, Facility 11111, Streets 111, Silo 11111, Train 11111 twice, Caverns 11111 once in four.
+  In the other three Caverns runs four or five scientists were really killed and the objective failed, as it should: the guest's warning
+  shots went through the first one's head (the log has the hit) and the radio's blast took the two beside it. Not looked into further.
+- Bug 65: Silo's closing scene blows up the last tank with the plastique on it; two scientists beside it counted as killed by the Bonds,
+  and a mission that was already won ended as failed (11112). Casualties no longer count while a scene plays (sub_820A66A0). Silo 11111 after
+  it. Whether the solo game does the same was not checked.
+- Bug 66: planted plastique that is hit goes off, and the explosions around Bond never stop (sub_820B5808). Only the PC whose copy was hit had
+  them; its Bond came back into them again and again, the others played on. Now every PC gets them and nobody respawns. Tested by setting
+  its fuse to 0, as a hit does, on the host's PC and on the guest's: both Bonds down, mission failed on both, 8 s later.
+- Test traps on Train: START after a hit that did not kill opens the pause menu, and everything pressed after that goes there; a hit pushes
+  the guest out of the watch laser's reach. m_train.py looks after both now.
 Test traps: --ge_coop_test_god only refilled the health, one big explosion still killed the Bond (it now caps the hit); two
 copies started in the same instant can crash at once (two of eight on 04:13: probably the same name, a clock tick, for their guest memory).
 

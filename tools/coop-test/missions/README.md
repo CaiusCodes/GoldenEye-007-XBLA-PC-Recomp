@@ -7,6 +7,9 @@ the ge_coop_test_* settings, so a pass says the mission can be finished and the 
 `play.sh <lane> <stage> <difficulty> <tag> <laneN/script.py> [args]` starts the match and the script. A script's first
 lines say which arguments it takes. Libraries differ per folder (each test agent grew its own), so keep a script with its folder.
 
+`all20.sh <prefix> "<lanes>"` plays all 20, each lane taking the next mission of the queue; `ONLY="silo train"` plays just those,
+`JOIN=1` adds lanes to a run already going. One line per mission goes to `mp-test/<prefix>-summary.txt`.
+
 | Mission (stage) | Script |
 |---|---|
 | Surface 1 (36) | lane8/surface1.py, lane1/surface1.py, lane1/s1end.py (ending only) |

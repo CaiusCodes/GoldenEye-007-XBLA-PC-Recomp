@@ -47,7 +47,9 @@ def sci_watch():   # says when each scientist dies, on which PC first
 def scare(who, t):   # a burst into the ceiling, then time for the scientists beside the control to run
     x, q = (h, g)[who], tags[t][5]; a = [d for d in sci_dist(q) if d[0] < 400]
     if 'm' in PH or not a or destroyed(h, tags[t][0]): return
-    warp(x, PUMP[t][0], face=(q[0], q[2])); still(x, who); snap(x, who, q[0], q[1] + 900, q[2]); x.send('FIRE=20'); T = time.time()
+    warp(x, PUMP[t][0], face=(q[0], q[2])); still(x, who); b = bondpos(x, who)
+    snap(x, who, 2 * b[0] - q[0], b[1] + 500, 2 * b[2] - q[2])   # away from them: over the control it went through their heads
+    x.send('FIRE=20'); T = time.time()
     while time.time() - T < 9 and any(d[0] < 400 for d in sci_dist(q)): time.sleep(0.3)
     say('   warning shots at control', t, 'near before', a, 'after %.1f s' % (time.time() - T), sci_dist(q)[:3])
 def shoot(who, *ts):
