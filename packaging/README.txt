@@ -160,14 +160,23 @@ Joining: Main menu > Multiplayer > LAN or Virtual LAN > Join Match. The
 In the lobby the host points the crosshair at the START tab and presses A
 (E on the keyboard) once everyone has joined.
 
+Co-op missions (Experimental): two to four players can play the solo
+missions together, each on their own PC. The host selects "Co-op Missions:
+Off" on the match settings page to turn it on, then picks the mission,
+difficulty, respawns and shared or separate pickups. Every player needs the
+same version. Please report what goes wrong, with the log from each PC.
+
 Still no matches?
   - Check Help & Options > Online Settings > This PC's Address. On
     Automatic the game picks a Radmin VPN or Hamachi network itself. For
     other virtual LANs, or if it shows the wrong network, set LAN Address
     to your virtual LAN (the game restarts when you leave the page).
     Playing on a home network while Radmin VPN or Hamachi is connected?
-    Disconnect it, or set LAN Address to the home network on that PC.
-  - The game talks over UDP ports 1000 and 1001. Other firewall or
+    The players find an address that works by themselves; if a match still
+    can't be joined, disconnect it, or set LAN Address to the home network
+    on that PC.
+  - The game talks over UDP ports 1000 and 1001 (31000 and 31001 on Linux),
+    and 41007 for co-op missions. Other firewall or
     antivirus programs must allow those too.
   - Each start writes a log in resources\runtime\logs. The [lan-check]
     lines show this PC's networks and its Windows Firewall rules for the

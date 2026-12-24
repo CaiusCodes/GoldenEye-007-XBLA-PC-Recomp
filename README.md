@@ -46,6 +46,7 @@ Free and open-source.
 ### Multiplayer
 
 - **LAN and virtual LAN:** matches are found automatically, at home or through Radmin VPN, ZeroTier or Hamachi
+- **Co-op missions (Experimental):** play the solo missions with up to four players over LAN or a virtual LAN, each on their own screen
 - **Synchronised music:** every player now hears the same track
 - **Match options:** Handicaps Allowed and No Radar restored
 
@@ -119,7 +120,7 @@ PC settings are in **Help & Options** on the main menu, using the keyboard, mous
 
 ## Multiplayer
 
-Play LAN matches on your home network, or online through a virtual LAN such as Radmin VPN, ZeroTier or Hamachi. Matches are found automatically, so there's no IP address to enter and no port forwarding. See [Multiplayer setup](docs/multiplayer.md) for the steps and firewall help.
+Play LAN matches on your home network, or online through a virtual LAN such as Radmin VPN, ZeroTier or Hamachi. Matches are found automatically, so there's no IP address to enter and no port forwarding. See [Multiplayer setup](docs/multiplayer.md) for the steps, co-op missions and firewall help.
 
 ## Updates
 
