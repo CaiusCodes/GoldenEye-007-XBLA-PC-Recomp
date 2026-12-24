@@ -4800,6 +4800,42 @@ bool ge_aztec_door_set_texture(uint8_t* base, PPCRegister& r5) {
   return true;
 }
 
+// Train, remastered graphics: the locomotive's lower inner walls, seen through
+// the openings in its skirt on the way to the exit and in the ending, have no
+// texture in Rare's data. The game binds its 4x4 stand-in (plain magenta) and
+// never sets the material's UV scale. Classic has grey panels with an oval
+// badge there. This gives the plate of the level's own remastered textures that
+// looks like them (riveted steel with the badge) for that draw, or 0. `bound` is
+// the texture set on sampler 0, `before` the one set before it: the walls are
+// drawn with the level, so it leads to the level's table (objects 0x80 apart).
+// The draw itself is in ge_native_gpu.cpp (sub_8219A6A0).
+REXCVAR_DEFINE_BOOL(ge_fix_train_walls, true, "Video",
+                    "Train: steel plates on the locomotive's lower walls, which the game left untextured (magenta)");
+uint32_t ge_train_wall_plate(uint8_t* base, uint32_t bound, uint32_t before) {
+  constexpr uint32_t kPlate = 0x7E60A0E0u;  // 128x128 DXT1
+  static uint32_t stage_seen = 0, plate = 0, searched = 0;
+  const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
+  if (stage != stage_seen) {  // a new level: its textures are new objects
+    stage_seen = stage;
+    plate = searched = 0;
+  }
+  if (stage != 0x19u || base[0x82F0DF11u] != 0 || !bound || !before || !REXCVAR_GET(ge_fix_train_walls)) return 0;
+  const GeTexInfo t = ge_tex_info(base, bound);
+  if (t.fmt != 6 || t.width != 4 || t.height != 4 || !t.data) return 0;
+  for (uint32_t i = 0; i < 16; i += 4) {
+    if (LD32(base, t.data + i) != 0xFFFF00FFu) return 0;
+  }
+  if (plate || searched == before) return plate;
+  searched = before;
+  for (int k = -64; k <= 64 && !plate; ++k) {
+    const uint32_t other = before + uint32_t(k * 0x80);
+    const GeTexInfo o = ge_tex_info(base, other);
+    if (o.fmt == 18 && o.width == 128 && o.height == 128 && o.data && ge_tex_hash(base, o) == kPlate) plate = other;
+  }
+  if (plate) REXKRNL_INFO("GETRAINWALLS stand-in {:08X} -> plate {:08X}", bound, plate);
+  return plate;
+}
+
 void ge_jungle_set_texture(PPCRegister& r5) {
   if (r5.u32 && ge_egypt_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   if (r5.u32 && ge_egypt_palm_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;

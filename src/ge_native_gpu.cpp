@@ -7781,14 +7781,72 @@ extern "C" REX_FUNC(sub_821953D8) {
 // get their leaf texture first (ge_hooks.cpp). On this branch the probe's
 // midasm hook holds the function's address, so this call is the one that runs.
 void ge_jungle_set_texture(PPCRegister& r5);
+struct {
+  uint32_t texture = 0, before = 0;  // on sampler 0 now, and the one before it
+  uint64_t dirty = 0;                // the call's r6: sampler 0's bit in the device's dirty mask
+} g_sampler0;
 extern "C" REX_FUNC(sub_8218BE00) {
   ge_jungle_set_texture(ctx.r5);
   if (NATIVE_ON() && ctx.r4.u32 < 32) g_textures[ctx.r4.u32] = ctx.r5.u32;
+  if (ctx.r4.u32 == 0) {
+    if (ctx.r5.u32 != g_sampler0.texture) g_sampler0.before = g_sampler0.texture;
+    g_sampler0.texture = ctx.r5.u32;
+    g_sampler0.dirty = ctx.r6.u64;
+  }
   __imp__sub_8218BE00(ctx, base);
 }
 
 // D3DDevice_DrawIndexedVertices(pDevice, PrimType, BaseVertexIndex, StartIndex, IndexCount).
+void draw_indexed_vertices(PPCContext& ctx, uint8_t* base);
+// Train's untextured locomotive walls (18 quads): drawn with a plate texture that
+// repeats and the UV scale the material lacks (c28, c_uvscaleDynamic; 128 UV units
+// = one plate), then everything is put back. Both renderers read the device's
+// state, so both get it. See ge_train_wall_plate in ge_hooks.cpp.
+uint32_t ge_train_wall_plate(uint8_t* base, uint32_t bound, uint32_t before);
 extern "C" REX_FUNC(sub_8219A6A0) {
+  const uint32_t bound = g_sampler0.texture;
+  const uint32_t plate = ctx.r4.u32 == 13 && ctx.r7.u32 == 72 ? ge_train_wall_plate(base, bound, g_sampler0.before) : 0;
+  if (!plate) {
+    draw_indexed_vertices(ctx, base);
+    return;
+  }
+  constexpr uint32_t kUvScale = 28, kClampXY = 0xFC00u;  // fetch constant dword 0, bits 10-15: 0 = repeat
+  const PPCContext call = ctx;
+  const uint32_t dev = ctx.r3.u32, before = g_sampler0.before;
+  uint8_t* const fetch0 = base + dev + 1152;
+  uint8_t* const scale = base + dev + kDevVsConsts + kUvScale * 16;
+  auto set_texture = [&](uint32_t tex) {
+    ctx = call;
+    ctx.r4.u64 = 0;
+    ctx.r5.u64 = tex;
+    ctx.r6.u64 = g_sampler0.dirty;
+    sub_8218BE00(ctx, base);
+  };
+  auto set_clamp = [&](uint32_t bits) {
+    const uint32_t v = __builtin_bswap32((g32(dev + 1152) & ~kClampXY) | bits);
+    std::memcpy(fetch0, &v, 4);
+  };
+  auto set_scale = [&](const uint8_t* bytes) {
+    std::memcpy(scale, bytes, 16);
+    base[dev + kUvScale / 32] |= uint8_t(0x80u >> (kUvScale / 4 % 8));  // dirty: one bit for 4 constants, from the top
+  };
+  const uint32_t clamp = g32(dev + 1152) & kClampXY;
+  uint8_t old_scale[16];
+  std::memcpy(old_scale, scale, 16);
+  const uint8_t plates[16] = {0x40, 0, 0, 0, 0x3F, 0x80, 0, 0, 0x3F, 0x80, 0, 0, 0x3F, 0x80, 0, 0};  // 2, 1, 1, 1
+  set_texture(plate);
+  set_clamp(0);
+  set_scale(plates);
+  ctx = call;
+  draw_indexed_vertices(ctx, base);
+  const PPCContext done = ctx;
+  set_clamp(clamp);
+  set_scale(old_scale);
+  set_texture(bound);
+  g_sampler0.before = before;
+  ctx = done;
+}
+void draw_indexed_vertices(PPCContext& ctx, uint8_t* base) {
   if (NATIVE_ON()) {
     const uint32_t dev = ctx.r3.u32, prim = ctx.r4.u32, count = ctx.r7.u32, start = ctx.r6.u32;
     const int32_t base_vertex = ctx.r5.s32;
