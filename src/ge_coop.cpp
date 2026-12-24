@@ -1948,11 +1948,79 @@ extern "C" REX_FUNC(sub_820C9AF0) {
     // 0x820ACD6C), and it is taken away when the gun is put down (sub_820C9F20,
     // 0x820AC020); co-op Bonds were seen empty-handed by the others.
     if (ge::coop::g_net && (lr == 0x820AC2A8u || lr == 0x820ACD6Cu || lr == 0x820AC020u)) solo = false;
+    // The tracers on a Bond's body (chr+384, chr+428), aged in the prop tick
+    // (sub_820CF580). Another PC's shot sets one here (sub_8216E1D0)
+    // whatever the count, but with one player nothing aged it: the tracer of a
+    // teammate's last shot was drawn for good. j saw it with the watch laser on
+    // Train, after the floor was cut (2026-12-24).
+    if (ge::coop::g_net && lr == 0x820CF730u) solo = false;
     if (g_sites_seen.insert(lr).second)
       REXKRNL_INFO("GECOOP count asked at {:08X} ({}): {} -> {}", lr, IsRuleSite(lr) ? "rule" : "loop/other",
                    real, solo ? 1 : real);
   }
   if (solo) ctx.r3.s64 = 1;
+}
+
+// A tracer's age (sub_820A34C8: r3 the tracer; +0 ticks so far, 128 and up =
+// gone, +1 the weapon). The watch laser's lasts one picture: it is set after
+// this frame's prop tick and gone at the next. A teammate's (chr+384, chr+428)
+// comes in from the network before the tick, so it was gone before it was ever
+// drawn. Its first tick only counts it, and the cut shows as it does for the
+// player who is cutting.
+extern "C" REX_FUNC(sub_820A34C8) {
+  constexpr uint8_t kWatchLaser = 23;
+  const uint32_t lr = static_cast<uint32_t>(ctx.lr), tracer = ctx.r3.u32;
+  if (ge::coop::g_net && (lr == 0x820CF744u || lr == 0x820CF74Cu) && base[tracer] == 0 &&
+      base[tracer + 1] == kWatchLaser) {
+    base[tracer] = 1;
+    return;
+  }
+  __imp__sub_820A34C8(ctx, base);
+}
+
+// Another PC's Bond fires (sub_8216E1D0: r3 the message, +64 0 = left hand; r4
+// the player on the network; r5 the direction): his tracer, the bullet's mark
+// and its sparks here, all from his gun's muzzle (hand+744, which his gun's
+// first-person tick works out). A Bond in the mission's costume, as the host
+// is unless he picks a character, has no gun model on the other PCs (his hands
+// stay locked: his body lives in the gun's buffer, GiveStartKit), so the muzzle
+// stayed 0, 0, 0 and the shot was dropped: nobody saw where he fired. It is
+// worked out here from his eyes (+1500, look +1512, up +1524, the same on every
+// PC), as measured on Bonds whose gun is there. The tracer of his body starts
+// at the gun in its hand while that is on screen; off screen the game copies
+// the muzzle there (player+8344), so that follows.
+extern "C" REX_FUNC(sub_8216E1D0) {
+  if (ge::coop::g_net && ctx.r4.u32 != 0) {
+    const uint32_t hand = base[ctx.r3.u32 + 64] == 0 ? 1 : 0;
+    const uint32_t weapon = LD32(base, ctx.r3.u32 + 68);
+    uint32_t index = 4;
+    {
+      ge::coop::GuestFrame frame(ctx);
+      ctx.r3.u64 = ctx.r4.u32;
+      sub_82159128(ctx, base);
+      index = ctx.r3.u32 & 0xFF;
+    }
+    const uint32_t player = index < 4 ? LD32(base, kPlayerTable + 4 * index) : 0;
+    if (player != 0 && LD32(base, player + 8400 + 4 * hand) != 0) {
+      const bool watch = weapon == 23;
+      const float ahead = watch ? 28.f : 53.f, side = watch ? 0.f : hand ? -11.f : 11.f, down = watch ? 12.f : 14.f;
+      float eye[3], look[3], up[3];
+      for (uint32_t k = 0; k < 3; ++k) {
+        eye[k] = LDF(base, player + 1500 + 4 * k);
+        look[k] = LDF(base, player + 1512 + 4 * k);
+        up[k] = LDF(base, player + 1524 + 4 * k);
+      }
+      const uint32_t muzzle = player + 2344 + 936 * hand + 744, body = player + 8344 + 12 * hand;
+      const bool off_screen = std::memcmp(base + muzzle, base + body, 12) == 0;
+      for (uint32_t k = 0; k < 3; ++k) {
+        const uint32_t a = (k + 1) % 3, b = (k + 2) % 3;
+        const float right = look[a] * up[b] - look[b] * up[a];
+        STF(base, muzzle + 4 * k, eye[k] + ahead * look[k] + side * right - down * up[k]);
+      }
+      if (off_screen) std::memcpy(base + body, base + muzzle, 12);
+    }
+  }
+  __imp__sub_8216E1D0(ctx, base);
 }
 
 // Split screen. Solo missions keep the multiplayer screen layout (0x8272B424,

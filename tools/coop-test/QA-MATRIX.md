@@ -443,9 +443,25 @@ eight matches side by side, about 60 pictures a second in all of them). No crash
 Test traps: --ge_coop_test_god only refilled the health, one big explosion still killed the Bond (it now caps the hit); two
 copies started in the same instant can crash at once (two of eight on 04:13: probably the same name, a clock tick, for their guest memory).
 
-Seen, small, open: a
-bullet's tracer hung in the host's Depot scene once in six; Frigate's hostage 53 stood 408 higher on the host once; two
+Seen, small, open: (a bullet's tracer hanging in the host's Depot scene was the fault of section 16, fixed);
+Frigate's hostage 53 stood 408 higher on the host once; two
 dropped weapons only on the host once (Bunker 1).
+
+## 16. A teammate's shots on your screen (2026-12-24, j: "I also saw the watch laser stay there")
+
+Two faults, both only in what a PC shows of another PC's Bond (`tracers.py [host|guest]`, Train, two copies):
+
+- The tracer of a teammate's last shot stayed on screen for good, with every gun (seen before in a Depot scene, section 15); the watch laser is the one that catches the
+  eye. The prop tick ages the tracers on a Bond's body only with more than one player (0x820CF730, a rule site that answered
+  1). FIXED. The watch laser's lasts one picture and arrives just before that tick, so with that alone it was never drawn
+  (0.2 ms): a teammate's now gets its one picture (16 ms a shot, as on the shooter's own PC).
+- A teammate in the mission's costume (the host, unless he picks a character) fired without tracer, bullet marks or sparks on
+  the other PCs. His hands stay locked there (his body lives in the gun's buffer), so his muzzle stayed 0, 0, 0 and the
+  match dropped the shot (sub_8216E1D0). FIXED: worked out from his eyes, within about 5 units of the muzzle on his own PC.
+
+Tested with two copies: tracers.py both ways at 60 and at Frame Rate 120 (gone after the last shot, every shot that was fired seen on
+the other PC), pictures of both beams, Train, Facility and Dam to their ends (all objectives on both, no crash), versus.py (a normal
+match: no co-op code). Not on Linux.
 
 ## 7. Regression
 
