@@ -8,7 +8,7 @@ Virtual LANs that work: **Radmin VPN**, **ZeroTier** and **Hamachi**. Tailscale 
 
 1. Every player runs the same version of the game, joins the same network (for a virtual LAN, the same Radmin VPN, ZeroTier or Hamachi network) and can ping the others.
 2. Let the game through the firewall:
-   - **Windows:** tick **Allow LAN play through Windows Firewall** in setup (hold **Shift** while starting the game to open it) and click **Play**. Windows asks for permission once. Or, when Windows Firewall asks, allow GoldenEye 007 on **both Private and Public** networks (virtual LANs usually count as public). If you missed it, open *Windows Security → Firewall & network protection → Allow an app through firewall* and tick both for every GoldenEye 007 entry.
+   - **Windows:** tick **Allow LAN play through Windows Firewall** in setup (hold **Shift** while starting the game to open it) and click **Play**. Windows asks for permission once. Or, when Windows Firewall asks, allow GoldenEye 007 on **both Private and Public** networks (virtual LANs usually count as public). If you missed it, open *Windows Security → Firewall & network protection → Allow an app through firewall* and tick both for every GoldenEye 007 entry. If you ticked the setup option in a version before 0.9.9, open setup, tick it again and click **Play**: the new rule also opens the port co-op missions use.
    - **Linux:** if a firewall is running, allow UDP ports 31000 and 31001 (and 41007 for co-op missions). Linux keeps ports below 1024 from normal programs, so the game uses these there instead of 1000 and 1001. Matches between Linux and Windows need 0.9.9 or later on every PC.
 3. The host chooses **Multiplayer → LAN or Virtual LAN → Create Match**. The others choose **Join Match** (the list keeps refreshing).
 4. In the lobby, the host points the crosshair at **START** and presses A (E on the keyboard).
@@ -20,13 +20,13 @@ Two to four players can play the solo missions together, each on their own PC wi
 1. The host creates a match as above and selects **Co-op Missions: Off** on the match settings page to turn it on.
 2. The host picks the mission, difficulty, respawns (unlimited, none, or a number per player) and whether pickups are shared or separate, then starts the match from the lobby.
 
-Co-op is off unless the host turns it on. It is new and has had little play by hand, so please report what goes wrong, with the log from each PC. There is no split-screen co-op.
+Co-op is off unless the host turns it on. It is new, and so far it has mostly been tested by script, so please report what goes wrong, with the log from each PC. There is no split-screen co-op.
 
 ## Still can't see the match?
 
 - The game uses UDP ports 1000 and 1001 (31000 and 31001 on Linux), and 41007 for co-op missions, so any other firewall or antivirus software must allow them too.
 - **Help & Options → Online Settings** shows **This PC's Address**. On Automatic, the game picks a Radmin VPN or Hamachi network itself. For other virtual LANs, or if it shows the wrong network, set **LAN Address** to your virtual LAN. The game restarts when you leave the page.
-- Playing on a home network while Radmin VPN or Hamachi is connected? From 0.9.9 the players find an address that works by themselves. If a match still can't be joined, disconnect the virtual LAN, or set **LAN Address** to the home network on that PC.
+- Playing on a home network while Radmin VPN or Hamachi is connected? When every PC has 0.9.9 or later, the players find an address that works by themselves. If a match still can't be joined, disconnect the virtual LAN, or set **LAN Address** to the home network on that PC.
 
 ## Reporting a LAN problem
 

@@ -619,14 +619,15 @@ index cf0e3d19..3a13fe9c 100644
    std::vector<ControllerState> controllers_;
 diff --git a/include/rex/kernel/xam/ge_online_control.h b/include/rex/kernel/xam/ge_online_control.h
 new file mode 100644
-index 00000000..35ece0e8
+index 00000000..6cc712de
 --- /dev/null
 +++ b/include/rex/kernel/xam/ge_online_control.h
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,38 @@
 +// GoldenEye recomp - controls for the online multiplayer client (ge_online.cpp).
 +#pragma once
 +
 +#include <cstdint>
++#include <vector>
 +
 +namespace rex::kernel::xam {
 +
@@ -654,6 +655,10 @@ index 00000000..35ece0e8
 +// is, as the game stores it. A PC with several networks announces them all; the
 +// one its packets come from is taken.
 +uint32_t GeLanReachableAddress(const uint8_t* xnaddr);
++
++// The IPv4 addresses (host byte order) of the other PCs in this copy's match:
++// those whose game packets arrived in the last seconds.
++std::vector<uint32_t> GeLanPlayingPeers();
 +
 +}  // namespace rex::kernel::xam
 diff --git a/include/rex/rex_app.h b/include/rex/rex_app.h
@@ -6955,10 +6960,10 @@ index 2b222da5..a8ef2f3d 100644
      }
 diff --git a/src/kernel/xam/ge_lan.cpp b/src/kernel/xam/ge_lan.cpp
 new file mode 100644
-index 00000000..94edf068
+index 00000000..477d5e7f
 --- /dev/null
 +++ b/src/kernel/xam/ge_lan.cpp
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,622 @@
 +#if defined(_WIN32)
 +#include <winsock2.h>
 +#include <ws2tcpip.h>
@@ -7360,16 +7365,19 @@ index 00000000..94edf068
 +struct Heard {
 +  uint32_t address;
 +  std::chrono::steady_clock::time_point last;
++  std::chrono::steady_clock::time_point last_play{};  // from the play port, not a search
 +};
++constexpr uint16_t kPlayPort = 1000;
 +std::mutex g_heard_mutex;
 +std::vector<Heard> g_heard;
 +
-+void NoteHeard(uint32_t address) {
++void NoteHeard(uint32_t address, bool play) {
 +  std::lock_guard<std::mutex> lock(g_heard_mutex);
 +  const auto now = std::chrono::steady_clock::now();
 +  for (Heard& h : g_heard) {
 +    if (h.address == address) {
 +      h.last = now;
++      if (play) h.last_play = now;
 +      return;
 +    }
 +  }
@@ -7378,6 +7386,7 @@ index 00000000..94edf068
 +                                   [](const Heard& a, const Heard& b) { return a.last < b.last; }));
 +  }
 +  g_heard.push_back({address, now});
++  if (play) g_heard.back().last_play = now;
 +}
 +
 +bool HeardWithin(uint32_t address, std::chrono::seconds age) {
@@ -7500,8 +7509,20 @@ index 00000000..94edf068
 +  return address;
 +}
 +
++std::vector<uint32_t> PlayingPeers() {
++  std::vector<uint32_t> out;
++  std::lock_guard<std::mutex> lock(g_heard_mutex);
++  const auto now = std::chrono::steady_clock::now();
++  for (const Heard& h : g_heard) {
++    if (h.last_play.time_since_epoch().count() != 0 && now - h.last_play <= std::chrono::seconds(10)) {
++      out.push_back(h.address);
++    }
++  }
++  return out;
++}
++
 +uint16_t NoteSender(uint32_t host_order, uint16_t port) {
-+  NoteHeard(host_order);
++  NoteHeard(host_order, port == kPlayPort || port == kPlayPort + kHighPorts);
 +  const bool high = port > kHighPorts && port < kHighPorts + 1024;
 +  if (!high && !IsLowPort(port) && !(port >= kFirstMarkPort && port <= kLastMarkPort)) return port;
 +  {
@@ -7559,6 +7580,7 @@ index 00000000..94edf068
 +namespace rex::kernel::xam {
 +uint32_t GeLanAddressInUse() { return lan::AddressInUse(); }
 +uint32_t GeLanBindAddress() { return lan::BindAddress(); }
++std::vector<uint32_t> GeLanPlayingPeers() { return lan::PlayingPeers(); }
 +uint32_t GeLanReachableAddress(const uint8_t* xnaddr) {
 +  const uint32_t ina = uint32_t(xnaddr[0]) << 24 | uint32_t(xnaddr[1]) << 16 | uint32_t(xnaddr[2]) << 8 | xnaddr[3];
 +  return lan::ReachableAddress(ina, xnaddr + 16);  // ina, inaOnline, wPortOnline, abEnet, abOnline
@@ -7566,10 +7588,10 @@ index 00000000..94edf068
 +}  // namespace rex::kernel::xam
 diff --git a/src/kernel/xam/ge_lan.h b/src/kernel/xam/ge_lan.h
 new file mode 100644
-index 00000000..54e8784e
+index 00000000..d674f4c1
 --- /dev/null
 +++ b/src/kernel/xam/ge_lan.h
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,86 @@
 +#pragma once
 +// LAN / virtual-LAN play without the online relay (System Link on the 360).
 +//
@@ -7645,6 +7667,10 @@ index 00000000..54e8784e
 +void WriteOtherAddresses(uint8_t* ab_online);
 +// The address to use for a copy that announced `announced` and ab_online.
 +uint32_t ReachableAddress(uint32_t announced, const uint8_t* ab_online);
++
++// The other PCs whose packets from System Link's play port (1000) came in the last
++// seconds: the players of this match.
++std::vector<uint32_t> PlayingPeers();
 +
 +// Lets the game's socket send broadcasts even if the title never asked.
 +void AllowBroadcast(uint64_t native_socket);

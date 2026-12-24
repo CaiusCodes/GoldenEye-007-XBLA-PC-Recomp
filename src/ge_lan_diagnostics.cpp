@@ -20,6 +20,8 @@
 
 #include <rex/logging.h>
 
+#include "ge_fw_ports.h"
+
 namespace ge {
 namespace {
 
@@ -168,6 +170,7 @@ void LogFirewall() {
   IEnumVARIANT* enumerator = nullptr;
   int matched = 0;
   long allowed = 0, blocked = 0;  // inbound UDP profiles
+  long allowed_coop = 0;          // of the allowed ones, those with the co-op port
   if (SUCCEEDED(policy->get_Rules(&rules)) && rules &&
       SUCCEEDED(rules->get__NewEnum(&enum_unknown)) && enum_unknown &&
       SUCCEEDED(enum_unknown->QueryInterface(__uuidof(IEnumVARIANT),
@@ -196,17 +199,24 @@ void LogFirewall() {
             rule->get_Enabled(&on);
             rule->get_Protocol(&protocol);
             rule->get_Profiles(&profiles);
+            std::wstring ports;
+            if (BSTR text = nullptr; SUCCEEDED(rule->get_LocalPorts(&text)) && text) {
+              ports.assign(text, SysStringLen(text));
+              SysFreeString(text);
+            }
             const bool inbound = direction == NET_FW_RULE_DIR_IN;
             const bool udp = protocol == NET_FW_IP_PROTOCOL_UDP || protocol == NET_FW_IP_PROTOCOL_ANY;
-            REXLOG_INFO("[lan-check] firewall rule '{}': {} {} {} on {}{}", Utf8(name),
+            REXLOG_INFO("[lan-check] firewall rule '{}': {} {}{} {} on {}{}", Utf8(name),
                         inbound ? "inbound" : "outbound",
                         protocol == NET_FW_IP_PROTOCOL_UDP   ? "UDP"
                         : protocol == NET_FW_IP_PROTOCOL_TCP ? "TCP"
                                                              : "any protocol",
+                        ports.empty() || ports == L"*" ? "" : " " + Utf8(ports.c_str()),
                         action == NET_FW_ACTION_ALLOW ? "allowed" : "BLOCKED",
                         ProfileNames(profiles), on ? "" : " (rule switched off)");
             if (inbound && udp && on) {
               (action == NET_FW_ACTION_ALLOW ? allowed : blocked) |= profiles;
+              if (action == NET_FW_ACTION_ALLOW && FwPortsCoverLan(ports)) allowed_coop |= profiles;
             }
             if (name) SysFreeString(name);
             ++matched;
@@ -235,6 +245,10 @@ void LogFirewall() {
     REXLOG_WARN("[lan-check] Windows Firewall has no allow rule for this exe on {} networks: "
                 "other PCs may not reach this one",
                 ProfileNames(current & ~allowed));
+  } else if ((allowed_coop & current) != current) {
+    REXLOG_WARN("[lan-check] Windows Firewall allows matches for this exe on the networks in use, but "
+                "not UDP 41007, which a co-op mission's host needs. Open setup (hold Shift while "
+                "starting the game), tick Allow LAN play through Windows Firewall and click Play");
   } else {
     REXLOG_INFO("[lan-check] Windows Firewall allows incoming LAN packets for this exe on the "
                 "networks in use");

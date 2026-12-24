@@ -415,6 +415,12 @@ Two real machines (2026-12-24, twopc.py): a Windows PC and a Steam Deck on one h
   announces its other private addresses too (XNADDR abOnline), the others use the one its packets come from, and the co-op channel
   listens on every network. Tested with nothing set: Dam 1111 with the PC hosting and with the Deck hosting, a normal match
   between the two (four deaths, the same on both); with addresses set: Dam 1111 and a normal match, two copies on one PC.
+- Bug 64: setup's "Allow LAN play through Windows Firewall" let in UDP 1000-1001 only. A host with that rule got no HELLO on 41007:
+  the match ran, but guards, shots and objectives were not shared. The rule now has 41007 too, an old rule counts as not there (the
+  tick is off; ticking it replaces the rule), and the host sends to each PC of the match first, so that the guest's packets come in as
+  answers. ge_coop_test_firewall drops packets from addresses this PC has not sent to: 2 (the host does not send first) nobody joins,
+  1 the guest joins after 0.6 s. The port text was tried on a rule object that was not added to the firewall. NOT tested: a real rule
+  made by setup, and Windows Firewall itself letting the answers in.
   Not tested: two PCs that both have Radmin, three machines, the host leaving a match with nothing set. Both copies need this version.
 Test traps: --ge_coop_test_god only refilled the health, one big explosion still killed the Bond (it now caps the hit); two
 copies started in the same instant can crash at once (two of eight on 04:13: probably the same name, a clock tick, for their guest memory).

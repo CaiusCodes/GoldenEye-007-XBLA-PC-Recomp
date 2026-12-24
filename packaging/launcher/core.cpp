@@ -16,6 +16,7 @@
 #include <random>
 #include <set>
 
+#include "../../src/ge_fw_ports.h"
 #include "resource.h"
 #include "stfs.h"
 
@@ -1146,8 +1147,10 @@ std::wstring ApplyExtras(const Paths& p, const Extras& want, const Extras& was, 
 
 // ============================================================ firewall ==
 // "Allow LAN play": an inbound Windows Firewall rule for resources\runtime\GoldenEye 007.exe,
-// UDP ports 1000-1001 (System Link: game data and the match search), on Private and Public
-// networks. Changing firewall rules needs administrator rights, so the launcher runs
+// UDP ports 1000-1001 (System Link: game data and the match search) and 41007 (co-op
+// missions, on the host), on Private and Public networks. Before 0.9.9 it had 1000-1001
+// only: such a rule counts as not there, so the tick is off and ticking it replaces it.
+// Changing firewall rules needs administrator rights, so the launcher runs
 // itself elevated with --firewall on|off (one Windows permission prompt) and waits.
 // Reading the rules needs no rights.
 namespace {
@@ -1250,7 +1253,7 @@ bool FirewallAllowsLan(const Paths& p) {
   ForEachFwRule(policy, [&](INetFwRule*, const FwRule& r) {
     if (BlocksLan(p, r)) blocked = true;
     if (_wcsicmp(r.name.c_str(), name.c_str()) == 0 && r.inbound && r.allow && r.enabled &&
-        (r.profiles & kFwProfiles) == kFwProfiles && ForGameExe(p, r))
+        (r.profiles & kFwProfiles) == kFwProfiles && ForGameExe(p, r) && ge::FwPortsCoverLan(r.ports))
       ours = true;
   });
   ReleaseCom(policy);
@@ -1292,7 +1295,7 @@ int RunFirewallHelper(const Paths& p, bool allow) {
       BSTR bname = SysAllocString(name.c_str());
       BSTR desc = SysAllocString(L"Lets other PCs on your network join GoldenEye 007 System Link matches.");
       BSTR app = SysAllocString(p.game_exe.c_str());
-      BSTR ports = SysAllocString(L"1000-1001");
+      BSTR ports = SysAllocString(ge::kLanPortsRule);
       BSTR group = SysAllocString(kFwGroup);
       ok = SUCCEEDED(rule->put_Name(bname)) && SUCCEEDED(rule->put_Description(desc)) &&
            SUCCEEDED(rule->put_ApplicationName(app)) && SUCCEEDED(rule->put_Protocol(NET_FW_IP_PROTOCOL_UDP)) &&
@@ -1303,7 +1306,7 @@ int RunFirewallHelper(const Paths& p, bool allow) {
       for (BSTR b : {bname, desc, app, ports, group}) SysFreeString(b);
     }
     ReleaseCom(rule);
-    Log(ok ? L"Firewall helper: added '" + name + L"' (inbound UDP 1000-1001, Private and Public)"
+    Log(ok ? L"Firewall helper: added '" + name + L"' (inbound UDP " + ge::kLanPortsRule + L", Private and Public)"
            : std::wstring(L"Firewall helper: FAILED to add the rule"));
   }
   ReleaseCom(rules);

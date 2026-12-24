@@ -97,6 +97,10 @@ REXCVAR_DEFINE_INT32(ge_coop_test_text, -1, "Debug",
                      "on every PC");
 REXCVAR_DEFINE_BOOL(ge_coop_test_spawn_at_bond, false, "Debug",
                     "Co-op online, tests only: ge_coop_test_spawn makes its copies beside the host's Bond");
+REXCVAR_DEFINE_INT32(ge_coop_test_firewall, 0, "Debug",
+                     "Co-op online, tests only: 1 drops packets from addresses this PC has not sent to, as a firewall "
+                     "that has no rule for the co-op port does; 2 the same, and the host does not send first")
+    .range(0, 2);
 REXCVAR_DEFINE_BOOL(ge_coop_test_god, false, "Debug",
                     "Co-op online, tests only: keep this PC's Bond at full health (an idle test Bond is not killed)");
 
@@ -524,6 +528,7 @@ struct State {
   uint32_t tank_out = 0;
   int tank_out_left = 0;
   uint32_t tanks_sent = 0, tanks_applied = 0;
+  std::set<uint64_t> sent_to;  // ge_coop_test_firewall
 };
 State g;
 
@@ -565,8 +570,11 @@ bool Open() {
   return true;
 }
 
+uint64_t AddressKey(const sockaddr_in& a) { return uint64_t(a.sin_addr.s_addr) << 16 | a.sin_port; }
+
 void SendTo(const sockaddr_in& to, const void* data, size_t size) {
   ++g.sent;
+  if (REXCVAR_GET(ge_coop_test_firewall) != 0) g.sent_to.insert(AddressKey(to));
   double delay = 0;
   if (!ImpairPacket(delay)) return;  // a test network lost it
   if (delay > 0) {
@@ -655,6 +663,7 @@ void Receive(uint8_t* base) {
 #endif
     const int n = recvfrom(g.sock, reinterpret_cast<char*>(buf.data()), int(buf.size()), 0,
                            reinterpret_cast<sockaddr*>(&from), &len);
+    if (n >= 0 && REXCVAR_GET(ge_coop_test_firewall) != 0 && g.sent_to.count(AddressKey(from)) == 0) continue;
     if (n < int(sizeof(Header))) {
 #ifdef _WIN32
       if (n < 0 && WSAGetLastError() != WSAEWOULDBLOCK && ++errors < 2000) continue;
@@ -2733,6 +2742,22 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
     to.sin_addr.s_addr = htonl(g.host_ip);
     const Header h = MakeHeader(base, kHello, uint16_t(LocalPlayerIndex(base)));
     SendTo(to, &h, sizeof(h));
+  }
+  // The host sends to each PC of the match first (four bytes the guest ignores)
+  // until it has joined: a firewall that has no rule for this port lets in the
+  // guest's HELLO only as the answer to something this PC sent. Setup's rule
+  // had only the game's own ports before 0.9.9.
+  if (g.host && frame % 30 == 0 && REXCVAR_GET(ge_coop_test_firewall) != 2) {
+    for (uint32_t ip : rex::kernel::xam::GeLanPlayingPeers()) {
+      sockaddr_in to{};
+      to.sin_family = AF_INET;
+      to.sin_port = htons(uint16_t(REXCVAR_GET(ge_coop_net_port)));
+      to.sin_addr.s_addr = htonl(ip);
+      const bool joined = std::any_of(g.clients.begin(), g.clients.end(), [&](const auto& c) {
+        return c.second.sin_addr.s_addr == to.sin_addr.s_addr;
+      });
+      if (!joined) SendTo(to, kMagic, sizeof(kMagic));
+    }
   }
   if (frame % 600 == 0)
     REXKRNL_INFO("GECOOP net: {} sent, {} received, {} clients, {} guards from host (frame {}), {} hits applied, "

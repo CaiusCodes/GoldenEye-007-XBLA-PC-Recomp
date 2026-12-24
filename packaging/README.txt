@@ -172,9 +172,9 @@ Still no matches?
     other virtual LANs, or if it shows the wrong network, set LAN Address
     to your virtual LAN (the game restarts when you leave the page).
     Playing on a home network while Radmin VPN or Hamachi is connected?
-    The players find an address that works by themselves; if a match still
-    can't be joined, disconnect it, or set LAN Address to the home network
-    on that PC.
+    When every PC has 0.9.9 or later, the players find an address that works
+    by themselves; if a match still can't be joined, disconnect it, or set
+    LAN Address to the home network on that PC.
   - The game talks over UDP ports 1000 and 1001 (31000 and 31001 on Linux),
     and 41007 for co-op missions. Other firewall or
     antivirus programs must allow those too.
