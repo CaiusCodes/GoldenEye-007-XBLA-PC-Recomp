@@ -4,9 +4,9 @@
 
 <img src="docs/screenshots/main-menu.jpg" alt="GoldenEye 007 main menu" width="100%">
 
-A Windows and Linux PC port of **GoldenEye 007**, based on the unreleased Xbox 360 remaster.
+Play the unreleased Xbox 360 remaster of **GoldenEye 007** on Windows and Linux.
 
-Widescreen and ultrawide, up to 4K, **60 FPS**, classic and enhanced graphics with keyboard and mouse controls.
+Widescreen and ultrawide, up to 4K, keyboard and mouse, LAN multiplayer and **online co-op**.
 
 ### [Download&nbsp;for&nbsp;Windows](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Windows-x64.zip) &nbsp;·&nbsp; [Download&nbsp;for&nbsp;Linux](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Linux-x64.tar.gz)
 
@@ -20,42 +20,38 @@ Free and open-source.
 
 </div>
 
+## New in 0.9.9
+
+- **Co-op missions (Experimental):** play the solo missions with up to four players, each on their own screen
+- **Sound options:** Surround, Stereo or Mono, bass in stereo, and mute when you switch to another window
+- **LAN play on Linux:** Linux and Steam Deck players can join matches with each other and with Windows PCs
+- **Easier LAN matches:** the game finds the right network by itself, even with a virtual LAN such as Radmin VPN running
+- **Smoother picture:** steadier timing at 60 FPS, and objects no longer shake at higher frame rates
+- **Level fixes:** Cradle's helicopter, Jungle's plants, Aztec's shuttle, Train's purple walls, Egyptian's palm trees, and clouds that match the N64
+
+[Everything that changed](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest)
+
 ## Features
 
-### Graphics & Performance
+**Graphics**
+- Switch between the original N64 look and the remaster at any time
+- Widescreen and ultrawide (16:9, 21:9 and 32:9) as well as 4:3, up to 4K
+- Sharper picture options: higher render resolution, anti-aliasing, texture filtering and colour adjustments
+- 60 FPS, with optional higher frame rates up to 240 or Unlimited (Experimental)
 
-- **Native renderer:** Plume on DirectX 12 (Vulkan on Linux), with fallbacks to Vulkan and the classic renderer.
-- **Classic and enhanced graphics:** switch between the original N64 look and the remaster at any time with F or RB
-- **Widescreen and ultrawide support:** 4:3, 16:9, 21:9 or 32:9, filling the whole width of super-ultrawide screens such as 5120x1440
-- **Render scaling:** 1x, 1.5x, 2x or 3x the original 720p, up to 4K, with AMD FSR upscaling
-- **Image quality:** 2x or 4x MSAA, FXAA and up to 16x anisotropic filtering
-- **Display options:** fullscreen or windowed, V-Sync and FPS counter
-- **Experimental high frame rates:** 90 to 240 FPS or Unlimited with frame smoothing (Help & Options → Video Settings → Frame Rate); the game itself still runs at 60
-- **Visual options:** colour adjustments, vignette and scanlines; camera bob, weapon sway and a centre crosshair
+**Controls**
+- Keyboard and mouse with your own key bindings and sensitivity
+- Xbox controllers and the Steam Deck, with an optional modern feel for the right stick
+- Turn off vibration, camera bob or weapon sway, or add a crosshair
 
-### Controls & Quality of Life
+**Multiplayer**
+- Co-op missions for two to four players (Experimental)
+- LAN matches at home, or over the internet with Radmin VPN, ZeroTier or Hamachi
 
-- **Keyboard and mouse:** rebindable keys, adjustable sensitivity and mouse control
-- **Controller support:** Xbox controllers and the Steam Deck with the original console controls
-- **Modern Stick Look:** an optional linear right-stick camera with adjustable speed, response curve and deadzones
-- **Vibration and volume:** turn controller rumble off for every controller (Help & Options → Gamepad Settings → Vibration), and set music and sound effects volume on their own Audio Settings page
-- **Sound options:** Surround, Stereo or Mono speakers, bass in stereo, and mute when the window is not in focus (Help & Options → Audio Settings)
-- **100% completion:** optional in setup, unlocks every mission, difficulty, 007 mode and all cheats
-- **Portable installation:** saves and settings stay in the game folder, or in a folder of your choice on Windows
-
-### Multiplayer
-
-- **LAN and virtual LAN:** matches are found automatically, at home or through Radmin VPN, ZeroTier or Hamachi
-- **Co-op missions (Experimental):** play the solo missions with up to four players over LAN or a virtual LAN, each on their own screen
-- **Synchronised music:** every player now hears the same track
-- **Match options:** Handicaps Allowed and No Radar restored
-
-### Fixes
-
-- **Missions and levels:** progression fixes including Cradle and Runway, restored geometry and effects, and graphics fixes in levels such as Aztec, Bunker 1, Control, Cradle, Egyptian, Jungle and Train
-- **Characters and weapons:** improved NPC behaviour, guard bodies, bullet holes and weapon effects
-- **Multiplayer:** collision fixes in Bunker and Frigate and corrected shotgun damage and character selection
-- **Audio and menus:** music, sound effect and menu fixes
+**And more**
+- Fixes for missions, levels, characters, weapons and sound that were unfinished in the original
+- Optional 100% completion: every mission, difficulty and cheat unlocked
+- Everything stays in one folder, and updates install from the game's menu
 
 ## Screenshots
 
@@ -70,30 +66,32 @@ Free and open-source.
   </tr>
 </table>
 
-## Download & Installation
+## How to Install
 
-1. Download the latest release for [Windows](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Windows-x64.zip) or [Linux](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Linux-x64.tar.gz) ([release notes](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest)) and extract the **GoldenEye 007** folder anywhere you can write to (not Program Files).
-2. Run `GoldenEye 007.exe` on Windows or `GoldenEye 007.sh` on Linux.
-3. Select your Xbox 360 GoldenEye 007 package (the file named `30BA9271...`), or the folder you extracted it to. A package placed in the GoldenEye 007 folder is found automatically.
-4. Choose your options and click **Play**.
+1. Download the game for [Windows](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Windows-x64.zip) or [Linux](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest/download/GoldenEye-007-Linux-x64.tar.gz) and extract the **GoldenEye 007** folder anywhere except Program Files.
+2. Open `GoldenEye 007.exe` on Windows or `GoldenEye 007.sh` on Linux.
+3. Choose your Xbox 360 GoldenEye 007 package (the file named `30BA9271...`), or the folder you extracted it to.
+4. Pick your options and click **Play**.
 
-The first launch imports the game from your package and only happens once. Setup can also import an older install with a separate Setup and `Game` folder.
+You only do this once. After that, the game starts straight away.
 
-**To reopen setup:** choose **Help & Options → Other Settings → Run Setup Again**. You can also hold **Shift** while launching `GoldenEye 007.exe` on Windows, or run `./"GoldenEye 007.sh" --setup` from a terminal on Linux.
+Windows may warn you the first time because the program isn't signed. Choose **More info**, then **Run anyway**.
 
-Playing on a Steam Deck? See [Steam Deck setup](docs/steam-deck.md).
+**To change your setup later:** choose **Help & Options → Other Settings → Run Setup Again** in the game.
 
-Using [RecompLauncher](https://github.com/elripalda/RecompLauncher)? Its Easy Setup takes the same package file (it has no file type, so it isn't an .iso) or the folder you extracted it to, and RecompLauncher keeps the game up to date for you.
+**Steam Deck:** see [Steam Deck setup](docs/steam-deck.md).
 
-### System Requirements
+**RecompLauncher:** you can also install and update the game with [RecompLauncher](https://github.com/elripalda/RecompLauncher), using the same package file.
 
-- **Windows:** Windows 10 or 11 (64-bit), a CPU with SSE4.2 and a DirectX 12 or Vulkan graphics card. Integrated graphics such as Intel HD 620 work
-- **Linux:** 64-bit (x86-64) with a Vulkan driver and glibc 2.38 or newer
-- Your own Xbox 360 **GoldenEye 007** XBLA package (Title ID `584108A9`). Only the supported build is accepted; setup checks it
+### What You Need
+
+- Your own Xbox 360 **GoldenEye 007** XBLA package (Title ID `584108A9`). Setup checks that it's the supported version
+- **Windows:** Windows 10 or 11 (64-bit) and a graphics card with DirectX 12 or Vulkan. Integrated graphics such as Intel HD 620 work
+- **Linux:** a 64-bit system with a Vulkan driver and glibc 2.38 or newer
 
 ## Controls
 
-PC settings are in **Help & Options** on the main menu, using the keyboard, mouse or a controller. Rebind keys under **Help & Options → Keyboard & Mouse**; controllers use the original console controls.
+Xbox controllers use the original console controls. You can change keys and other PC settings in **Help & Options** on the main menu.
 
 <details>
 <summary><b>Default keyboard and mouse controls</b></summary>
@@ -118,49 +116,50 @@ PC settings are in **Help & Options** on the main menu, using the keyboard, mous
 
 </details>
 
-## Multiplayer
+## Playing Together
 
-Play LAN matches on your home network, or online through a virtual LAN such as Radmin VPN, ZeroTier or Hamachi. Matches are found automatically, so there's no IP address to enter and no port forwarding. See [Multiplayer setup](docs/multiplayer.md) for the steps, co-op missions and firewall help.
+Play on your home network, or over the internet with a free virtual LAN such as Radmin VPN, ZeroTier or Hamachi. There's no IP address to type in and no port forwarding. Everyone needs the same version of the game.
 
-## Updates
+1. One player chooses **Multiplayer → LAN or Virtual LAN → Create Match**.
+2. The others choose **Join Match**.
+3. **For co-op,** the host selects **Co-op (Experimental)** on the match settings page and picks a mission.
 
-**Help & Options → Check for Updates** installs a new version in a click, on Windows and on Linux (Linux needs Python 3 for this; from a terminal, `./"GoldenEye 007.sh" --update` does the same). You can also extract the new download over your GoldenEye 007 folder. Either way your imported game, saves and settings are kept. If you play through RecompLauncher, update there instead: the in-game check is turned off under it.
+Co-op is new, so expect some rough edges, and please tell us what goes wrong. If you can't see each other's match, [Multiplayer setup](docs/multiplayer.md) has the steps and firewall help.
 
-## Known Limitations
+## Updating
 
-- Linux is experimental and mostly tested on the Steam Deck.
-- The game runs at 60 FPS, its original speed. Frame Rate above 60 (Experimental, new renderer only) draws smoothed pictures in between; it is off in split-screen.
-- Some issues from the original unfinished build may remain.
-- Windows SmartScreen may warn about the unsigned executable.
+Choose **Help & Options → Check for Updates** in the game. On Linux this needs Python 3. You can also extract the new download over your GoldenEye 007 folder. Your saves and settings are kept either way.
 
-## Reporting Issues
+If you installed with RecompLauncher, update there instead.
 
-[Open a GitHub Issue](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/issues), describe what happened and attach the newest log from the GoldenEye 007 folder:
+## Good to Know
 
-- **Windows:** `resources\runtime\logs`
-- **Linux:** `resources/runtime/logs` (please mention your distribution and graphics card)
+- Co-op and frame rates above 60 are experimental. Neither works in split-screen.
+- Linux is experimental too, and is mostly tested on the Steam Deck.
+- The original game was never finished, so some of its own bugs may remain.
 
-Stuttering, graphics problems or LAN trouble? See [Troubleshooting](docs/troubleshooting.md).
+## Need Help?
 
-## Building from Source
+Try [Troubleshooting](docs/troubleshooting.md) first. If that doesn't fix it, [report the problem](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/issues): say what happened and attach the newest log file from `resources\runtime\logs` in your GoldenEye 007 folder. On Linux, please mention your distribution and graphics card.
 
-**Windows:** you'll need Visual Studio 2022 or newer with the C++ workload, LLVM/Clang, CMake, Ninja, Python 3 and your own package. Build with the `win-amd64-release` preset, then run `Make Release.bat` for the release ZIP.
+## Credits
 
-**Linux:** you'll need clang 20 or newer, CMake, Ninja, Python 3, `patchelf` and a Vulkan driver. Build with the `linux-amd64-release` preset, then run `tools/make_linux_release.sh` for the release archive.
+- [GoldenEye Recomp](https://github.com/SunJaycy/GoldenEye-Recomp) by SunJaycy: the original recompilation
+- [GoldenEye Recomp Watch Music Fix](https://github.com/mrfox-1/GoldenEye-Recomp-Watch-Music-Fix) by mrfox-1 and contributors: community fixes
+- BeanTools Community Edition: original XBLA fixes
+- [ReXGlue](https://github.com/rexglue/rexglue-sdk) by Tom Clay and contributors: the recompilation tools, including code derived from [Xenia](https://xenia.jp)
+- [Plume](https://github.com/zolaware/plume) and [XenosRecomp](https://github.com/hedge-dev/XenosRecomp): graphics
 
-**macOS (community build):** you'll need an Apple Silicon Mac with the Xcode Command Line Tools, CMake, Ninja, Python 3 and the Vulkan SDK. Build with the `mac-arm64-release` preset, then run `tools/make_macos_release.sh` to package your own build. There is no official macOS download.
+<details>
+<summary><b>For developers: building and licences</b></summary>
 
-Step-by-step instructions are in [docs/BUILDING.md](docs/BUILDING.md).
+<br>
 
-## Development & Credits
-
-- [GoldenEye Recomp](https://github.com/SunJaycy/GoldenEye-Recomp) by SunJaycy – Original ReXGlue recompilation.
-- [GoldenEye Recomp Watch Music Fix](https://github.com/mrfox-1/GoldenEye-Recomp-Watch-Music-Fix) by mrfox-1 and contributors – Community fixes.
-- BeanTools Community Edition – Original XBLA fixes.
-- [ReXGlue](https://github.com/rexglue/rexglue-sdk) by Tom Clay and contributors – Static recompilation framework, including code derived from [Xenia](https://xenia.jp).
-- [Plume](https://github.com/zolaware/plume) and [XenosRecomp](https://github.com/hedge-dev/XenosRecomp) – Native rendering and shader translation.
+Instructions for Windows, Linux and macOS are in [docs/BUILDING.md](docs/BUILDING.md). There is no official macOS download.
 
 The project's own game-port code is released under [The Unlicense](LICENSE), and the community fixes under the [MIT licence](LICENSE-community-fixes-MIT.txt). The launcher includes GPL-3.0 components derived from [Velocity](https://github.com/hetelek/Velocity), and third-party dependencies keep their own licences; see [packaging/licenses](packaging/licenses) and [packaging/licenses-native](packaging/licenses-native).
+
+</details>
 
 ---
 
