@@ -619,10 +619,10 @@ index cf0e3d19..3a13fe9c 100644
    std::vector<ControllerState> controllers_;
 diff --git a/include/rex/kernel/xam/ge_online_control.h b/include/rex/kernel/xam/ge_online_control.h
 new file mode 100644
-index 00000000..8af63307
+index 00000000..35ece0e8
 --- /dev/null
 +++ b/include/rex/kernel/xam/ge_online_control.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,33 @@
 +// GoldenEye recomp - controls for the online multiplayer client (ge_online.cpp).
 +#pragma once
 +
@@ -645,6 +645,15 @@ index 00000000..8af63307
 +// The IPv4 address (host byte order) this copy uses for LAN play: net_address,
 +// or the adapter picked automatically (a Radmin VPN / Hamachi one first).
 +uint32_t GeLanAddressInUse();
++
++// The address a socket of this copy's own should listen on: net_address when it
++// is set, otherwise 0 (every network of this PC).
++uint32_t GeLanBindAddress();
++
++// The IPv4 address (host byte order) to reach the copy whose 36-byte XNADDR this
++// is, as the game stores it. A PC with several networks announces them all; the
++// one its packets come from is taken.
++uint32_t GeLanReachableAddress(const uint8_t* xnaddr);
 +
 +}  // namespace rex::kernel::xam
 diff --git a/include/rex/rex_app.h b/include/rex/rex_app.h
@@ -6946,10 +6955,10 @@ index 2b222da5..a8ef2f3d 100644
      }
 diff --git a/src/kernel/xam/ge_lan.cpp b/src/kernel/xam/ge_lan.cpp
 new file mode 100644
-index 00000000..837ddf7f
+index 00000000..94edf068
 --- /dev/null
 +++ b/src/kernel/xam/ge_lan.cpp
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,605 @@
 +#if defined(_WIN32)
 +#include <winsock2.h>
 +#include <ws2tcpip.h>
@@ -6962,6 +6971,7 @@ index 00000000..837ddf7f
 +#include <atomic>
 +#include <cerrno>
 +#include <chrono>
++#include <iterator>
 +#include <mutex>
 +
 +#include <rex/cvar.h>
@@ -7344,7 +7354,154 @@ index 00000000..837ddf7f
 +
 +}  // namespace
 +
++namespace {
++
++// When a packet last came from each other PC (both receive calls pass NoteSender).
++struct Heard {
++  uint32_t address;
++  std::chrono::steady_clock::time_point last;
++};
++std::mutex g_heard_mutex;
++std::vector<Heard> g_heard;
++
++void NoteHeard(uint32_t address) {
++  std::lock_guard<std::mutex> lock(g_heard_mutex);
++  const auto now = std::chrono::steady_clock::now();
++  for (Heard& h : g_heard) {
++    if (h.address == address) {
++      h.last = now;
++      return;
++    }
++  }
++  if (g_heard.size() >= 64) {
++    g_heard.erase(std::min_element(g_heard.begin(), g_heard.end(),
++                                   [](const Heard& a, const Heard& b) { return a.last < b.last; }));
++  }
++  g_heard.push_back({address, now});
++}
++
++bool HeardWithin(uint32_t address, std::chrono::seconds age) {
++  std::lock_guard<std::mutex> lock(g_heard_mutex);
++  const auto now = std::chrono::steady_clock::now();
++  return std::any_of(g_heard.begin(), g_heard.end(),
++                     [&](const Heard& h) { return h.address == address && now - h.last <= age; });
++}
++
++// Home networks and virtual LANs (Radmin 26.x, Hamachi 25.x, Tailscale 100.64/10):
++// an address of the open internet is not passed on.
++bool IsPrivateAddress(uint32_t a) {
++  const uint32_t top = a >> 24;
++  return top == 10 || top == 25 || top == 26 || (a >> 16) == 0xC0A8 || (a >> 20) == 0xAC1 ||
++         (a >> 22) == (0x64400000u >> 22);
++}
++
++constexpr uint8_t kOtherAddressesTag[4] = {'G', 'E', 'A', '1'};
++constexpr size_t kMaxOtherAddresses = (kOtherAddressesSize - sizeof(kOtherAddressesTag)) / 4;
++
++std::vector<uint32_t> ReadOtherAddresses(const uint8_t* ab_online) {
++  std::vector<uint32_t> out;
++  if (!std::equal(std::begin(kOtherAddressesTag), std::end(kOtherAddressesTag), ab_online)) return out;
++  for (size_t i = 0; i < kMaxOtherAddresses; ++i) {
++    const uint8_t* p = ab_online + sizeof(kOtherAddressesTag) + 4 * i;
++    const uint32_t a = uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
++    if (IsPrivateAddress(a)) out.push_back(a);
++  }
++  return out;
++}
++
++struct Picked {
++  uint32_t announced;
++  std::vector<uint32_t> others;
++  uint32_t address;
++};
++std::mutex g_picked_mutex;
++std::vector<Picked> g_picked;
++
++}  // namespace
++
++void WriteOtherAddresses(uint8_t* ab_online) {
++  std::fill_n(ab_online, kOtherAddressesSize, uint8_t(0));
++  // A set LAN Address is the only one the game's sockets listen on.
++  if (ParseConfigured()) return;
++  const uint32_t mine = LocalAddress();
++  std::vector<uint32_t> others;
++  const auto add = [&](uint32_t a) {
++    if (a != 0 && a != mine && IsPrivateAddress(a) &&
++        std::find(others.begin(), others.end(), a) == others.end()) {
++      others.push_back(a);
++    }
++  };
++  add(DefaultRouteAddress());
++  // Networks that exist only inside this PC (VirtualBox, VMware, Hyper-V) give
++  // it the first address, x.x.x.1: those go last.
++  const auto adapters = EnumerateAdapters();
++  for (const auto& a : adapters) {
++    if ((a.address & 0xFF) != 1) add(a.address);
++  }
++  for (const auto& a : adapters) add(a.address);
++  if (others.empty()) return;
++  std::copy(std::begin(kOtherAddressesTag), std::end(kOtherAddressesTag), ab_online);
++  for (size_t i = 0; i < others.size() && i < kMaxOtherAddresses; ++i) {
++    uint8_t* p = ab_online + sizeof(kOtherAddressesTag) + 4 * i;
++    for (int k = 0; k < 4; ++k) p[k] = uint8_t(others[i] >> (24 - 8 * k));
++  }
++}
++
++uint32_t ReachableAddress(uint32_t announced, const uint8_t* ab_online) {
++  const std::vector<uint32_t> others = ReadOtherAddresses(ab_online);
++  if (others.empty() || LoopbackMode()) return announced;
++  if (announced == LocalAddress()) {
++    uint8_t mine[kOtherAddressesSize];
++    WriteOtherAddresses(mine);
++    if (std::equal(std::begin(mine), std::end(mine), ab_online)) return announced;  // this copy
++  }
++  // Every VirtualBox PC has the same 192.168.56.1, so another copy's address
++  // that is also one of this PC's never leads to it.
++  std::vector<uint32_t> candidates;
++  if (!IsOwnAddress(announced)) candidates.push_back(announced);
++  for (uint32_t a : others) {
++    if (!IsOwnAddress(a)) candidates.push_back(a);
++  }
++  if (candidates.empty()) return announced;
++
++  std::lock_guard<std::mutex> lock(g_picked_mutex);
++  const auto known = std::find_if(g_picked.begin(), g_picked.end(), [&](const Picked& p) {
++    return p.announced == announced && p.others == others;
++  });
++  // The game compares this with the address packets come from, so a choice
++  // stays while that address is heard.
++  constexpr std::chrono::seconds kRecent{15};
++  if (known != g_picked.end() && HeardWithin(known->address, kRecent)) return known->address;
++  const auto heard = [&](std::chrono::seconds age) -> uint32_t {
++    for (uint32_t a : candidates) {
++      if (HeardWithin(a, age)) return a;
++    }
++    return 0;
++  };
++  uint32_t address = heard(kRecent);
++  const bool from_packets = address != 0;
++  if (!address && known != g_picked.end()) return known->address;
++  if (!address) address = heard(std::chrono::hours(24));
++  if (!address) {
++    const auto on_net = std::find_if(candidates.begin(), candidates.end(), OnThisPcsNetworks);
++    address = on_net != candidates.end() ? *on_net : announced;
++  }
++  if (known != g_picked.end()) {
++    if (known->address == address) return address;
++    known->address = address;
++  } else {
++    if (g_picked.size() >= 64) g_picked.erase(g_picked.begin());
++    g_picked.push_back({announced, others, address});
++  }
++  std::string list;
++  for (uint32_t a : others) list += (list.empty() ? "" : ", ") + FormatAddress(a);
++  REXLOG_INFO("[lan] the PC announced as {} also has {}: using {} ({})", FormatAddress(announced), list,
++              FormatAddress(address), from_packets ? "its packets come from there" : "not heard lately");
++  return address;
++}
++
 +uint16_t NoteSender(uint32_t host_order, uint16_t port) {
++  NoteHeard(host_order);
 +  const bool high = port > kHighPorts && port < kHighPorts + 1024;
 +  if (!high && !IsLowPort(port) && !(port >= kFirstMarkPort && port <= kLastMarkPort)) return port;
 +  {
@@ -7401,13 +7558,18 @@ index 00000000..837ddf7f
 +
 +namespace rex::kernel::xam {
 +uint32_t GeLanAddressInUse() { return lan::AddressInUse(); }
++uint32_t GeLanBindAddress() { return lan::BindAddress(); }
++uint32_t GeLanReachableAddress(const uint8_t* xnaddr) {
++  const uint32_t ina = uint32_t(xnaddr[0]) << 24 | uint32_t(xnaddr[1]) << 16 | uint32_t(xnaddr[2]) << 8 | xnaddr[3];
++  return lan::ReachableAddress(ina, xnaddr + 16);  // ina, inaOnline, wPortOnline, abEnet, abOnline
++}
 +}  // namespace rex::kernel::xam
 diff --git a/src/kernel/xam/ge_lan.h b/src/kernel/xam/ge_lan.h
 new file mode 100644
-index 00000000..353a109b
+index 00000000..54e8784e
 --- /dev/null
 +++ b/src/kernel/xam/ge_lan.h
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,82 @@
 +#pragma once
 +// LAN / virtual-LAN play without the online relay (System Link on the 360).
 +//
@@ -7417,6 +7579,7 @@ index 00000000..353a109b
 +// deliver broadcasts where other copies can hear them, and keep socket byte
 +// order right. Addresses here are in host byte order.
 +
++#include <cstddef>
 +#include <cstdint>
 +#include <string>
 +#include <vector>
@@ -7471,6 +7634,17 @@ index 00000000..353a109b
 +uint16_t NoteSender(uint32_t host_order, uint16_t port);
 +// A packet to another copy: the port it listens on.
 +uint16_t PortFor(uint32_t host_order, uint16_t port);
++
++// The XNADDR a copy announces holds one address. A PC with a virtual LAN (Radmin
++// VPN) as well as a home network announces the virtual one, which a player on
++// the home network can't reach. So a copy also announces its other private
++// addresses, in the part of the XNADDR only LIVE uses (abOnline, 20 bytes: a tag
++// and up to four addresses), and a copy that wants to talk to it takes the one
++// its packets really come from.
++constexpr size_t kOtherAddressesSize = 20;
++void WriteOtherAddresses(uint8_t* ab_online);
++// The address to use for a copy that announced `announced` and ab_online.
++uint32_t ReachableAddress(uint32_t announced, const uint8_t* ab_online);
 +
 +// Lets the game's socket send broadcasts even if the title never asked.
 +void AllowBroadcast(uint64_t native_socket);
@@ -8068,7 +8242,7 @@ index 1fb1e16a..86c4353b 100644
      // This may have just been a size query.
      if (buffer_ptr) {
 diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
-index 58e36a4b..0839780e 100644
+index 58e36a4b..0c5d7fc4 100644
 --- a/src/kernel/xam/xam_net.cpp
 +++ b/src/kernel/xam/xam_net.cpp
 @@ -12,13 +12,20 @@
@@ -8444,7 +8618,7 @@ index 58e36a4b..0839780e 100644
    addr_ptr->wPortOnline = 0;
  
    // TODO(gibbed): A proper mac address.
-@@ -453,6 +739,9 @@ u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
+@@ -453,8 +739,12 @@ u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
    // "Mac address is a poor solution because you can't have multiple connections
    // from the same system"
    std::memset(addr_ptr->abEnet, 0xCC, 6);
@@ -8453,8 +8627,11 @@ index 58e36a4b..0839780e 100644
 +  addr_ptr->abEnet[5] = my_ip & 0xFF;
  
    std::memset(addr_ptr->abOnline, 0, 20);
++  if (!OnlineClient::Enabled()) lan::WriteOtherAddresses(addr_ptr->abOnline);
  
-@@ -473,28 +762,55 @@ u32 NetDll_XNetXnAddrToMachineId_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr, m
+   return XnAddrStatus::XNET_GET_XNADDR_STATIC;
+ }
+@@ -473,28 +763,57 @@ u32 NetDll_XNetXnAddrToMachineId_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr, m
  
  void NetDll_XNetInAddrToString_entry(u32 caller, u32 in_addr, mapped_string string_out,
                                       u32 string_size) {
@@ -8469,9 +8646,11 @@ index 58e36a4b..0839780e 100644
 +                                    mapped_u32 in_addr) {
 +  // Online: hand back the peer's virtual ip (carried in its XNADDR.ina) as the
 +  // IN_ADDR the game will sendto -- our WSASendTo relays virtual ips.
-+  // LAN uses the same mapping: the peer's real IPv4 is its IN_ADDR.
++  // LAN uses the same mapping: the peer's real IPv4 is its IN_ADDR (of several,
++  // the one this PC can reach).
 +  if (xn_addr && in_addr) {
 +    uint32_t vip_host = ntohl(xn_addr->ina.s_addr);  // ina is network order
++    if (!OnlineClient::Enabled()) vip_host = lan::ReachableAddress(vip_host, xn_addr->abOnline);
 +    *in_addr = vip_host;  // mapped_u32 stores big-endian => network-order vip
 +    return 0;
 +  }
@@ -8518,7 +8697,7 @@ index 58e36a4b..0839780e 100644
  
  // https://github.com/ILOVEPIE/Cxbx-Reloaded/blob/master/src/CxbxKrnl/EmuXOnline.h#L39
  struct XEthernetStatus {
-@@ -534,6 +850,8 @@ u32 NetDll_XNetDnsRelease_entry(u32 caller, ppc_ptr_t<XNDNS> dns) {
+@@ -534,6 +853,8 @@ u32 NetDll_XNetDnsRelease_entry(u32 caller, ppc_ptr_t<XNDNS> dns) {
  }
  
  u32 NetDll_XNetQosServiceLookup_entry(u32 caller, u32 flags, u32 event_handle, mapped_u32 pqos) {
@@ -8527,7 +8706,7 @@ index 58e36a4b..0839780e 100644
    // Set pqos as some games will try accessing it despite non-successful result
    if (pqos) {
      auto qos_guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(sizeof(XNQOS));
-@@ -559,7 +877,14 @@ u32 NetDll_XNetQosRelease_entry(u32 caller, ppc_ptr_t<XNQOS> qos) {
+@@ -559,7 +880,14 @@ u32 NetDll_XNetQosRelease_entry(u32 caller, ppc_ptr_t<XNQOS> qos) {
  
  u32 NetDll_XNetQosListen_entry(u32 caller, mapped_void id, mapped_void data, u32 data_size, u32 r7,
                                 u32 flags) {
@@ -8543,7 +8722,7 @@ index 58e36a4b..0839780e 100644
  }
  
  u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
-@@ -579,13 +904,13 @@ u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
+@@ -579,13 +907,13 @@ u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
  }
  
  u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
@@ -8559,7 +8738,7 @@ index 58e36a4b..0839780e 100644
  
      uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(result);
      XThread::SetLastError(error);
-@@ -603,6 +928,14 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
+@@ -603,6 +931,14 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
      return -1;
    }
  
@@ -8574,7 +8753,7 @@ index 58e36a4b..0839780e 100644
    // TODO: Absolutely delete this object. It is no longer valid after calling
    // closesocket.
    socket->Close();
-@@ -670,12 +1003,62 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
+@@ -670,12 +1006,62 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
    }
  
    N_XSOCKADDR_IN native_name(name);
@@ -8638,7 +8817,7 @@ index 58e36a4b..0839780e 100644
    return 0;
  }
  
-@@ -763,7 +1146,10 @@ struct host_set {
+@@ -763,7 +1149,10 @@ struct host_set {
        }
        // Convert from Xenia -> native
        auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
@@ -8650,7 +8829,7 @@ index 58e36a4b..0839780e 100644
        this->sockets[i] = socket;
      }
    }
-@@ -871,6 +1257,9 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
+@@ -871,6 +1260,9 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
    uint32_t native_fromlen = fromlen_ptr ? fromlen_ptr.value() : 0;
    int ret =
        socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
@@ -8660,7 +8839,7 @@ index 58e36a4b..0839780e 100644
  
    if (from_ptr) {
      from_ptr->sin_family = native_from.sin_family;
-@@ -881,6 +1270,10 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
+@@ -881,6 +1273,10 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
    if (fromlen_ptr) {
      *fromlen_ptr = native_fromlen;
    }
@@ -8671,7 +8850,7 @@ index 58e36a4b..0839780e 100644
  
    if (ret == -1) {
  // TODO: Better way of getting the error code
-@@ -916,6 +1309,9 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32
+@@ -916,6 +1312,9 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32
    }
  
    N_XSOCKADDR_IN native_to(to_ptr);
@@ -8681,7 +8860,7 @@ index 58e36a4b..0839780e 100644
    return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
  }
  
-@@ -933,11 +1329,97 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
+@@ -933,11 +1332,97 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
    XThread::SetLastError(error_code);
  }
  
@@ -8779,7 +8958,7 @@ index 58e36a4b..0839780e 100644
  REX_EXPORT(__imp__NetDll_XNetCleanup, rex::kernel::xam::NetDll_XNetCleanup_entry)
  REX_EXPORT(__imp__NetDll_XNetGetOpt, rex::kernel::xam::NetDll_XNetGetOpt_entry)
  REX_EXPORT(__imp__NetDll_XNetRandom, rex::kernel::xam::NetDll_XNetRandom_entry)
-@@ -1030,25 +1512,20 @@ REX_EXPORT_STUB(__imp__NetDll_XHttpSetStatusCallback);
+@@ -1030,25 +1515,20 @@ REX_EXPORT_STUB(__imp__NetDll_XHttpSetStatusCallback);
  REX_EXPORT_STUB(__imp__NetDll_XHttpShutdown);
  REX_EXPORT_STUB(__imp__NetDll_XHttpStartup);
  REX_EXPORT_STUB(__imp__NetDll_XHttpWriteData);
@@ -8805,7 +8984,7 @@ index 58e36a4b..0839780e 100644
  REX_EXPORT_STUB(__imp__NetDll_XmlDownloadContinue);
  REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetParseTime);
  REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetReceivedDataSize);
-@@ -1100,3 +1577,32 @@ REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
+@@ -1100,3 +1580,32 @@ REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
  REX_EXPORT_STUB(__imp__NetDll_getpeername);
  REX_EXPORT_STUB(__imp__NetDll_getsockname);
  REX_EXPORT_STUB(__imp__NetDll_getsockopt);
@@ -10768,15 +10947,3 @@ index b4e045f3..0e61501d 100644
    PropagateEventThroughInputListeners(
        [&e](auto listener) {
          listener->OnKeyDown(e);
-diff --git a/thirdparty/libmspack b/thirdparty/libmspack
---- a/thirdparty/libmspack
-+++ b/thirdparty/libmspack
-@@ -1 +1 @@
--Subproject commit 305907723a4e7ab2018e58040059ffb5e77db837
-+Subproject commit 305907723a4e7ab2018e58040059ffb5e77db837-dirty
-diff --git a/thirdparty/o1heap b/thirdparty/o1heap
---- a/thirdparty/o1heap
-+++ b/thirdparty/o1heap
-@@ -1 +1 @@
--Subproject commit 388a73fd9007300e5130c5fe352d9ce3288b6dde
-+Subproject commit 388a73fd9007300e5130c5fe352d9ce3288b6dde-dirty

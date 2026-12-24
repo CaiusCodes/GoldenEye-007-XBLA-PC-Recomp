@@ -11,9 +11,10 @@
 // the game's, and the other PCs (clients) stop thinking for their guards and
 // place them where the host has them.
 //
-// Channel: one UDP socket on this copy's LAN address (the one the SDK gives
-// the game, net_address or the adapter it picked) and ge_coop_net_port. The
-// host is the PC whose address is the session host's (the current session's
+// Channel: one UDP socket on ge_coop_net_port, on every network of this PC
+// (or on net_address when that is set). The host is the PC whose address is
+// the session host's; a host with several networks announces them all and the
+// SDK gives the one its packets come from (the current session's
 // XSESSION_INFO host XNADDR; ina at 0x8307D07C for the first session, and in
 // the second one after the game moved a session whose host left to another
 // PC). Clients send HELLO to
@@ -56,7 +57,7 @@
 #endif
 
 #include <rex/cvar.h>
-#include <rex/kernel/xam/ge_online_control.h>  // GeLanAddressInUse
+#include <rex/kernel/xam/ge_online_control.h>  // GeLan...
 #include <rex/logging/api.h>
 #include <rex/logging/macros.h>
 
@@ -128,10 +129,10 @@ constexpr uint32_t kSessionHostIna = 0x8307D07C;  // XNADDR.ina of the first ses
 constexpr uint32_t kCurrentSession = 0x8307C86C;
 constexpr uint32_t kSessionHostInaOffset = 0x10C;
 
-uint32_t SessionHostIna(uint8_t* base) {
+const uint8_t* SessionHostXnAddr(uint8_t* base) {
   const uint32_t session = LD32(base, kCurrentSession);
-  if (session >= 0x8307C000u && session < 0x8307F000u) return LD32(base, session + kSessionHostInaOffset);
-  return LD32(base, kSessionHostIna);
+  if (session >= 0x8307C000u && session < 0x8307F000u) return base + session + kSessionHostInaOffset;
+  return base + kSessionHostIna;
 }
 constexpr uint32_t kPropList = 0x82F3038C;        // active prop list head (prop+40 = next)
 constexpr uint32_t kLevelFrame = 0x82F1E71C;
@@ -532,7 +533,9 @@ void Close() {
 }
 
 bool Open() {
-  const uint32_t ip = rex::kernel::xam::GeLanAddressInUse();
+  // Every network of this PC, as the game's own sockets: the others may not be
+  // on the one whose address it announces (Radmin VPN and a home network).
+  const uint32_t ip = rex::kernel::xam::GeLanBindAddress();
   Socket s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (s == kNoSocket) return false;
   sockaddr_in local{};
@@ -2567,7 +2570,7 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
   }
   if (g.sock == kNoSocket) return;
   if (!g.role_known) {
-    g.host_ip = SessionHostIna(base);
+    g.host_ip = rex::kernel::xam::GeLanReachableAddress(SessionHostXnAddr(base));
     if (g.host_ip == 0) return;
     g.host = g.host_ip == rex::kernel::xam::GeLanAddressInUse();
     g.role_known = true;
