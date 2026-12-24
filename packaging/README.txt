@@ -66,7 +66,8 @@ same time:
   E                 Activate (open doors, use objects)
   Q                 Cycle gadgets
   R                 Reload
-  Mouse wheel       Cycle weapons (zooms while aiming the sniper rifle)
+  Mouse wheel up    Next weapon (zooms in while aiming the sniper rifle)
+  Mouse wheel down  Previous weapon (zooms out while aiming the sniper rifle)
   F                 Toggle graphics (original / enhanced)
   Ctrl              Crouch
   Esc or Enter      Start: pause (the watch menu)

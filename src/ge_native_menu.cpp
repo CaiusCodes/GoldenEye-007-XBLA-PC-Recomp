@@ -735,11 +735,12 @@ std::vector<Row> BuildPage(Page page) {
       break;
     case Page::Bindings2:
       // Game actions; each still drives its controller button (A, B, X, Y,
-      // LB, RB, L3) underneath.
+      // LB, RB, L3) underneath, except Cycle Weapons Backward (ge_weapon_back).
       BindingRows(rows, {{"Activate:", "ge_key_a"},
                          {"Cycle Gadgets:", "ge_key_b"},
                          {"Reload:", "ge_key_x"},
-                         {"Cycle Weapons:", "ge_key_y"},
+                         {"Cycle Weapons Forward:", "ge_key_y"},
+                         {"Cycle Weapons Backward:", "ge_key_weapon_back"},
                          {"Precise Aim:", "ge_key_lb"},
                          {"Toggle Graphics:", "ge_key_rb"},
                          {"Crouch:", "ge_key_l3"}});
@@ -2340,9 +2341,10 @@ const WatchKbdItem kWatchKbdItems[] = {
     {"Fire", "ge_key_rt"},              {"Aim", "ge_key_lt"},
     {"Precise Aim", "ge_key_lb"},       {"Activate", "ge_key_a"},
     {"Cycle Gadgets", "ge_key_b"},      {"Reload", "ge_key_x"},
-    {"Cycle Weapons", "ge_key_y"},      {"Toggle Graphics", "ge_key_rb"},
-    {"Crouch", "ge_key_l3"},            {"Pause", "ge_key_start"},
-    {"Objectives", "ge_key_back"},
+    {"Cycle Weapons Forward", "ge_key_y"},
+    {"Cycle Weapons Backward", "ge_key_weapon_back"},
+    {"Toggle Graphics", "ge_key_rb"},   {"Crouch", "ge_key_l3"},
+    {"Pause", "ge_key_start"},          {"Objectives", "ge_key_back"},
 };
 constexpr int kWatchKbdRows = static_cast<int>(std::size(kWatchKbdItems));
 int g_wk_sel = 1;
@@ -2427,7 +2429,7 @@ bool ge_watch_keyboard_page() {
     SetCustomText(base, kSlotTitle, "Keyboard Controls");
     const uint32_t title = LookupText(*ctx, base, kSlotTitle);
     draw(title, 160.0f - measure(title) * 0.5f, 34.0f, kValueColour);
-    constexpr float kLabelX = 62.0f, kValueX = 152.0f, kFirstY = 54.0f, kStep = 10.5f;
+    constexpr float kLabelX = 62.0f, kValueX = 190.0f, kFirstY = 54.0f, kStep = 9.9f;
     // The chosen row: a soft bar like the watch's own lists.
     DrawBox(*ctx, base, 0x50C05050u, kLabelX - 4.0f, kFirstY + kStep * g_wk_sel - 1.5f, 268.0f,
             kFirstY + kStep * g_wk_sel + 8.0f);

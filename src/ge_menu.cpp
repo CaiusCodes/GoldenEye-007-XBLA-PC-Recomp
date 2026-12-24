@@ -106,6 +106,7 @@ constexpr KeyBind kBinds[] = {
     {"D-Pad Up", "ge_key_dup"},         {"D-Pad Down", "ge_key_ddown"},
     {"D-Pad Left", "ge_key_dleft"},     {"D-Pad Right", "ge_key_dright"},
     {"Start", "ge_key_start"},          {"Back", "ge_key_back"},
+    {"Cycle Weapons Backward", "ge_key_weapon_back"},
     {"Look Up", "ge_key_look_up"},      {"Look Down", "ge_key_look_down"},
     {"Look Left", "ge_key_look_left"},  {"Look Right", "ge_key_look_right"},
 };

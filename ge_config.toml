@@ -951,6 +951,14 @@ registers = ["r1", "r18", "f0", "f11"]
 address = 0x820BB488
 name = "ge_pad_look_hold_pitch"
 registers = ["r11"]
+# Cycle Weapons Backward (ge_key_weapon_back): sets the game's own "previous
+# weapon" flag (r1+0xA4, hold Y + trigger on a pad) just after the same input
+# code has worked it out from the buttons in r28.
+[[midasm_hook]]
+address = 0x820BA370
+name = "ge_weapon_back"
+registers = ["r1", "r28"]
+after_instruction = false
 # Weapon Sway off (issue #26): not aiming and not locked on by Auto-Aim, the
 # point the aim point and gun drift toward (f1/f2, from the turn speed) is put
 # back to the centre before `bl 0x820a47d8` (ge_gun_sway_target in ge_hooks.cpp).

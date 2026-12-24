@@ -5940,6 +5940,24 @@ bool ge_key_down(const char* name) {
   return false;
 }
 
+// Cycle Weapons Backward. The game has its own previous-weapon routine
+// (sub_820A7150), but a pad only reaches it with a combination: hold Y and pull
+// the trigger (A + Z on the N64). Its per-player input code (sub_820B99E8) keeps
+// a "previous weapon" flag at r1+0xA4 beside "next weapon" at r1+0xA8; the hook
+// sets that flag for a press of the bind, so no button has to be faked and the
+// game's own rules for when a weapon can change still apply.
+constexpr int kWeaponBackPolls = 4;  // a press the game cannot take is dropped after this
+int g_weapon_back_pending = 0;       // polls left for the game to take the press
+
+void ge_weapon_back_tick(bool input_active) {  // once per controller poll
+  static bool was = false;
+  const bool down = input_active && ge_key_down("ge_key_weapon_back");
+  if (down && !was) g_weapon_back_pending = kWeaponBackPolls;
+  else if (!input_active) g_weapon_back_pending = 0;
+  else if (g_weapon_back_pending > 0) --g_weapon_back_pending;
+  was = down;
+}
+
 // ---------------------------------------------------------------------------
 // Watch (the in-mission pause menu) with the mouse. The pointer is shown while
 // the watch is open. Clicking a tab bar steps the game's own tab switch
@@ -6270,9 +6288,9 @@ void ge_watch_mouse(uint8_t* base) {
           ge_watch_press(d > 0 ? kWatchRT : kWatchLT, std::abs(d));
         }
       } else if (tab == 2u && ge::WatchKeyboardPage()) {
-        // Keyboard Controls rows: 31.5 px apart from y 159 (720p), x about 330..830.
+        // Keyboard Controls rows: 29.7 px apart from y 159 (720p), x about 330..830.
         const float px = 640.f + ((static_cast<float>(pt.x) - pic.x) * 1280.f / pic.w - 640.f) / fit;
-        const int row = static_cast<int>(std::floor((y - 159.f) / 31.5f));
+        const int row = static_cast<int>(std::floor((y - 159.f) / 29.7f));
         if (row >= 1 && row < ge::WatchKbdRows() && px > 320.f && px < 900.f && !busy) {
           if (moved) ge::WatchKbdSelect(row);
           if (click) ge::WatchKbdBegin(row);
@@ -6316,6 +6334,17 @@ void ge_watch_mouse(uint8_t* base) {
   if (out & kWatchRT) base[GE_PAD0 + 3] = 0xFF;
 }
 }  // namespace
+
+// Cycle Weapons Backward (ge_weapon_back_tick above). Hooked at 0x820BA370,
+// only reached while the game takes input from this player. r28 =
+// the buttons held; 0x2000 is fire, which also blocks the next-weapon press.
+void ge_weapon_back(PPCRegister& r1, PPCRegister& r28) {
+  if (g_weapon_back_pending <= 0) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  if (LD32(base, GE_BONDVIEW_CUR) != ge_local_player(base)) return;  // another player's view
+  g_weapon_back_pending = 0;
+  if (!(r28.u32 & 0x2000u)) ST32(base, r1.u32 + 0xA4u, 1u);
+}
 
 // Dead guards (sub_82123C20, called each frame for a guard in the dead state):
 // the game starts the fade at once (fade timer +44 goes from -1 to 0, then up to
@@ -6591,7 +6620,8 @@ REXCVAR_DEFINE_STRING(ge_key_mv_right, "D", "Input/Keybinds", "Move right (left 
 REXCVAR_DEFINE_STRING(ge_key_a, "E", "Input/Keybinds", "Activate (A button)");
 REXCVAR_DEFINE_STRING(ge_key_b, "Q", "Input/Keybinds", "Cycle gadgets (B button)");
 REXCVAR_DEFINE_STRING(ge_key_x, "R", "Input/Keybinds", "Reload (X button)");
-REXCVAR_DEFINE_STRING(ge_key_y, "WheelUp,WheelDown", "Input/Keybinds", "Cycle weapons (Y button)");
+REXCVAR_DEFINE_STRING(ge_key_y, "WheelUp", "Input/Keybinds", "Cycle weapons forward (Y button)");
+REXCVAR_DEFINE_STRING(ge_key_weapon_back, "WheelDown", "Input/Keybinds", "Cycle weapons backward");
 REXCVAR_DEFINE_STRING(ge_key_lt, "RMB", "Input/Keybinds", "Left trigger");
 REXCVAR_DEFINE_STRING(ge_key_rt, "LMB", "Input/Keybinds", "Right trigger");
 REXCVAR_DEFINE_STRING(ge_key_lb, "RMB", "Input/Keybinds", "Precise aim (left shoulder)");
@@ -6617,23 +6647,32 @@ REXCVAR_DEFINE_INT32(ge_keymap_version, 0, "Input/Keybinds", "Key layout version
 
 namespace ge {
 // The PC action layout (2026-09-27): Activate E, Cycle Gadgets Q, Reload R,
-// Cycle Weapons wheel, Precise Aim right click, Toggle Graphics F, Crouch Ctrl.
+// Cycle Weapons wheel (up forward, down backward), Precise Aim right click,
+// Toggle Graphics F, Crouch Ctrl.
 // Saved binds from earlier layouts are put back to these defaults once.
 // Returns true when ge.toml needs saving.
 bool MigrateKeymap() {
-  constexpr int32_t kVersion = 2;
+  constexpr int32_t kVersion = 3;
   if (REXCVAR_GET(ge_keymap_version) >= kVersion) return false;
   static const std::pair<const char*, const char*> kDefaults[] = {
       {"ge_key_a", "E"},     {"ge_key_b", "Q"},   {"ge_key_x", "R"},
-      {"ge_key_y", "WheelUp,WheelDown"},          {"ge_key_lb", "RMB"},
+      {"ge_key_y", "WheelUp"},                    {"ge_key_weapon_back", "WheelDown"},
+      {"ge_key_lb", "RMB"},
       {"ge_key_rb", "F"},    {"ge_key_l3", "Control"}, {"ge_key_r3", ""}};
   if (REXCVAR_GET(ge_keymap_version) < 1)
     for (const auto& [cvar, key] : kDefaults) rex::cvar::SetFlagByName(cvar, key);
   // Layout 2: right click is Precise Aim in a mission and Back in the menus, so
   // an older Back-on-right-click bind goes back to Tab.
   if (rex::cvar::GetFlagByName("ge_key_back") == "RMB") rex::cvar::SetFlagByName("ge_key_back", "Tab");
+  // Layout 3: the wheel's two directions are separate binds. The old default is
+  // split; a wheel-down the player put on another action stays there alone.
+  if (rex::cvar::GetFlagByName("ge_key_y") == "WheelUp,WheelDown") rex::cvar::SetFlagByName("ge_key_y", "WheelUp");
+  for (const char* cvar : {"ge_key_y", "ge_key_a", "ge_key_b", "ge_key_x", "ge_key_lb", "ge_key_rb", "ge_key_lt",
+                           "ge_key_rt", "ge_key_l3", "ge_key_start", "ge_key_back"})
+    if (rex::cvar::GetFlagByName(cvar).find("WheelDown") != std::string::npos)
+      rex::cvar::SetFlagByName("ge_key_weapon_back", "");
   REXCVAR_SET(ge_keymap_version, kVersion);
-  REXKRNL_INFO("GEKEYS action keys reset to layout {}", kVersion);
+  REXKRNL_INFO("GEKEYS action keys updated to layout {}", kVersion);
   return true;
 }
 
@@ -7396,10 +7435,12 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
     was = rt;
   }
   ge_sniper_aim_tick(base);
-  if (REXCVAR_GET(ge_keyboard_enable) && ge_input_active()) {
+  const bool keyboard_active = REXCVAR_GET(ge_keyboard_enable) && ge_input_active();
+  if (keyboard_active) {
     ge_wheel_tick();
     ge_keyboard_buttons(base);
   }
+  ge_weapon_back_tick(keyboard_active);
   if (g_sniper_zoom != 0) {  // sniper zoom from the wheel: the move stick, as W / S
     ST16(base, GE_PAD0 + 6, static_cast<uint16_t>(g_sniper_zoom > 0 ? 32767 : -32767));
     g_sniper_zoom += g_sniper_zoom > 0 ? -1 : 1;
