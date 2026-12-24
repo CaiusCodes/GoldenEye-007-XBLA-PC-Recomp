@@ -161,10 +161,11 @@ In the lobby the host points the crosshair at the START tab and presses A
 (E on the keyboard) once everyone has joined.
 
 Co-op missions (Experimental): two to four players can play the solo
-missions together, each on their own PC. The host selects "Co-op Missions:
-Off" on the match settings page to turn it on, then picks the mission,
-difficulty, respawns and shared or separate pickups. Every player needs the
-same version. Please report what goes wrong, with the log from each PC.
+missions together, each on their own PC. The host selects
+"Co-op (Experimental): Off" on the match settings page to turn it on, then
+picks the mission, difficulty, respawns and shared or separate pickups. Every
+player needs the same version. Please report what goes wrong, with the log
+from each PC.
 
 Still no matches?
   - Check Help & Options > Online Settings > This PC's Address. On

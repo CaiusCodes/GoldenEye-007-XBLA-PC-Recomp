@@ -2,8 +2,15 @@
 # body (chr+384) has to end after each shot, with the watch laser and with a gun, and the laser's has to live for one picture.
 # (Before 2026-12-24 it was never aged and stayed for good.) Pictures: <tag>_gun_*, <tag>_laser_* in the watcher's screenshots.
 # NET_STAGE=25 bash coopn.sh 2 tr --ge_coop_test_difficulty=0 --ge_coop_skip_intro=true --ge_coop_test_god=true
-import sys; sys.path.insert(0, sys.argv[1] + '/missions/lane3')
+# Between two machines (twopc.py): script "tracers.py <tag> [host|guest] far". Reading the Deck over SSH misses many of the short
+# tracers, so there a few seen are enough.
+import os, sys
+if 'far' in sys.argv:
+    D, M = os.path.dirname(os.path.abspath(__file__)), sys.argv[1].rstrip('/')
+    sys.argv[1:2] = [D, M, M + '/results']
+sys.path.insert(0, sys.argv[1] + '/missions/lane3')
 from l3lib import *
+FAR = 'far' in sys.argv
 T = L3()
 T.wait_play()
 tag, who = sys.argv[4], 0 if 'host' in sys.argv[5:] else 1  # who shoots
@@ -42,7 +49,7 @@ def shots(name, n):
     print(name, 'weapon', w.u32(player(w, who) + 2344), n, 'shots; tracer seen', len(long), 'times, longest %.3f s, all %.2f s' % (max(shown or [0]), alive))
     print('   2 s after the last shot:', v, '-> STAYS' if v[0] < 128 else '-> gone')
     # guards' hits keep the shooter from firing now and then, so not every trigger pull is a shot
-    return v[0] >= 128 and (name == 'gun' or len(long) >= n // 2)
+    return v[0] >= 128 and len(long) >= (1 if name == 'gun' else 3 if FAR else n // 2)
 
 
 ok = [shots('gun', 5)]

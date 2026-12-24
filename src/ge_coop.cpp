@@ -188,7 +188,7 @@ extern "C" REX_FUNC(sub_820AE118) {
   const uint32_t stage_in = LD32(base, kStageNum);
   const bool solo = LD32(base, kGameMode) != 2;
   const bool coop = want > 1 && stage_in != 90 && solo;
-  // Online co-op: a System Link match whose host chose Co-op Missions in the
+  // Online co-op: a System Link match whose host turned co-op on in the
   // lobby loads that mission with solo rules (ge_coop_net_stage: any match,
   // for tests).
   const int net_stage = REXCVAR_GET(ge_coop_net_stage);

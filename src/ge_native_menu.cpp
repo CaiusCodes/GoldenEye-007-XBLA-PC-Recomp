@@ -3268,8 +3268,8 @@ extern "C" REX_FUNC(sub_82144920) {
 // drawn by sub_82100E00 with r4 = 1) and the lobby that follows (menu 31: the
 // same rows with r4 = 0, read-only).
 //
-// The host's page gets a row "Co-op Missions: Off". Selecting it turns co-op
-// on; the page then shows Max Players, Co-op Missions: On, Mission (the 20 solo
+// The host's page gets a row "Co-op (Experimental): Off". Selecting it turns co-op
+// on; the page then shows Max Players, Co-op (Experimental): On, Mission (the 20 solo
 // missions: select or right for the next, left for the one before) and
 // Difficulty, in place of Scenario, Game Length, Level, Weapons and the match
 // options, which a co-op mission does not use. Co-op sets Scenario to Normal and
@@ -3313,9 +3313,10 @@ constexpr uint32_t kMatchLength = 0x8272B420u;      // game length row (0 = No L
 constexpr uint32_t kLobbyHover = 0x82F610D0u;       // settings page: the game's hovered row
 constexpr float kLobbyRowY0 = 115.0f, kLobbyRowStep = 20.0f;
 constexpr float kLobbyLabelX = 50.0f, kLobbyValueX = 160.0f;
+constexpr float kLobbyValueGap = 12.0f;    // least space between a label and its value
 constexpr float kLobbyRowsRight = 388.0f;  // right of it: the NEXT / PREVIOUS tabs
 constexpr float kLobbyRowsTop = 95.0f;     // above it: the players' name tabs
-constexpr int kCoopOffRow = 6;             // "Co-op Missions: Off": under "N More Options Selected"
+constexpr int kCoopOffRow = 6;             // "Co-op (Experimental): Off": under "N More Options Selected"
 constexpr uint32_t kTxtCoopFirst = 0xF0A0u;  // 0xF0A0..0xF0AF: the co-op rows' texts
 constexpr uint32_t kTxtMaxPlayers = 0x9D37u;  // the game's "Max Players:"
 
@@ -3358,7 +3359,7 @@ std::vector<CoopRow> BuildCoopRows(bool editable, uint32_t v, uint32_t max_playe
   std::vector<CoopRow> rows;
   const bool on = CoopVarOn(v);
   if (editable && !on) {
-    rows.push_back({"Co-op Missions:", "Off", kActToggle});
+    rows.push_back({"Co-op (Experimental):", "Off", kActToggle});
     return rows;
   }
   if (!on) return rows;
@@ -3368,13 +3369,13 @@ std::vector<CoopRow> BuildCoopRows(bool editable, uint32_t v, uint32_t max_playe
   const std::string pickups = kCoopPickups[CoopVarSeparatePickups(v) ? 1 : 0];
   if (editable) {
     rows.push_back({"", std::to_string(max_players), kActMaxPlayers});
-    rows.push_back({"Co-op Missions:", "On", kActToggle});
+    rows.push_back({"Co-op (Experimental):", "On", kActToggle});
     rows.push_back({"Mission:", mission, kActMission});
     rows.push_back({"Difficulty:", difficulty, kActDifficulty});
     rows.push_back({"Respawns:", respawns, kActRespawns});
     rows.push_back({"Pickups:", pickups, kActPickups});
   } else {
-    rows.push_back({"Co-op Mission:", mission, kActNone});
+    rows.push_back({"Co-op (Experimental):", mission, kActNone});
     rows.push_back({"Difficulty:", difficulty, kActNone});
     rows.push_back({"Respawns:", respawns, kActNone});
     rows.push_back({"Pickups:", pickups, kActNone});
@@ -3404,20 +3405,28 @@ void DrawCoopRows(PPCContext& ctx, uint8_t* base, const std::vector<CoopRow>& ro
                   uint32_t alpha) {
   if (!EnsureGuestBlocks(base)) return;
   GuestFrame frame(ctx);
+  // "Co-op (Experimental):" is wider than the game's label column: the values move right of the widest label.
+  float value_x = kLobbyValueX;
+  std::vector<float> widths;
   for (size_t i = 0; i < rows.size(); ++i) {
     const CoopRow& r = rows[i];
     const uint32_t label_id = kTxtCoopFirst + static_cast<uint32_t>(i) * 2;
     if (!r.label.empty()) SetCustomText(base, label_id, r.label);
     SetCustomText(base, label_id + 1, r.value);
-    const uint32_t label = LookupText(ctx, base, r.label.empty() ? kTxtMaxPlayers : label_id);
+    int w = 0, h = 0;
+    MeasureText(ctx, base, frame.sp, LookupText(ctx, base, r.label.empty() ? kTxtMaxPlayers : label_id), w, h);
+    widths.push_back(static_cast<float>(w));
+    value_x = std::max(value_x, kLobbyLabelX + widths.back() + kLobbyValueGap);
+  }
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const uint32_t label_id = kTxtCoopFirst + static_cast<uint32_t>(i) * 2;
+    const uint32_t label = LookupText(ctx, base, rows[i].label.empty() ? kTxtMaxPlayers : label_id);
     const float y = CoopRowY(on, static_cast<int>(i));
     if (static_cast<int>(i) == hover) {  // as the page highlights its rows (sub_8213E018 there)
-      int w = 0, h = 0;
-      MeasureText(ctx, base, frame.sp, label, w, h);
-      DrawBox(ctx, base, 50, 48.0f, y - 1.0f, 53.0f + static_cast<float>(w), y + 14.0f);
+      DrawBox(ctx, base, 50, 48.0f, y - 1.0f, 53.0f + widths[i], y + 14.0f);
     }
     DrawText(ctx, base, frame.sp, label, kLobbyLabelX, y, alpha);
-    DrawText(ctx, base, frame.sp, LookupText(ctx, base, label_id + 1), kLobbyValueX, y, alpha);
+    DrawText(ctx, base, frame.sp, LookupText(ctx, base, label_id + 1), value_x, y, alpha);
   }
 }
 
