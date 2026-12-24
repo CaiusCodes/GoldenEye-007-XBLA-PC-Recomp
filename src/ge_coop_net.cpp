@@ -783,7 +783,7 @@ void Receive(uint8_t* base) {
         std::memcpy(&e, buf.data() + sizeof(Header) + i * sizeof(ShareEntry), sizeof(e));
         // The host takes a client's own entries only; a client the host's
         // (its own or passed on), never one about its own player.
-        if ((g.host && e.origin != sender) || e.origin > 3 || e.kind < kSharePickup || e.kind > kShareGadget ||
+        if ((g.host && e.origin != sender) || e.origin > 3 || e.kind < kSharePickup || e.kind > kShareBlownUp ||
             (!g.host && int(e.origin) == LocalPlayerIndex(base))) {
           ++g.rejected;
           continue;

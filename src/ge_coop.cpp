@@ -1756,6 +1756,19 @@ void ge_coop_ai_blown_up(PPCRegister& r31) {
   (void)r31;
   if (ge::coop::g_net) ge::coop::RulesNoWayBack();
 }
+// The same explosions, from planted plastique that was hit (sub_820E0538's
+// weapon tick, r3 = 120 frames): Silo is lost then too. Only the PC whose copy
+// was hit had them, for ever, and its Bond came back into them each time
+// (2026-12-24). Not in a closing scene, where nobody can be hurt.
+extern "C" REX_FUNC(sub_820B5808) {
+  constexpr uint32_t kPlastiqueReturn = 0x820E06B0u;
+  const bool plastique = uint32_t(ctx.lr) == kPlastiqueReturn;
+  __imp__sub_820B5808(ctx, base);
+  if (!ge::coop::g_net || !plastique || LD32(base, 0x82F1F920u) == 7) return;
+  ge::coop::RulesNoWayBack();
+  ge::coop::NetShare(base, ge::coop::kShareBlownUp, {});
+  REXKRNL_INFO("GECOOP plastique went off here; the others are told");
+}
 extern "C" REX_FUNC(sub_8212B7F0) {
   const uint32_t chr = ctx.r3.u32;
   int32_t pad = ctx.r4.s32;

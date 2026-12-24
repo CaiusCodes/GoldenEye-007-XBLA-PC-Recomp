@@ -266,7 +266,10 @@ bool SpectateSkipChrTick(uint8_t* base, uint32_t cur, uint32_t prop, bool guard_
 // (its "activated" mark, which the level's scripts read and clear, its linked
 // door, an alarm), a gadget used on an object (the "gadget used" mark). Sent
 // by the PC whose Bond did it to the host, which passes it on to the others.
-enum ShareKind : uint8_t { kSharePickup = 1, kShareHeld = 2, kShareActivate = 3, kShareGadget = 4 };
+enum ShareKind : uint8_t {
+  kSharePickup = 1, kShareHeld = 2, kShareActivate = 3, kShareGadget = 4,
+  kShareBlownUp = 5  // planted plastique went off: explosions around every Bond from now on
+};
 struct ShareInfo {
   uint32_t prop = 0;
   uint8_t objtype = 0;  // obj+3

@@ -544,6 +544,14 @@ void ApplyShare(PPCContext& ctx, uint8_t* base, ShareKind kind, const ShareInfo&
                  info.prop, info.objtype, info.weapon, prop);
     return;
   }
+  if (kind == kShareBlownUp) {
+    REXKRNL_INFO("GECOOP plastique went off on player {}'s PC: the explosions come here too", origin);
+    GuestFrame frame(ctx);
+    ctx.r3.u64 = 120;  // frames until the first, as the plastique has it
+    __imp__sub_820B5808(ctx, base);
+    RulesNoWayBack();
+    return;
+  }
   // A switch or a gadget: a level object, the same prop on every PC.
   uint32_t prop = LD32(base, kPropList), found = 0;
   for (int n = 0; prop != 0 && n < 4000 && found == 0; ++n, prop = LD32(base, prop + 40))
@@ -1297,7 +1305,12 @@ extern "C" REX_FUNC(sub_820A66A0) {
   uint32_t all = 0;
   for (uint32_t i = 0; i < 4; ++i)
     if (Player(base, int(i)) != 0) all += LD32(base, 0x82F1FAB0u + 112 * i + 108);
-  ctx.r3.u64 = all;
+  // Not the ones killed while a scene plays: Silo's closing scene blows up the
+  // last tank with the plastique on it, and the two scientists beside it failed
+  // a mission that was already won (2026-12-24).
+  static uint32_t counted = 0;
+  if (LD32(base, kCameraMode) != 7 || all < counted) counted = all;
+  ctx.r3.u64 = counted;
 }
 
 // Cradle: a Bond who falls off. The level script (0x1005) takes the controls
