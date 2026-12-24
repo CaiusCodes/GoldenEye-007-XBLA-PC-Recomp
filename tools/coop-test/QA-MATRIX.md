@@ -409,10 +409,13 @@ Two real machines (2026-12-24, twopc.py): a Windows PC and a Steam Deck on one h
 - Speed: 60 pictures a second on both when the PC hosts; the Deck hosting Dam ran at 54 to 59, with the test reading its memory.
 - Windows Firewall has to allow the game on the PC, to join as well as to host: without it the Deck heard the PC but its answers were
   blocked, and the match list stayed empty.
-- LAN Address (Online Settings) not set, on a PC that also has Radmin VPN: the game announces the Radmin address. The PC can join a
-  match on the home network; when it hosts, a guest without Radmin finds the match but can't join (the log says why). Set to the
-  home network's address it works. The same for every System Link match, not only co-op. Open: a guest could use the address the
-  announcement came from.
+- LAN Address (Online Settings) not set, on a PC that also has Radmin VPN: the game announced the Radmin address only. A guest
+  without Radmin found the PC's match but could not join (every System Link match). Joining the Deck's match worked, but the guest
+  opened its co-op channel on the Radmin address, so its shots and objectives never reached the host. FIXED in 9baea40: every copy
+  announces its other private addresses too (XNADDR abOnline), the others use the one its packets come from, and the co-op channel
+  listens on every network. Tested with nothing set: Dam 1111 with the PC hosting and with the Deck hosting, a normal match
+  between the two (four deaths, the same on both); with addresses set: Dam 1111 and a normal match, two copies on one PC.
+  Not tested: two PCs that both have Radmin, three machines, the host leaving a match with nothing set. Both copies need this version.
 Test traps: --ge_coop_test_god only refilled the health, one big explosion still killed the Bond (it now caps the hit); two
 copies started in the same instant can crash at once (two of eight on 04:13: probably the same name, a clock tick, for their guest memory).
 
