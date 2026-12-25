@@ -107,7 +107,8 @@ Xbox controllers use the original console controls. You can change keys and othe
 | E | Interact |
 | R | Reload |
 | Q | Cycle gadgets |
-| Mouse Wheel | Switch weapons / Sniper zoom |
+| Mouse Wheel Up | Next weapon / Sniper zoom in |
+| Mouse Wheel Down | Previous weapon / Sniper zoom out |
 | F | Toggle classic / enhanced graphics |
 | Ctrl | Crouch |
 | Tab | Objectives / Scores |
