@@ -198,6 +198,9 @@ REXCVAR_DEFINE_INT32(gpu_native_pipeline_threads, 0, "GPU",
                      "Native renderer: worker threads that build remembered pipelines ahead (0 = automatic)");
 REXCVAR_DEFINE_BOOL(gpu_native_stage_textures, true, "GPU",
                     "Native renderer: start the texture cache afresh on each new stage (level or front end)");
+REXCVAR_DEFINE_INT32(gpu_native_texture_slots, 4096, "GPU",
+                     "Native renderer: textures kept on the GPU at once in a stage (256-4096; lower only to test "
+                     "how it makes room)");
 REXCVAR_DEFINE_BOOL(gpu_native_async_textures, true, "GPU",
                     "Native renderer: prepare new textures past ~1 ms a frame on a worker thread (in level)");
 REXCVAR_DEFINE_BOOL(gpu_native_pace, true, "GPU",
@@ -389,7 +392,10 @@ constexpr uint32_t kDevVtxCntl = 10688;     // PA_SU_VTX_CNTL (0x2302): bit 0 = 
 
 // --- native device ----------------------------------------------------------
 
-constexpr uint32_t kTextureSlots = 1024;
+// Different textures a stage can have on the GPU at once. A long Aztec run with every weapon in both graphics
+// modes used 1,100 (issue #59: at 1,024 the rest drew with one another's pictures).
+constexpr uint32_t kTextureSlots = 4096;
+constexpr uint32_t kReservedSlots = 32;  // the last ones are for resolves, which can't wait for a free slot
 constexpr uint32_t kVolumeSlots = 64;   // layered textures (set 1); 0 = 1x1x1 white
 constexpr uint32_t kSamplerSlots = 64;  // sampler descriptors (set 3); 0 = the default sampler
 constexpr uint32_t kFrames = 3;  // frames in flight: a GPU clock stall doesn't block the game thread
@@ -463,6 +469,7 @@ struct ResolvedTexture {
   bool dynamic = false;
   uint32_t addr = 0, span = 0;
   uint64_t content = 0, checked_frame = 0;
+  uint64_t used_frame = 0;  // last frame a draw used it (free_unused_textures)
   // A / B / Start button picture: uploaded blank while no controller is
   // connected (ge_hide_button_icons), as the Xenos texture cache does it.
   bool icon = false, icon_hidden = false;
@@ -702,6 +709,7 @@ struct Native {
   std::unordered_map<uint64_t, IndexCacheEntry> index_cache;
   uint32_t vcache_hits = 0, vcache_misses = 0, last_vcache_hits = 0, last_vcache_misses = 0;
   uint32_t next_slot = 1, next_volume_slot = 1;
+  uint64_t slots_checked_frame = 0;  // free_unused_textures
 
   bool failed = false;
   bool recording = false;
@@ -3623,23 +3631,61 @@ void prepare_texture(const uint32_t* f, uint32_t addr, uint32_t tex, PreparedTex
 // host texture and records the copies of its levels.
 // Descriptor slots: a slot freed by a re-uploaded texture is reused only once
 // no frame in flight can still read it.
+uint32_t texture_slot_limit() {
+  return uint32_t(std::clamp(REXCVAR_GET(gpu_native_texture_slots), 256, int32_t(kTextureSlots)));
+}
+
+uint32_t texture_slots_left() {
+  const uint32_t limit = texture_slot_limit();
+  return uint32_t(g.free_slots.size()) + (g.next_slot < limit ? limit - g.next_slot : 0);
+}
+
+// 0 = none left. Slot 0 is the shared white picture: it must never be written.
 uint32_t alloc_texture_slot() {
   if (!g.free_slots.empty()) {
     const uint32_t slot = g.free_slots.back();
     g.free_slots.pop_back();
     return slot;
   }
-  return g.next_slot < kTextureSlots ? g.next_slot++ : 0;
+  return g.next_slot < texture_slot_limit() ? g.next_slot++ : 0;
+}
+
+void set_texture_slot(uint32_t slot, RenderTexture* texture) {
+  if (slot) g.textures->setTexture(slot, texture, RenderTextureLayout::SHADER_READ);
+}
+
+// At the start of a frame: when the slots run low, the level's textures that
+// were not drawn with for longest go (they upload again when they are next
+// needed). Their slots come back once the frames in flight are done, and the
+// last second's are never touched (Frame Smoothing draws the last frame again).
+void free_unused_textures() {
+  const uint32_t limit = texture_slot_limit(), low = limit / 8;
+  if (texture_slots_left() >= low + kReservedSlots || g.frames < g.slots_checked_frame + 30) return;
+  g.slots_checked_frame = g.frames;
+  std::vector<std::pair<uint64_t, uint64_t>> old;  // last use, key
+  for (const auto& [key, t] : g.textures_by_fetch)
+    if (t.texture && t.used_frame + 60 < g.frames) old.push_back({t.used_frame, key});
+  const size_t n = std::min<size_t>(old.size(), limit / 4);
+  std::partial_sort(old.begin(), old.begin() + n, old.end());
+  for (size_t i = 0; i < n; ++i) {
+    const auto it = g.textures_by_fetch.find(old[i].second);
+    g.retired_textures.push_back({g.frames, std::move(it->second.texture), it->second.slot});
+    g.textures_by_fetch.erase(it);
+  }
+  if (n)
+    REXKRNL_INFO("GENATIVE texture slots low ({} of {} left): {} unused textures released, {} kept", texture_slots_left(),
+                 limit, n, g.textures_by_fetch.size());
 }
 
 uint32_t commit_texture(ResolvedTexture& t, const PreparedTexture& p) {
   if (!p.ok || p.levels.empty()) { t.slot = UINT32_MAX; return 0; }
+  t.slot = alloc_texture_slot();
+  if (!t.slot) return 0;  // white until a slot is free: made again then
   uint64_t total = 0;
   for (const auto& lv : p.levels) total += uint64_t(lv.row_pitch) * lv.rows + 512;
   ensure_room(total);
   t.texture = g.device->createTexture(
       RenderTextureDesc::Texture2D(p.width, p.height, uint32_t(p.levels.size()), p.format));
-  t.slot = alloc_texture_slot();
   g.cmd->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(t.texture.get(), RenderTextureLayout::COPY_DEST));
   for (uint32_t l = 0; l < p.levels.size(); ++l) {
     const auto& lv = p.levels[l];
@@ -3652,7 +3698,7 @@ uint32_t commit_texture(ResolvedTexture& t, const PreparedTexture& p) {
                                                                         lv.row_pitch / p.block_bytes * p.block, off));
   }
   g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(t.texture.get(), RenderTextureLayout::SHADER_READ));
-  g.textures->setTexture(t.slot, t.texture.get(), RenderTextureLayout::SHADER_READ);
+  set_texture_slot(t.slot, t.texture.get());
   return t.slot;
 }
 
@@ -3752,6 +3798,10 @@ uint32_t texture_slot(uint32_t tex, bool may_commit = false) {
   }
   const uint64_t key = fnv1a(reinterpret_cast<const uint8_t*>(f), sizeof(f));
   ResolvedTexture& t = g.textures_by_fetch[key];
+  if (may_commit) t.used_frame = g.frames + 1;
+  // No slot free (free_unused_textures makes room): white for now, and the
+  // texture is made in a later frame.
+  if (may_commit && !t.texture && t.slot != UINT32_MAX && texture_slots_left() <= kReservedSlots) return 0;
   if (t.job) {  // on the worker
     if (!may_commit || !t.job->done.load(std::memory_order_acquire)) return 0;
     const std::shared_ptr<TextureJob> job = std::move(t.job);
@@ -4399,6 +4449,7 @@ void begin_frame() {
     g.index_cache.clear();
     if (geometry) REXKRNL_INFO("GENATIVE stage {}: {} cached geometry buffers released", stage, geometry);
   }
+  free_unused_textures();
   refresh_patched_textures();
   if (g_interp.on) {
     g_interp.cur.clear();
@@ -7402,8 +7453,10 @@ void present_frame() {
       return fmt::format("{} chunks, {:.1f} MB free-listed, {:.1f} MB bump left", p.chunks.size(), free_bytes / 1048576.0,
                          p.bump == UINT64_MAX ? 0.0 : (p.chunk - std::min(p.bump, p.chunk)) / 1048576.0);
     };
-    REXKRNL_INFO("GENATIVE pools: vertex {} ({} entries); index {} ({} entries); constants {:.1f} MB last frame",
-                 used(g.vertex_pool), g.vertex_cache.size(), used(g.index_pool), g.index_cache.size(), g.const_used / 1048576.0);
+    REXKRNL_INFO("GENATIVE pools: vertex {} ({} entries); index {} ({} entries); constants {:.1f} MB last frame; "
+                 "{} textures, {} slots left",
+                 used(g.vertex_pool), g.vertex_cache.size(), used(g.index_pool), g.index_cache.size(),
+                 g.const_used / 1048576.0, g.textures_by_fetch.size(), texture_slots_left());
   }
   if (++g.frames == 1 || (g.frames % 600) == 0)
     REXKRNL_INFO("GENATIVE frame {}: {} draws, {} skipped (shader {} decl {} prim {} range {} stream {} pipeline {}), "
@@ -7526,7 +7579,7 @@ void upload_1x1(std::unique_ptr<RenderTexture>& tex, uint32_t& slot, RenderForma
   g.cmd->copyTextureRegion(RenderTextureCopyLocation::Subresource(tex.get(), 0),
                            RenderTextureCopyLocation::PlacedFootprint(g.upload.get(), format, 1, 1, 1, 64, off));
   g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(tex.get(), RenderTextureLayout::SHADER_READ));
-  g.textures->setTexture(slot, tex.get(), RenderTextureLayout::SHADER_READ);
+  set_texture_slot(slot, tex.get());
 }
 
 void native_depth_resolve(uint32_t dest) {
@@ -7595,8 +7648,8 @@ void copy_pending_depth(uint32_t dest, ResolvedTexture& r) {
   g.cmd->barriers(RenderBarrierStage::GRAPHICS, {RenderTextureBarrier(g.scene_depth.get(), RenderTextureLayout::DEPTH_WRITE),
                                                  RenderTextureBarrier(r.texture.get(), RenderTextureLayout::SHADER_READ),
                                                  RenderTextureBarrier(r.stencil.get(), RenderTextureLayout::SHADER_READ)});
-  g.textures->setTexture(r.slot, r.texture.get(), RenderTextureLayout::SHADER_READ);
-  g.textures->setTexture(r.stencil_slot, r.stencil.get(), RenderTextureLayout::SHADER_READ);
+  set_texture_slot(r.slot, r.texture.get());
+  set_texture_slot(r.stencil_slot, r.stencil.get());
   g.bound_fb = nullptr;
   bind_target();
 }
@@ -7636,8 +7689,8 @@ void native_resolve(uint32_t dest, uint32_t flags) {
   ResolvedTexture& r = g.resolved[dest];
   if (!r.texture) {
     r.texture = g.device->createTexture(RenderTextureDesc::Texture2D(g_scene_w, g_scene_h, 1, kSceneFormat));
-    r.slot = g.next_slot < kTextureSlots ? g.next_slot++ : 0;
-    g.textures->setTexture(r.slot, r.texture.get(), RenderTextureLayout::SHADER_READ);
+    r.slot = alloc_texture_slot();
+    set_texture_slot(r.slot, r.texture.get());
   }
   if (g.bound_scene) {
     copy_scene_to(r.texture.get());
