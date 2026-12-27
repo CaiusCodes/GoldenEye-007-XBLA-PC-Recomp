@@ -959,6 +959,14 @@ address = 0x820BA370
 name = "ge_weapon_back"
 registers = ["r1", "r28"]
 after_instruction = false
+# Hold to Crouch (ge_hold_crouch, issue #37): just after the same input code has
+# worked out crouch (r21) and stand (r20) from a new press of the crouch button;
+# r15 = the change is the button's own. r28 = the buttons held.
+[[midasm_hook]]
+address = 0x820BA454
+name = "ge_hold_crouch_input"
+registers = ["r15", "r20", "r21", "r28"]
+after_instruction = false
 # Weapon Sway off (issue #26): not aiming and not locked on by Auto-Aim, the
 # point the aim point and gun drift toward (f1/f2, from the turn speed) is put
 # back to the centre before `bl 0x820a47d8` (ge_gun_sway_target in ge_hooks.cpp).

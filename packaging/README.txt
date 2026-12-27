@@ -69,7 +69,7 @@ same time:
   Mouse wheel up    Next weapon (zooms in while aiming the sniper rifle)
   Mouse wheel down  Previous weapon (zooms out while aiming the sniper rifle)
   F                 Toggle graphics (original / enhanced)
-  Ctrl              Crouch
+  Ctrl              Crouch (press to switch, or only while held with Hold to Crouch)
   Esc or Enter      Start: pause (the watch menu)
   Tab               Objectives / scores
   Arrow keys        D-pad

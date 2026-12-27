@@ -110,7 +110,7 @@ Xbox controllers use the original console controls. You can change keys and othe
 | Mouse Wheel Up | Next weapon / Sniper zoom in |
 | Mouse Wheel Down | Previous weapon / Sniper zoom out |
 | F | Toggle classic / enhanced graphics |
-| Ctrl | Crouch |
+| Ctrl | Crouch (press to switch, or only while held with Hold to Crouch) |
 | Tab | Objectives / Scores |
 | Esc / Enter | Pause |
 | Arrow Keys | D-pad |

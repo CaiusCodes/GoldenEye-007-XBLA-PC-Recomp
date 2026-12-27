@@ -711,6 +711,7 @@ std::vector<Row> BuildPage(Page page) {
       AddSlider(rows, "Mouse Sensitivity:", "ge_mouse_sens", 0.1f, 5.0f, 0.05f);
       AddSlider(rows, "Precise Aim Sensitivity:", "ge_aim_sens", 0.1f, 1.5f, 0.05f);
       // (Weapon Sway, one setting for mouse and controller, is on Other Settings.)
+      rows.push_back(Row{RowKind::Toggle, "Hold to Crouch:", "ge_hold_crouch"});  // on both pages: one setting
       rows.push_back(Row{RowKind::Toggle, "Keyboard Controls:", "ge_keyboard_enable"});
       AddAction(rows, "Key Bindings: Movement", [] { g_page = Page::Bindings1; });
       AddAction(rows, "Key Bindings: Buttons", [] { g_page = Page::Bindings2; });
@@ -744,6 +745,7 @@ std::vector<Row> BuildPage(Page page) {
       AddSlider(rows, "Precise Aim Speed:", "ge_pad_aim_sens", 0.1f, 1.5f, 0.05f);
       AddSlider(rows, "Deadzone:", "ge_pad_deadzone", 0.0f, 0.5f, 0.01f);
       AddSlider(rows, "Outer Deadzone:", "ge_pad_outer_deadzone", 0.0f, 0.3f, 0.01f);
+      rows.push_back(Row{RowKind::Toggle, "Hold to Crouch:", "ge_hold_crouch"});
       // (Weapon Sway is on Other Settings, Vibration on the game's Gamepad Settings.)
       AddAction(rows, "Done", [] { g_leave_page = true; });
       break;

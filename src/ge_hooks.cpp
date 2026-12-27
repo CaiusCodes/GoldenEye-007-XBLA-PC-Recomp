@@ -3121,6 +3121,7 @@ constexpr uint32_t GE_OFF_GUN_Y     = 0x10C0u;      // gun Y
 constexpr uint32_t GE_OFF_AIM_MODE  = 0x22Cu;       // aim-mode (1 = aiming)
 constexpr uint32_t GE_OFF_AIM_MULT  = 0x11ACu;      // aim-turn multiplier (slows when zoomed)
 constexpr uint32_t GE_OFF_FOV       = 0x115Cu;      // view's vertical FOV in degrees
+constexpr uint32_t GE_NET_FLAG      = 0x830CAEA0u;  // byte: !=0 = network MP session
 constexpr uint32_t GE_IN_TANK_FLAG  = 0x82F1F8D4u;  // authoritative mounted-state flag
 constexpr uint32_t GE_PLAYER_TANK_PROP = 0x82F1F8DCu;
 constexpr uint32_t GE_TANK_TURRET_RAD  = 0x82F1F900u;
@@ -5720,6 +5721,12 @@ void ge_script_read_new_lines() {
         else if (word == "SDOWN") press.ly = -32767;
         else if (word == "SLEFT") press.lx = -32767;
         else if (word == "SRIGHT") press.lx = 32767;
+        else if (word.rfind("PAD=", 0) == 0) {  // test: hold buttons "PAD=hex,polls" (0040 = left stick press)
+          unsigned b = 0; int n = 6;
+          if (std::sscanf(word.c_str() + 4, "%x,%d", &b, &n) < 1) continue;
+          press.buttons = static_cast<uint16_t>(b);
+          press.hold = std::clamp(n, 1, 6000);
+        }
         else if (word.rfind("L=", 0) == 0) {  // test: move stick "L=x,y,polls" (s16 values)
           int x = 0, y = 0, n = 6;
           if (std::sscanf(word.c_str() + 2, "%d,%d,%d", &x, &y, &n) < 2) continue;
@@ -6476,6 +6483,37 @@ void ge_weapon_back(PPCRegister& r1, PPCRegister& r28) {
   if (LD32(base, GE_BONDVIEW_CUR) != ge_local_player(base)) return;  // another player's view
   g_weapon_back_pending = 0;
   if (!(r28.u32 & 0x2000u)) ST32(base, r1.u32 + 0xA4u, 1u);
+}
+
+// Hold to Crouch (issue #37). The game's crouch button (a stick press, Ctrl on
+// the keyboard) is a switch: a new press crouches (r21) or stands (r20) through
+// sub_820B0000, which also marks a crouch made with the button (player+8520), so
+// kneeling by aiming and pulling back doesn't undo it. With the setting on, the
+// button's state decides instead: down = crouched, up = a crouch made with the
+// button ends. Read from the current player's own buttons and state every
+// update, so each split-screen player is separate and nothing is left over from
+// a pause, a death or a script that moved Bond. The player's own stance is only
+// asked for: under a low ceiling the game's automatic crouch (+8316) still holds
+// him down, until there is room. In the tank the button does nothing, as sitting
+// in it is a stance of its own (+416 = 1). Other PCs' players are left to what
+// their own PC sends.
+REXCVAR_DEFINE_BOOL(ge_hold_crouch, false, "Input",
+                    "Crouch only while the crouch key or button is held (off = each press switches)");
+
+void ge_hold_crouch_input(PPCRegister& r15, PPCRegister& r20, PPCRegister& r21, PPCRegister& r28) {
+  if (!REXCVAR_GET(ge_hold_crouch)) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  const uint32_t player = LD32(base, GE_BONDVIEW_CUR);
+  if (!player || (base[GE_NET_FLAG] != 0 && static_cast<int32_t>(LD32(base, player + 8528u)) == -1)) return;
+  if (LD32(base, player + 744u) != 0) return;  // the watch is up: no buttons reach Bond, so he stays as he is
+  constexpr uint32_t kCrouchButtons = 0xC0000u;
+  const bool held = (r28.u32 & kCrouchButtons) != 0;
+  const bool by_button = base[player + 8520u] != 0;
+  const bool tank = LD32(base, GE_IN_TANK_FLAG) == 1u && player == ge_first_view_player(base);
+  const bool crouch = held && !by_button && !tank, stand = !held && by_button && !tank;
+  r21.u64 = crouch ? 1u : 0u;
+  r20.u64 = stand ? 1u : 0u;
+  r15.u64 = crouch || stand ? 1u : 0u;
 }
 
 // Dead guards (sub_82123C20, called each frame for a guard in the dead state):
@@ -7725,7 +7763,6 @@ bool ge_ce_intro_gfx(PPCRegister& /*r3*/) { return true; }
 // functions are called directly via their generated sub_ symbols. 1:1 with
 // finalizer.c.
 // ===========================================================================
-namespace { constexpr uint32_t GE_NET_FLAG = 0x830CAEA0u; }  // byte: !=0 = network MP session
 
 // LAN / online lobby: View Layout starts on "single" (index 3), since each
 // console shows only its own player. sub_82103300 picks the default layout
