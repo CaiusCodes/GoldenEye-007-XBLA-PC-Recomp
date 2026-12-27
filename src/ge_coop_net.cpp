@@ -520,6 +520,8 @@ struct State {
   std::set<std::pair<int, uint32_t>> share_seen;  // (origin, seq)
   std::vector<ShareEntry> share_in;
   std::set<std::pair<uint32_t, int>> items_of;  // mission item number, the player on another PC whose Bond took it
+  // the limited weapons of the other PCs' Bonds: (player, item) -> the message's number, how many (-1: not carried)
+  std::map<std::pair<int, uint32_t>, std::pair<uint32_t, int>> limited;
   std::map<uint32_t, int> held_by;  // prop -> the player on another PC whose Bond took it
   uint32_t shares_sent = 0, shares_applied = 0;
   // Streets' tank (TankEntry): the latest from another PC's driver, and when
@@ -541,6 +543,8 @@ void Close() {
 
 // any_port: a guest's channel can be on any port (the host answers to where a
 // packet came from), so a taken port does not matter there.
+constexpr int kResends = 300;  // times a share or a thrown item may go out (see ResendNow)
+
 bool Open(bool any_port = false) {
   // Every network of this PC, as the game's own sockets: the others may not be
   // on the one whose address it announces (Radmin VPN and a home network).
@@ -787,14 +791,14 @@ void Receive(uint8_t* base) {
         std::memcpy(&e, buf.data() + sizeof(Header) + i * sizeof(ShareEntry), sizeof(e));
         // The host takes a client's own entries only; a client the host's
         // (its own or passed on), never one about its own player.
-        if ((g.host && e.origin != sender) || e.origin > 3 || e.kind < kSharePickup || e.kind > kShareBlownUp ||
+        if ((g.host && e.origin != sender) || e.origin > 3 || e.kind < kSharePickup || e.kind > kShareLimited ||
             (!g.host && int(e.origin) == LocalPlayerIndex(base))) {
           ++g.rejected;
           continue;
         }
         if (!g.share_seen.insert({e.origin, e.seq}).second) continue;
         g.share_in.push_back(e);
-        if (g.host) g.share_out.push_back({e, 4});  // pass it on to the other clients
+        if (g.host && e.kind != kShareLimited) g.share_out.push_back({e, kResends});  // pass it on to the other clients
       }
     } else if (h.type == kStuck) {
       if (size_t(n) < sizeof(Header) + size_t(h.count) * sizeof(StuckEntry)) continue;
@@ -810,7 +814,7 @@ void Receive(uint8_t* base) {
         if (g.stuck_seen.count(e.id)) continue;
         g.stuck_seen.insert(e.id);
         g.stuck_in.push_back({e, 300});
-        if (g.host) g.stuck_out.push_back({e, 4});  // pass it on to the other clients
+        if (g.host) g.stuck_out.push_back({e, kResends});  // pass it on to the other clients
       }
     } else if (g.host && h.type == kView) {
       if (h.count > 256 || size_t(n) < sizeof(Header) + 32 + size_t(h.count) * 4) continue;
@@ -2015,6 +2019,7 @@ void NetHostGiveObject(uint8_t* base, uint32_t prop, int player) {
   if (!NetIsHost() || prop == 0) return;
   if (player != LocalPlayerIndex(base)) {
     if (prop < 0x100u) g.items_of.insert({prop, player});
+    else if (prop < 0x10000u) {}  // a limited weapon: that PC tells what it has now (kShareLimited)
     else g.held_by[prop] = player;
   }
   EventEntry e{};
@@ -2215,11 +2220,14 @@ bool NetRemoteHolds(uint32_t prop) {
 std::vector<std::pair<uint32_t, int>> NetCarriedElsewhere() {
   std::vector<std::pair<uint32_t, int>> out(g.held_by.begin(), g.held_by.end());
   for (const auto& [item, player] : g.items_of) out.push_back({item, player});
+  for (const auto& [who, has] : g.limited)
+    if (has.second >= 0) out.push_back({who.second | uint32_t(std::min(has.second, 255)) << 8, who.first});
   return out;
 }
 void NetCarriedMoved(uint32_t what, int from) {
-  if (what < 0x100u) {
+  if (what < 0x10000u) {
     g.items_of.erase({what, from});
+    g.limited.erase({from, what & 0xFFu});
   } else if (const auto it = g.held_by.find(what); it != g.held_by.end() && it->second == from) {
     g.held_by.erase(it);
   }
@@ -2249,7 +2257,7 @@ void NetShare(uint8_t* base, ShareKind kind, const ShareInfo& info) {
   e.holds = info.holds ? 1 : 0;
   e.weapon = info.weapon;
   std::memcpy(e.pos, info.pos, 12);
-  g.share_out.push_back({e, 4});
+  g.share_out.push_back({e, kResends});
   ++g.shares_sent;
 }
 bool NetRemoteKeyAnalyzer() { return NetIsHost() && g.remote_key; }
@@ -2423,6 +2431,25 @@ bool ApplyStuck(PPCContext& frame_ctx, uint8_t* base, const StuckEntry& e) {
   return true;
 }
 
+// Shares and thrown items have no answer that says they came; the receiver
+// drops the ones it knows. They go out every 4 frames: four times at once, then
+// every 12 frames for 20 s, so a network that drops out for a while doesn't
+// lose a key for good (they went out for 0.27 s in all until 2026-12-27).
+bool ResendNow(int left) { return left > kResends - 4 || left % 3 == 0; }
+
+template <typename Entry>
+void SendEntries(uint8_t* base, const sockaddr_in& to, int type, const std::vector<Entry>& list, size_t per_packet) {
+  std::vector<uint8_t> pkt;
+  for (size_t at = 0; at < list.size(); at += per_packet) {
+    const size_t n = std::min(per_packet, list.size() - at);
+    const Header h = MakeHeader(base, decltype(kShare)(type), uint16_t(n));
+    pkt.resize(sizeof(h) + n * sizeof(Entry));
+    std::memcpy(pkt.data(), &h, sizeof(h));
+    std::memcpy(pkt.data() + sizeof(h), list.data() + at, n * sizeof(Entry));
+    SendTo(to, pkt.data(), pkt.size());
+  }
+}
+
 void StuckFrame(PPCContext& ctx, uint8_t* base) {
   for (auto it = g.stuck_in.begin(); it != g.stuck_in.end();) {
     if (ApplyStuck(ctx, base, it->e)) {
@@ -2436,17 +2463,12 @@ void StuckFrame(PPCContext& ctx, uint8_t* base) {
       ++it;
     }
   }
-  if (g.stuck_out.empty() || LD32(base, kLevelFrame) % 4 != 0) return;
+  if (g.stuck_out.empty() || LD32(base, kLevelFrame) % 4 != 0 || (g.host && g.clients.empty())) return;
   const auto send = [&](const sockaddr_in& to, int skip) {
     std::vector<StuckEntry> list;
     for (const auto& p : g.stuck_out)
-      if (int(p.e.id & 3) != skip && list.size() < 7) list.push_back(p.e);
-    if (list.empty()) return;
-    const Header h = MakeHeader(base, kStuck, uint16_t(list.size()));
-    std::vector<uint8_t> pkt(sizeof(h) + list.size() * sizeof(StuckEntry));
-    std::memcpy(pkt.data(), &h, sizeof(h));
-    std::memcpy(pkt.data() + sizeof(h), list.data(), list.size() * sizeof(StuckEntry));
-    SendTo(to, pkt.data(), pkt.size());
+      if (int(p.e.id & 3) != skip && ResendNow(p.sends_left)) list.push_back(p.e);
+    SendEntries(base, to, kStuck, list, 7);
   };
   if (g.host) {
     for (auto& [player, addr] : g.clients) send(addr, player);
@@ -2457,9 +2479,7 @@ void StuckFrame(PPCContext& ctx, uint8_t* base) {
     to.sin_addr.s_addr = htonl(g.host_ip);
     send(to, -1);
   }
-  size_t sent = 0;
-  for (auto& p : g.stuck_out)
-    if (sent++ < 7) --p.sends_left;
+  for (auto& p : g.stuck_out) --p.sends_left;
   g.stuck_out.erase(std::remove_if(g.stuck_out.begin(), g.stuck_out.end(),
                                    [](const State::PendingStuck& p) { return p.sends_left <= 0; }),
                     g.stuck_out.end());
@@ -2469,17 +2489,12 @@ void StuckFrame(PPCContext& ctx, uint8_t* base) {
 // host's own and the ones it passes on to every client but the one it came from.
 void SendShares(uint8_t* base) {
   if (g.share_out.empty() || LD32(base, kLevelFrame) % 4 != 0 || !g.role_known) return;
-  std::vector<uint8_t> pkt;
+  if (g.host && g.clients.empty()) return;  // nobody has joined yet: they wait
   auto send = [&](const sockaddr_in& to, int skip) {
     std::vector<ShareEntry> list;
     for (const auto& p : g.share_out)
-      if (int(p.e.origin) != skip && list.size() < 32) list.push_back(p.e);
-    if (list.empty()) return;
-    const Header h = MakeHeader(base, kShare, uint16_t(list.size()));
-    pkt.resize(sizeof(h) + list.size() * sizeof(ShareEntry));
-    std::memcpy(pkt.data(), &h, sizeof(h));
-    std::memcpy(pkt.data() + sizeof(h), list.data(), list.size() * sizeof(ShareEntry));
-    SendTo(to, pkt.data(), pkt.size());
+      if (int(p.e.origin) != skip && ResendNow(p.sends_left)) list.push_back(p.e);
+    SendEntries(base, to, kShare, list, 32);
   };
   if (g.host) {
     for (auto& [player, addr] : g.clients) send(addr, player);
@@ -2755,6 +2770,11 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
   TankSend(base);
   StuckFrame(ctx, base);
   for (const ShareEntry& e : g.share_in) {
+    if (e.kind == kShareLimited) {
+      auto& has = g.limited[{int(e.origin), uint32_t(e.weapon) & 0xFFu}];
+      if (e.seq > has.first) has = {e.seq, e.holds ? int(e.prop) : -1};
+      continue;
+    }
     ShareInfo info;
     info.prop = e.prop;
     info.objtype = e.objtype;
@@ -2953,7 +2973,7 @@ void NetItemTick(uint8_t* base, uint32_t prop) {
       std::memcpy(e.embed, base + LD32(base, obj + 108) + 4, 64);
     }
   }
-  g.stuck_out.push_back({e, 4});
+  g.stuck_out.push_back({e, kResends});
   REXKRNL_INFO("GECOOP net: item {} (id {:X}) came to rest on {:08X}; the others are told", e.weapon, id, e.parent);
 }
 

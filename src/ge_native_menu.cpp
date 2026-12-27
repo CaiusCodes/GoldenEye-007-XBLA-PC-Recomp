@@ -2679,6 +2679,35 @@ bool LocalPlayer(uint8_t* base, uint32_t player) {
 }
 }  // namespace
 
+// Is the player the card shows still in the session's list of players (as
+// sub_8216C178 goes through it)? The game keeps the pointer when one leaves.
+static bool CardPlayerThere(uint8_t* base) {
+  constexpr uint32_t kPlayers = 0x8307E930u, kNext = 4;
+  const uint32_t shown = LD32(base, kCardPlayer);
+  uint32_t p = LD32(base, kPlayers);
+  for (int n = 0; p != 0 && n < 64; ++n, p = LD32(base, p + kNext))
+    if (p == shown) return true;
+  return false;
+}
+
+// The card's page (update and draw) when that player has left: the game used
+// what was there before and crashed. Back to the lobby page.
+extern "C" REX_FUNC(sub_82106358) {
+  if (!CardPlayerThere(base)) {
+    constexpr uint32_t kNextMenu = 0x8272B364u;
+    if (static_cast<int32_t>(LD32(base, kNextMenu)) < 0) {
+      REXKRNL_INFO("GELOBBY the player on the card has left: back to the lobby");
+      ST32(base, kNextMenu, 31);
+    }
+    return;
+  }
+  __imp__sub_82106358(ctx, base);
+}
+extern "C" REX_FUNC(sub_820FE9E8) {
+  if (!CardPlayerThere(base)) return;
+  __imp__sub_820FE9E8(ctx, base);
+}
+
 // Update, hooked at 0x82106430 (before the card's row handling); true skips the
 // rest of the update (jumps to its epilogue).
 bool ge_card_update() {
@@ -3013,10 +3042,22 @@ namespace ge {
 // Each controller poll: outside the lobby nothing is pending.
 void MatchOptionsTableTick(uint8_t* base);  // below
 void MaxPlayersTick(uint8_t* base);         // below
+void LobbyNetTick(uint8_t* base, uint32_t menu);  // below
 void LobbyPollTick(uint8_t* base, uint32_t menu) {
   MatchOptionsTableTick(base);
   MaxPlayersTick(base);
   MultiplayerMenuSoundTick(base, menu);
+  LobbyNetTick(base, menu);
+  // The card went away under a name being typed (the match started): the
+  // typing ends as with Esc. It swallows all input, so nothing could be done
+  // in the match.
+  if ((g_card_capture || g_card_release > 0) && (menu != 37u || LD32(base, 0x82423E00u) != 90u)) {
+    if (g_card_capture) REXKRNL_INFO("GENAME the card has closed: the name being typed is dropped");
+    EndCapture();
+    g_capture_armed = false;
+    g_card_capture = false;
+    g_card_release = 0;
+  }
   if (menu == 31u || menu == 37u) return;
   g_client_ready = false;
   g_countdown_ms = 0;
@@ -3034,6 +3075,22 @@ void TestToggleReady() {
 // player said so.
 void ge_client_ready(PPCRegister& r3) { r3.u64 = g_client_ready ? 1 : 0; }
 
+// The host's countdown, every frame of the lobby page and of a player's card.
+static void HostCountdownTick(PPCContext& ctx, uint8_t* base) {
+  if (!g_countdown_ms) return;
+  if (!CanStart(ctx, base)) {
+    CancelCountdown(ctx, base, "not enough players");
+  } else if (PlayersNotReady(ctx, base) > 0) {
+    CancelCountdown(ctx, base, "a player is no longer ready");
+  } else if (g_track_sent && GetTickCount64() - g_countdown_ms >= kCountdownMs - 1000) {
+    SetTrackVar(ctx, base, 0);  // the others have it; the match starts with the number as it was
+    g_track_sent = false;
+  } else if (GetTickCount64() - g_countdown_ms >= kCountdownMs) {
+    g_countdown_ms = 0;  // the session may start the match now (ge_session_start_gate)
+    REXKRNL_INFO("GELOBBY countdown over: starting the match");
+  }
+}
+
 // Host page, every frame (0x821070E4, before the name-tab test). Runs the
 // countdown; true jumps to the page's START handling (0x82107210), which
 // highlights the tab and, on select, asks to start (ge_lobby_start_request).
@@ -3041,19 +3098,7 @@ void ge_client_ready(PPCRegister& r3) { r3.u64 = g_client_ready ? 1 : 0; }
 // button bits) is added to the select mask it tests (r17, normally 0xA000).
 bool ge_lobby_host_start(PPCRegister& r17) {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
-  if (g_countdown_ms) {
-    if (!CanStart(*ctx, base)) {
-      CancelCountdown(*ctx, base, "not enough players");
-    } else if (PlayersNotReady(*ctx, base) > 0) {
-      CancelCountdown(*ctx, base, "a player is no longer ready");
-    } else if (g_track_sent && GetTickCount64() - g_countdown_ms >= kCountdownMs - 1000) {
-      SetTrackVar(*ctx, base, 0);  // the others have it; the match starts with the number as it was
-      g_track_sent = false;
-    } else if (GetTickCount64() - g_countdown_ms >= kCountdownMs) {
-      g_countdown_ms = 0;  // the session may start the match now (ge_session_start_gate)
-      REXKRNL_INFO("GELOBBY countdown over: starting the match");
-    }
-  }
+  HostCountdownTick(*ctx, base);
   if (!OnStartTab(base) && !ButtonPressed(*ctx, base, kStartMask)) return false;
   r17.u64 = r17.u32 | kStartMask;
   return true;
@@ -3387,6 +3432,30 @@ uint32_t ReadHostVar(PPCContext& ctx, uint8_t* base, bool& ok) {
   return hp ? LD32(base, hp + kTrackVar + 12u) : 0u;
 }
 
+// Joining player, every frame of the lobby page and of a player's card: the
+// host's co-op choice. The match's start sets the host's number back to 0 (and
+// its "ready" with it) while this PC may still be on the page for a frame or
+// two; taken as "co-op off", this PC loaded another level than the others and
+// the games crashed (2026-12-27). So a 0 counts only once the host has not been
+// ready for a while. (A match without co-op has its music track there then.)
+void UpdateCoopSeen(PPCContext& ctx, uint8_t* base) {
+  static uint64_t host_ready_ms = 0;
+  constexpr uint64_t kStartResetMs = 3000;
+  const uint32_t hp = HostPlayer(ctx, base);
+  if (hp == 0) return;
+  const uint64_t now = GetTickCount64();
+  if (PlayerReady(base, hp)) host_ready_ms = now;
+  const uint32_t read = LD32(base, hp + kTrackVar + 12u);
+  if (read == 0 && CoopVarOn(g_coop_seen) && host_ready_ms != 0 && now - host_ready_ms < kStartResetMs) return;
+  if (read != g_coop_seen && (CoopVarOn(read) || CoopVarOn(g_coop_seen))) {
+    REXKRNL_INFO("GECOOP lobby: the host's choice is now co-op {} ({}, {}, respawns {}, pickups {})",
+                 CoopVarOn(read) ? "on" : "off", kCoopMissions[CoopVarMission(read)].name,
+                 kCoopDifficulties[CoopVarDifficulty(read)], kCoopRespawns[CoopVarRespawns(read)].name,
+                 kCoopPickups[CoopVarSeparatePickups(read) ? 1 : 0]);
+  }
+  g_coop_seen = read;
+}
+
 // suggested: the player count the chosen level suits when the host's limit is
 // over it (0: nothing to say).
 std::vector<CoopRow> BuildCoopRows(bool editable, uint32_t v, uint32_t max_players, uint32_t suggested) {
@@ -3493,6 +3562,14 @@ void KeepCoopMatchRules(PPCContext& ctx, uint8_t* base) {
     ctx.r3.u64 = 0;
     sub_820F6680(ctx, base);
   }
+  // No cheats of a match (No Radar and the like) either: with one on, the game
+  // does not save a finished mission. The other PCs take the host's.
+  constexpr uint32_t kCheatsOn = 0x82F60FB8u;
+  if (LD32(base, kCheatsOn) != 0) {
+    ctx.r3.u64 = 0;
+    sub_820EB1C0(ctx, base);
+    REXKRNL_INFO("GECOOP lobby: the match cheats are off for co-op");
+  }
   if (LD32(base, kMatchLength) != 0) ST32(base, kMatchLength, 0);
   if (LD32(base, kMatchMaxPlayers) > ge::mp::kClassicPlayers) ST32(base, kMatchMaxPlayers, ge::mp::kClassicPlayers);
 }
@@ -3502,6 +3579,36 @@ void KeepCoopMatchRules(PPCContext& ctx, uint8_t* base) {
 // r4 = editable). Outside a network session (split screen) they stay as they were.
 namespace ge {
 void MaxPlayersTick(uint8_t* base) { ge::mp::MenuTick(base, g_coop_on); }
+
+// Each controller poll, in the menus: the parts of the lobby that have to run
+// whichever of its pages is open.
+void LobbyNetTick(uint8_t* base, uint32_t menu) {
+  if (LD32(base, 0x82423E00u) != 90u) return;
+  const bool lobby = menu == 31u || menu == 37u;
+  if (!lobby && !g_countdown_ms) return;
+  PPCContext* ctx; uint8_t* b; getcb(ctx, b); (void)b;
+  const PPCContext saved = *ctx;
+  {
+    GuestFrame frame(*ctx);
+    if (InNetSession(*ctx, base)) {
+      const bool host = IsHost(*ctx, base);
+      if (host && !lobby) {
+        // Back on the lobby page. The host's "ready" stayed and the match
+        // started at once.
+        CancelCountdown(*ctx, base, "the host has left the lobby page");
+      } else if (host && menu == 37u) {
+        HostCountdownTick(*ctx, base);
+      } else if (!host) {
+        UpdateCoopSeen(*ctx, base);
+        // Co-op left on from a match this PC hosted earlier: if it becomes the
+        // host of this one, the lobby stays what it was.
+        if (g_coop_on) REXKRNL_INFO("GECOOP lobby: in another host's match, this PC's own co-op choice is off");
+        g_coop_on = false;
+      }
+    }
+  }
+  *ctx = saved;
+}
 }  // namespace ge
 extern "C" REX_FUNC(sub_82100E00) {
   const PPCContext entry = ctx;
@@ -3513,15 +3620,7 @@ extern "C" REX_FUNC(sub_82100E00) {
     v = CoopVarValue();
     PublishCoopChoice(ctx, base);  // the lobby page (menu 31) too
   } else if (net) {
-    bool ok = false;
-    const uint32_t read = ReadHostVar(ctx, base, ok);
-    if (ok && read != g_coop_seen && (CoopVarOn(read) || CoopVarOn(g_coop_seen))) {
-      REXKRNL_INFO("GECOOP lobby: the host's choice is now co-op {} ({}, {}, respawns {}, pickups {})",
-                   CoopVarOn(read) ? "on" : "off", kCoopMissions[CoopVarMission(read)].name,
-                   kCoopDifficulties[CoopVarDifficulty(read)], kCoopRespawns[CoopVarRespawns(read)].name,
-                   kCoopPickups[CoopVarSeparatePickups(read) ? 1 : 0]);
-    }
-    if (ok) g_coop_seen = read;
+    UpdateCoopSeen(ctx, base);
     v = g_coop_seen;
   }
   const uint32_t max_players = LD32(base, kMatchMaxPlayers);

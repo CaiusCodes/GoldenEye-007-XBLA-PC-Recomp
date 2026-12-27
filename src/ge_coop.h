@@ -268,7 +268,10 @@ bool SpectateSkipChrTick(uint8_t* base, uint32_t cur, uint32_t prop, bool guard_
 // by the PC whose Bond did it to the host, which passes it on to the others.
 enum ShareKind : uint8_t {
   kSharePickup = 1, kShareHeld = 2, kShareActivate = 3, kShareGadget = 4,
-  kShareBlownUp = 5  // planted plastique went off: explosions around every Bond from now on
+  kShareBlownUp = 5,  // planted plastique went off: explosions around every Bond from now on
+  // To the host only: how many of a limited weapon (weapon: a mine, a grenade,
+  // the Golden Gun) this Bond has now (prop; holds: it has the item at all).
+  kShareLimited = 6
 };
 struct ShareInfo {
   uint32_t prop = 0;
@@ -282,8 +285,8 @@ bool MissionItemPickup(const ShareInfo& info);  // a weapon object that is a key
 bool NetPortTaken();     // the co-op channel's port was taken; trying again
 bool NetPortGivenUp();   // host: and given up on, the mission has to end
 int NetPort();
-// Host: what another PC's Bond took and carries (a prop, or below 0x100 an item
-// number), with its player.
+// Host: what another PC's Bond took and carries (a prop, or below 0x10000 an item
+// number, with how many of it above the low byte), with its player.
 std::vector<std::pair<uint32_t, int>> NetCarriedElsewhere();
 void NetCarriedMoved(uint32_t what, int from);  // host: that player has it no more
 void NetHostGiveObject(uint8_t* base, uint32_t prop, int player);  // host: a guard's script gives a Bond an object

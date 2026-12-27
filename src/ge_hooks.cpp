@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "ge_coop.h"
 #include "ge_mp_players.h"
 #include "ge_init.h"   // PPCRegister/PPCContext + generated function decls
 #include "ge_gpu_detect.h"  // DisplayRefreshHz
@@ -3086,9 +3087,15 @@ constexpr uint32_t GE_CURRENT_STAGE = 0x82423E00u;  // boss g_StageNum
 constexpr uint32_t GE_TITLE_STAGE   = 90u;
 constexpr uint32_t GE_OFF_WATCH     = 0x2E8u;       // watch status (!=0 -> input disabled)
 constexpr uint32_t GE_OFF_DISABLED  = 0x80u;        // control-disabled flag (cutscene)
+constexpr uint32_t GE_OFF_DEAD      = 0x1E0u;       // dead or dying
+constexpr uint32_t GE_OFF_MP_MENU   = 0x2044u;      // the match's pause menu is open
 constexpr uint32_t GE_OFF_CAM_X     = 0x254u;       // camera yaw
 constexpr uint32_t GE_OFF_CAM_Y     = 0x264u;       // camera pitch
 constexpr uint32_t GE_OFF_CH_X      = 0x10A8u;      // crosshair X
+// Dead, or in the pause menu of a match: the game takes no look input then.
+static bool ge_player_not_looking(uint8_t* base, uint32_t player) {
+  return LD32(base, player + GE_OFF_DEAD) != 0 || LD32(base, player + GE_OFF_MP_MENU) != 0;
+}
 constexpr uint32_t GE_OFF_CH_Y      = 0x10ACu;      // crosshair Y
 constexpr uint32_t GE_OFF_GUN_X     = 0x10BCu;      // gun X
 constexpr uint32_t GE_OFF_GUN_Y     = 0x10C0u;      // gun Y
@@ -3851,7 +3858,7 @@ void ge_mouse_camera(uint8_t* base) {
     if (look_held) return;
   }
 
-  if (game_control_disabled) return;
+  if (game_control_disabled || ge_player_not_looking(base, player)) return;
 
   // The ordinary camera yaw is rebuilt from the tank body + turret every
   // simulation tick, so writing player->vv_theta (the on-foot mouse path)
@@ -4127,6 +4134,7 @@ void ge_pad_look(PPCRegister& r1, PPCRegister& r18, PPCRegister& f0, PPCRegister
   f0.f64 = 0.0;
   f11.f64 = 0.0;
   if (LD32(base, player + GE_OFF_DISABLED) || LD32(base, player + GE_OFF_WATCH)) return;
+  if (ge_player_not_looking(base, player)) return;
 
   // Radial deadzone: inside it nothing, then 0..1 from its edge to the outer
   // edge, shaped by the response curve (1 = linear).
@@ -7898,10 +7906,38 @@ bool ge_ce_p2_fog(PPCRegister& r3) {
   return false;
 }
 
+// "Pickup taken" from another PC (sub_8216BB10; message + 8 = the connection it came by):
+// it says which pickup, not who took it.
+static uint32_t g_pickup_from = 0xFFFFFFFFu;
+extern "C" REX_FUNC(sub_8216BB10) {
+  g_pickup_from = LD32(base, ctx.r3.u32 + 8u);
+  __imp__sub_8216BB10(ctx, base);
+  g_pickup_from = 0xFFFFFFFFu;
+}
+
+// Is player i one of the PC's the message came from? Never one of this PC's own
+// (this PC would have sent the message). known: the sender was found.
+static bool ge_pickup_sender_has(PPCContext& ctx, uint8_t* base, uint32_t i, bool& known) {
+  constexpr uint32_t kPeer = 12, kPeerLocal = 12, kPeerConnection = 16;
+  known = false;
+  uint32_t peer = 0;
+  {
+    ge::coop::GuestFrame frame(ctx);
+    ctx.r3.u64 = i;
+    sub_820CA3E8(ctx, base);  // the session's player with this number
+    peer = ctx.r3.u32 != 0 ? LD32(base, ctx.r3.u32 + kPeer) : 0;
+  }
+  if (peer == 0 || base[peer + kPeerLocal] != 0) return false;
+  known = g_pickup_from != 0xFFFFFFFFu && LD32(base, peer + kPeerConnection) == g_pickup_from;
+  return true;
+}
+
 // fix_network_armor_bug @0x8216BC1C (after `stw r12,0x64(r30)`): re-implements
 // the CE `cal_dam` armor hack (the patch ships its C source). When an armor prop
-// is processed, award it to the NEAREST player within 10m -- fixes armor not
-// being granted to remote players in network MP. r30 = armor prop pointer.
+// is processed, award it to the player who took it -- fixes armor not being
+// granted to remote players in network MP. That is the nearest one
+// on the PC that sent the message (CE: of all players, so a player standing
+// nearer than the one who took it got the armour here). r30 = armor prop.
 // Offsets from armor_fix_code.h: prop.type@+3, prop.pos@+0x58, prop.armorval@+0x84;
 // player coords ptr@+0x1AC, coord.pos@+0xC, player.armor@+0x1E8. Float consts:
 // 50.0@0x82000B90, 1000.0@0x8200371C (=10m), 1e6@0x82003F0C.
@@ -7916,9 +7952,19 @@ void ge_ce_armor_fix(PPCRegister& r30) {
   const float py = LDF32(base, prop + 0x5Cu);
   const float pz = LDF32(base, prop + 0x60u);
   int pick = -1;
+  bool from_sender = false;
   for (int i = 0; i < static_cast<int>(ge::mp::kMaxPlayers); ++i) {
     const uint32_t pl = LD32(base, ge::mp::kPlayerTable + i * 4u);
     if (!pl) continue;
+    bool known = false;
+    if (!ge_pickup_sender_has(*ctx, base, static_cast<uint32_t>(i), known)) continue;
+    if (known && !from_sender) {  // from here on only the sender's players
+      from_sender = true;
+      pick = -1;
+      nearest = LDF32(base, 0x82003F0Cu);
+    } else if (!known && from_sender) {
+      continue;
+    }
     const uint32_t coords = LD32(base, pl + 0x1ACu);
     const float dx = LDF32(base, coords + 0x0Cu) - px;
     const float dy = (LDF32(base, coords + 0x10u) - f50) - py;
@@ -7926,9 +7972,10 @@ void ge_ce_armor_fix(PPCRegister& r30) {
     const float test = sqrtf(dx * dx + dy * dy + dz * dz);
     if (test < nearest) { nearest = test; pick = i; }
   }
-  if (pick < 0 || nearest > f1000) return;  // nearest player >10m away (or none)
+  if (pick < 0 || (!from_sender && nearest > f1000)) return;  // nobody, or only guessed and >10m away
   const uint32_t winner = LD32(base, ge::mp::kPlayerTable + pick * 4u);
   STF32(base, winner + 0x1E8u, LDF32(base, prop + 0x84u));  // grant armorval
+  REXKRNL_INFO("GEARMOUR player {} took it on another PC{}", pick, from_sender ? "" : " (the nearest; sender not found)");
 }
 
 // increase_mp_characters: bump the unlocked MP character count from 0x21 to 0x32

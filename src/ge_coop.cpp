@@ -541,7 +541,9 @@ extern "C" REX_FUNC(sub_82107970) {
     if (g_debrief.result == 1 && row >= 0) {
       ge::coop::GuestFrame call(ctx);
       sub_82108D50(ctx, base);  // record it in this PC's save, as a solo mission's end does
-      REXKRNL_INFO("GECOOP debrief: mission recorded in this PC's save");
+      constexpr uint32_t kCheatsOn = 0x82F60FB8u;  // sub_82108D50 leaves the save alone then
+      REXKRNL_INFO("GECOOP debrief: mission {} in this PC's save",
+                   LD32(base, kCheatsOn) == 0 ? "recorded" : "not recorded, a cheat is on:");
     }
   }
   // Leaving the debrief: the game mode goes back to a match's as the lobby is

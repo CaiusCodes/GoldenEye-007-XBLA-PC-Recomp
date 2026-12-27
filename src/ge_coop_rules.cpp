@@ -487,6 +487,14 @@ static bool JustCameBack(uint8_t* base, int player, uint32_t pad) {
   return tile == 0 || base[tile + 3] == g_came_back[player].room;
 }
 
+// The weapons a mission has only so many of (kKeptAmmo's order), with
+// their ammo types.
+struct LimitedWeapon {
+  uint32_t item, ammo;
+};
+constexpr LimitedWeapon kLimited[] = {{26, 5}, {27, 9}, {28, 8}, {29, 7}, {30, 0}, {kGoldenGun, 13}};
+static int g_limited_told[std::size(kLimited)];  // what the host knows of this PC's Bond
+
 // Objects a guard's script gave this PC's Bond, taken once he is up.
 static std::vector<uint32_t> g_gifts;
 
@@ -497,6 +505,7 @@ void RulesStageStart(uint8_t* base, bool net, const LobbyChoice& lobby) {
   HatsReset();
   g_script_logged.clear();
   g_gifts.clear();
+  std::fill(std::begin(g_limited_told), std::end(g_limited_told), -1);
   std::fill(std::begin(g_came_back), std::end(g_came_back), CameBack{});
   std::fill(std::begin(g_seen_up), std::end(g_seen_up), false);
   g_start_rooms.clear();
@@ -600,6 +609,39 @@ static bool InLevel(uint8_t* base, uint32_t prop) {
   return false;
 }
 
+// How many of it this Bond has, the one in the hand too (it is off the count);
+// -1 without the item.
+static int LimitedHeld(uint8_t* base, uint32_t player, const LimitedWeapon& w) {
+  if (!Carries(base, player, 1, w.item)) return -1;
+  int n = w.ammo != 0 ? int(LD32(base, player + kAmmoHeld + 4 * w.ammo)) : 0;
+  for (uint32_t hand = 0; hand < 2 && w.ammo != 0; ++hand)
+    if (LD32(base, player + kHandItem + kHandSize * hand) == w.item)
+      n += std::max(0, int32_t(LD32(base, player + kHandMagazine + kHandSize * hand)));
+  return std::clamp(n, 0, 255);
+}
+static const LimitedWeapon* Limited(uint32_t item) {
+  for (const auto& w : kLimited)
+    if (w.item == item) return &w;
+  return nullptr;
+}
+
+// A client tells the host what its Bond has of them, when that changes: the
+// host cannot see another PC's Bond's inventory, and has to hand it over when
+// that Bond is out of the mission (HandOverFrame). Not while he is down.
+static void TellLimited(uint8_t* base, int me) {
+  if (NetIsHost() || LD32(base, kLevelFrame) % 30 != 11 || !Alive(base, Player(base, me))) return;
+  for (size_t i = 0; i < std::size(kLimited); ++i) {
+    const int n = LimitedHeld(base, Player(base, me), kLimited[i]);
+    if (n == g_limited_told[i]) continue;
+    g_limited_told[i] = n;
+    ShareInfo info;
+    info.weapon = int32_t(kLimited[i].item);
+    info.holds = n >= 0;
+    info.prop = uint32_t(std::max(n, 0));
+    NetShare(base, kShareLimited, info);
+  }
+}
+
 // Host: a Bond who is out of respawns, or whose PC has gone, carries mission
 // items nobody could get any more, and the mission could not be finished: a
 // Bond who is up gets them (over the message a guard's gift uses).
@@ -627,9 +669,17 @@ static void HandOverFrame(PPCContext& ctx, uint8_t* base) {
     own_given = down_since[me];
     for (const auto& [t, v] : Inventory(base, Player(base, me)))
       if ((t == 2 && v != 0) || (t == 1 && v >= kFirstMissionItem && v <= kLastMissionItem)) carried.push_back({v, me});
+    for (const auto& w : kLimited)
+      if (const int n = LimitedHeld(base, Player(base, me), w); n >= 0) carried.push_back({w.item | uint32_t(n) << 8, me});
   }
   for (const auto& [what, from] : carried) {
     if (from < 0 || from > 3 || !lost[from] || from == to) continue;
+    // No mines left of the one he had: nothing to hand over. (The Golden Gun
+    // and the detonator are worth having without.)
+    if (what < 0x10000u && (what & 0xFFu) >= kFirstExplosive && (what & 0xFFu) < kLastExplosive && what >> 8 == 0) {
+      NetCarriedMoved(what, from);
+      continue;
+    }
     REXKRNL_INFO("GECOOP hand-over: player {} is out of the mission and carried {:X}: player {} gets it", from, what, to);
     NetCarriedMoved(what, from);
     NetHostGiveObject(base, what, to);
@@ -652,9 +702,15 @@ void TakeGifts(PPCContext& ctx, uint8_t* base, int me) {
     // From a Bond who is out of the mission (HandOverFrame): an item by its
     // number, or an object that is on no list of the level any more. Straight
     // into the inventory, as a respawn puts back what a Bond keeps.
-    if (prop < 0x100u) {
-      if (Carries(base, player, 1, prop)) continue;
-      ctx.r3.u64 = prop;
+    if (prop < 0x10000u) {
+      const uint32_t item = prop & 0xFFu;
+      if (const LimitedWeapon* w = Limited(item); w != nullptr && w->ammo != 0 && prop >> 8 != 0) {
+        const uint32_t at = player + kAmmoHeld + 4 * w->ammo;
+        ST32(base, at, std::min(LD32(base, at) + (prop >> 8), 999u));
+        handed_over = true;
+      }
+      if (Carries(base, player, 1, item)) continue;
+      ctx.r3.u64 = item;
       sub_820C0E00(ctx, base);
       handed_over = true;
       continue;
@@ -684,7 +740,9 @@ void TakeGifts(PPCContext& ctx, uint8_t* base, int me) {
 // A guard's script gave a Bond an object (NetHostGiveObject): that Bond's PC
 // takes it, on the others it leaves the guard.
 void ObjectGiven(PPCContext& ctx, uint8_t* base, uint32_t prop, int player) {
-  if (prop >= kFirstMissionItem && prop <= kLastMissionItem) {  // an item by its number (HandOverFrame)
+  const uint32_t item = prop & 0xFFu;
+  if ((prop >= kFirstMissionItem && prop <= kLastMissionItem) ||
+      (prop < 0x10000u && Limited(item) != nullptr)) {  // an item by its number (HandOverFrame)
     if (player == LocalBond(base)) g_gifts.push_back(prop);
     return;
   }
@@ -748,6 +806,7 @@ void RulesFrame(PPCContext& ctx, uint8_t* base) {
       ShowLine(ctx, base, fmt::format("No co-op connection: UDP port {} is in use", NetPort()));
     }
   }
+  TellLimited(base, me);
   HandOverFrame(ctx, base);
   TakeGifts(ctx, base, me);
   CradleFall(ctx, base, me);
