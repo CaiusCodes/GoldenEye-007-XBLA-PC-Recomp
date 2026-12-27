@@ -956,7 +956,7 @@ void ge_mp_tab_stats(PPCRegister& r11) { r11.u64 = r11.u32 + 4 * kStatsSize * g_
 extern "C" REX_FUNC(sub_820EB5E8) {
   if (!Large()) return __imp__sub_820EB5E8(ctx, base);
   constexpr uint32_t kHovered = 0x8272B368u;
-  constexpr float kTop = 41.0f - kTabUp;
+  constexpr float kTop = 45.0f;  // the rows as drawn: 45 to 95
   const float x = LDF(base, 0x8272B37Cu), y = LDF(base, 0x8272B380u);
   ST32(base, kHovered, 0xFFFFFFFFu);
   if (x >= LDF(base, 0x8272C65Cu) || y >= kTop + 4 * kTabRow) {
