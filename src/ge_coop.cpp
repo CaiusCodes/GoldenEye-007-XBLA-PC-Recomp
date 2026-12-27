@@ -336,7 +336,20 @@ static void MissionEndFrame(PPCContext& ctx, uint8_t* base) {
   // host's end (sub_82180188: own state 8, then the end), so its player gets
   // the end screen and START back to the menus instead of a mission whose
   // guards no longer move.
-  if (!g_mission_ended && ge::coop::NetClientHostLost(base)) {
+  // And a client that has the mission's result but missed the match's end (its
+  // connection was down then; the host is in the menus by now).
+  constexpr uint32_t kMatchState = 0x830878DCu, kMatchOver = 11;
+  static uint32_t result_since = 0;
+  const uint32_t now = LD32(base, 0x82F1E71Cu);
+  bool end_missed = false;
+  if (!g_mission_ended && ge::coop::NetIsClient() && ge::coop::DebriefComing() && LD32(base, kMatchState) != kMatchOver) {
+    if (result_since == 0 || result_since > now) result_since = std::max(now, 1u);
+    end_missed = now - result_since > 180;
+    if (end_missed) REXKRNL_INFO("GECOOP the match's end never came, but the mission's result: this PC ends it");
+  } else {
+    result_since = 0;
+  }
+  if (!g_mission_ended && (end_missed || ge::coop::NetClientHostLost(base))) {
     g_mission_ended = true;
     ge::coop::GuestFrame call(ctx);
     ctx.r3.u64 = 8;
@@ -347,7 +360,7 @@ static void MissionEndFrame(PPCContext& ctx, uint8_t* base) {
   }
   if (!ge::coop::NetIsHost() || g_mission_ended) return;
   if (ge::coop::NetPortGivenUp()) {
-    EndCoopMission(ctx, base, "the co-op port could not be opened, another program has it", 4);
+    EndCoopMission(ctx, base, "the co-op port could not be opened", 4);
     return;
   }
   // A client's game asked for the level's end (its Bond's exit): the host's
@@ -467,6 +480,27 @@ extern "C" REX_FUNC(sub_820C21D8) {
                LD32(base, kHeldLongest + 4), best);
 }
 
+// The statistics page shows player 0's. A client's Bond is another: its
+// shots are counted on its own PC, its hits and kills on guards on the
+// host (which applies them), sent at the end (words 1-12: hits by body
+// part, kills, kills of each player). Put that together in player 0's
+// place for the debrief. Once: when the PC leaves the score screen, which its
+// player can do sooner with START.
+static void DebriefOwnStatistics(uint8_t* base) {
+  const int me = g_debrief.me;
+  if (me <= 0 || g_debrief.entry0_saved) return;
+  uint8_t mine[112];
+  std::memcpy(mine, base + kPlayerData + 112u * uint32_t(me), sizeof(mine));
+  const uint8_t* host = ge::coop::NetHostStats(me);
+  if (host != nullptr) std::memcpy(mine + 4, host + 4, 12 * 4);
+  std::memcpy(g_debrief.entry0, base + kPlayerData, sizeof(g_debrief.entry0));
+  std::memcpy(base + kPlayerData, mine, sizeof(mine));
+  g_debrief.entry0_saved = true;
+  g_debrief.kills = LD32(base, kPlayerData + 28u);
+  REXKRNL_INFO("GECOOP debrief: player {}'s statistics shown ({} shots, kills {}){}", me, LD32(base, kPlayerData),
+               LD32(base, kPlayerData + 28u), host != nullptr ? "" : "; the host's count of its hits never came");
+}
+
 static void DebriefFrame(PPCContext& ctx, uint8_t* base) {
   const int result = ge::coop::NetMissionResult();
   if (!REXCVAR_GET(ge_coop_debrief) || (result != 1 && result != 2) || LD32(base, kMatchStateAddr) != 11) return;
@@ -476,6 +510,10 @@ static void DebriefFrame(PPCContext& ctx, uint8_t* base) {
     g_debrief.result = result;
     g_debrief.stage = LD32(base, kStageNum);
     g_debrief.difficulty = int32_t(LD32(base, kSelectedDifficulty));
+    for (int i = 0; i < 4 && g_debrief.me < 0; ++i) {
+      const uint32_t p = LD32(base, kPlayerTable + 4u * uint32_t(i));
+      if (p != 0 && int32_t(LD32(base, p + 8528u)) >= 0) g_debrief.me = i;
+    }
     const int count = std::min(int32_t(LD32(base, kObjectiveLast)) + 1, 10);
     for (int i = 0; i < count; ++i) {
       ge::coop::GuestFrame call(ctx);
@@ -499,29 +537,7 @@ static void DebriefFrame(PPCContext& ctx, uint8_t* base) {
                  LD32(base, 0x82F1F41Cu));
   }
   if (g_debrief.state == 1 && ++g_debrief.frames == kLeaveAfterFrames) {
-    // The statistics page shows player 0's. A client's Bond is another: its
-    // shots are counted on its own PC, its hits and kills on guards on the
-    // host (which applies them), sent at the end (words 1-12: hits by body
-    // part, kills, kills of each player). Put that together in player 0's
-    // place for the debrief.
-    int me = -1;
-    for (int i = 0; i < 4 && me < 0; ++i) {
-      const uint32_t p = LD32(base, kPlayerTable + 4u * uint32_t(i));
-      if (p != 0 && int32_t(LD32(base, p + 8528u)) >= 0) me = i;
-    }
-    g_debrief.me = me;
-    if (me > 0) {
-      uint8_t mine[112];
-      std::memcpy(mine, base + kPlayerData + 112u * uint32_t(me), sizeof(mine));
-      const uint8_t* host = ge::coop::NetHostStats(me);
-      if (host != nullptr) std::memcpy(mine + 4, host + 4, 12 * 4);
-      std::memcpy(g_debrief.entry0, base + kPlayerData, sizeof(g_debrief.entry0));
-      std::memcpy(base + kPlayerData, mine, sizeof(mine));
-      g_debrief.entry0_saved = true;
-      g_debrief.kills = LD32(base, kPlayerData + 28u);
-      REXKRNL_INFO("GECOOP debrief: player {}'s statistics shown ({} shots, kills {}){}", me, LD32(base, kPlayerData),
-                   LD32(base, kPlayerData + 28u), host != nullptr ? "" : "; the host's count of its hits never came");
-    }
+    DebriefOwnStatistics(base);
     REXKRNL_INFO("GECOOP debrief: leaving the level for the debrief");
     ge::coop::GuestFrame call(ctx);
     sub_820AE4C0(ctx, base);  // as START on the score screen
@@ -531,6 +547,7 @@ static void DebriefFrame(PPCContext& ctx, uint8_t* base) {
 // The menu loop (every frame, in the menus and in a level: menu 12).
 extern "C" REX_FUNC(sub_82107970) {
   if (g_debrief.state == 1 && LD32(base, kMenuCurrent) == 12 && LD32(base, kLevelRunning) == 0) {
+    DebriefOwnStatistics(base);
     g_debrief.state = 2;
     const int row = MissionRow(base, g_debrief.stage);
     ST32(base, kGameMode, 1);
@@ -1011,18 +1028,21 @@ namespace ge::coop {
 bool RemapEndText(uint8_t* base, uint32_t& id) {
   if (id == 0xA022u) return RemapRespawnText(base, id);
   if ((id < 0xA011u || id > 0xA014u) && id != 0xA016u) return false;
-  const int result = NetMissionResult();
+  // 5: a guest whose host ended the match without a channel (its own message 4).
+  const int result = NetMissionResult() == 0 && NetNoAnswer() ? 5 : NetMissionResult();
   if (result == 0) return false;
   const bool title = id == 0xA016u;
   // 1 complete, 2 failed, 3 host lost (a client's own end, NetClientHostLost),
-  // 4 the host's co-op port is taken by another program (NetPortGivenUp).
+  // 4 the host's co-op port is taken by another program (NetPortGivenUp),
+  // or cannot be opened for another reason.
   const uint32_t mine = result == 3 ? 0xF0B4u + (title ? 1u : 0u)
-                        : result == 4 ? 0xF0B8u + (title ? 1u : 0u)
+                        : result >= 4 ? 0xF0B8u + (title ? 1u : 0u)
                                     : 0xF0B0u + (result == 1 ? 0u : 1u) + (title ? 2u : 0u);
   // The title is centred: two leading spaces keep the longer one clear of the
   // screen's "<" (it touched the M).
   const char* text = result == 3   ? (title ? "  CONNECTION LOST" : "Host left")
-                     : result == 4 ? (title ? "  NO CO-OP CONNECTION" : "Port in use")
+                     : result == 4 ? (title ? "  NO CO-OP CONNECTION" : NetPortInUse() ? "Port in use" : "Port blocked")
+                     : result == 5 ? (title ? "  NO CO-OP CONNECTION" : "No answer")
                      : result == 1 ? (title ? "  MISSION COMPLETE" : "Mission Complete")
                                    : (title ? "MISSION FAILED" : "Mission Failed");
   if (!ge::SetGameText(base, mine, text)) return false;

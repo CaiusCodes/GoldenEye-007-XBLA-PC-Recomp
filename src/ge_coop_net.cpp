@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -382,6 +383,7 @@ struct State {
   uint32_t host_ip = 0;  // host byte order
   bool acked = false;
   std::map<int, sockaddr_in> clients;  // host: player index -> address
+  std::vector<uint8_t> result_packet, stats_packet;  // host: the mission's end as last sent (NetMenuTick)
   std::map<uint32_t, GuardEntry> guards;  // client: latest state per prop
   uint32_t guards_frame = 0;
   uint32_t sent = 0, received = 0;
@@ -400,6 +402,10 @@ struct State {
   uint32_t hits_applied = 0, removals = 0;
   // Client: copies the host has removed, removed by their next chrTick here.
   std::set<uint32_t> remove_now;
+  // The first level frame after the host was not heard for a moment, and the
+  // removals held back since (HoldRemovals).
+  uint32_t gap_frame = 0;
+  std::vector<RemovedEntry> removals_held;
   // host: damage to clients' Bonds waiting to go out (each 3 times)
   struct PendingDamage {
     DamageEntry e;
@@ -543,6 +549,7 @@ void Close() {
 
 // any_port: a guest's channel can be on any port (the host answers to where a
 // packet came from), so a taken port does not matter there.
+int g_open_error = 0;  // why the channel's port could not be opened (0: it was)
 constexpr int kResends = 300;  // times a share or a thrown item may go out (see ResendNow)
 
 bool Open(bool any_port = false) {
@@ -558,6 +565,11 @@ bool Open(bool any_port = false) {
   if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
     REXKRNL_WARN("GECOOP net: cannot bind {}.{}.{}.{}:{}", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255,
                  REXCVAR_GET(ge_coop_net_port));
+#ifdef _WIN32
+    g_open_error = WSAGetLastError();
+#else
+    g_open_error = errno;
+#endif
     CloseSocket(s);
     return false;
   }
@@ -573,6 +585,7 @@ bool Open(bool any_port = false) {
   fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
 #endif
   g.sock = s;
+  g_open_error = 0;
   REXKRNL_INFO("GECOOP net: channel open on {}.{}.{}.{}:{}", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255,
                any_port ? std::string("any port") : std::to_string(REXCVAR_GET(ge_coop_net_port)));
   return true;
@@ -655,6 +668,35 @@ int ClientPlayer(const sockaddr_in& from) {
   return -1;
 }
 
+// Client: the host removed this guard: this PC's copy of it goes too.
+void RemoveGuard(uint8_t* base, const RemovedEntry& e) {
+  if (!g.removals_done.insert({e.prop, e.frame}).second) return;
+  if (const auto it = g.guards.find(e.prop); it != g.guards.end() && it->second.spawn == e.spawn) g.guards.erase(it);
+  // This PC's copy of it: the one made for it, or the stage's own guard.
+  const State::GuardKey key{e.prop, e.spawn};
+  uint32_t local = 0;
+  if (const auto m = g.local_of.find(key); m != g.local_of.end()) local = m->second;
+  else if (e.spawn == 0 && g.host_of.find(e.prop) == g.host_of.end()) local = e.prop;
+  UnmapGuard(key);
+  if (!GuestAddrOk(local)) return;
+  // Let this PC's game remove the guard as the host's did: chrTick sees
+  // hidden flag 0x20, removes the chr (sub_8211DE90) and frees the prop.
+  if (local == 0 || base[local] != 3) return;
+  const uint32_t chr = LD32(base, local + 8);
+  if (chr == 0 || LD32(base, chr + 28) == 0) return;
+  // Removed in its own next tick (NetTakeRemoval, the chrTick
+  // override), as the host's chrTick removed it there.
+  g.remove_now.insert(local);
+  ++g.removals;
+  REXKRNL_INFO("GECOOP net: host removed guard {:08X} (spawn {}); removing {:08X} here", e.prop, e.spawn, local);
+}
+
+// Client: after a break in the connection a guard's removal can come before what
+// the guard did last (a dropped weapon or key: ApplyEvents needs the guard, and
+// the drop comes with its next tick). Removals wait until the host has sent its
+// events again (every 10 frames).
+bool HoldRemovals(uint8_t* base) { return g.gap_frame != 0 && LD32(base, kLevelFrame) - g.gap_frame < 30; }
+
 void Receive(uint8_t* base) {
   std::array<uint8_t, 2048> buf;
   // A packet sent to a PC whose game has closed comes back here on Windows as an
@@ -717,6 +759,9 @@ void Receive(uint8_t* base) {
     ++g.received;
     {
       auto& heard = g.heard[g.host ? (h.type == kHello ? int(h.count) : sender) : 0];
+      if (!g.host && heard.first != std::chrono::steady_clock::time_point{} &&
+          std::chrono::steady_clock::now() - heard.first > std::chrono::milliseconds(400))
+        g.gap_frame = std::max(LD32(base, kLevelFrame), 1u);
       if (heard.second)
         REXKRNL_INFO("GECOOP net: {} heard again", g.host ? fmt::format("player {}", sender) : std::string("the host"));
       heard = {std::chrono::steady_clock::now(), false};
@@ -753,25 +798,11 @@ void Receive(uint8_t* base) {
       for (uint16_t i = 0; i < h.count; ++i) {
         RemovedEntry e;
         std::memcpy(&e, buf.data() + sizeof(Header) + i * sizeof(RemovedEntry), sizeof(e));
-        if (!g.removals_done.insert({e.prop, e.frame}).second) continue;
-        if (const auto it = g.guards.find(e.prop); it != g.guards.end() && it->second.spawn == e.spawn) g.guards.erase(it);
-        // This PC's copy of it: the one made for it, or the stage's own guard.
-        const State::GuardKey key{e.prop, e.spawn};
-        uint32_t local = 0;
-        if (const auto m = g.local_of.find(key); m != g.local_of.end()) local = m->second;
-        else if (e.spawn == 0 && g.host_of.find(e.prop) == g.host_of.end()) local = e.prop;
-        UnmapGuard(key);
-        if (!GuestAddrOk(local)) continue;
-        // Let this PC's game remove the guard as the host's did: chrTick sees
-        // hidden flag 0x20, removes the chr (sub_8211DE90) and frees the prop.
-        if (local == 0 || base[local] != 3) continue;
-        const uint32_t chr = LD32(base, local + 8);
-        if (chr == 0 || LD32(base, chr + 28) == 0) continue;
-        // Removed in its own next tick (NetTakeRemoval, the chrTick
-        // override), as the host's chrTick removed it there.
-        g.remove_now.insert(local);
-        ++g.removals;
-        REXKRNL_INFO("GECOOP net: host removed guard {:08X} (spawn {}); removing {:08X} here", e.prop, e.spawn, local);
+        if (HoldRemovals(base)) {
+          if (g.removals_done.count({e.prop, e.frame}) == 0) g.removals_held.push_back(e);
+        } else {
+          RemoveGuard(base, e);
+        }
       }
     } else if (!g.host && h.type == kEvents) {
       if (size_t(n) < sizeof(Header) + size_t(h.count) * sizeof(EventEntry)) continue;
@@ -1087,6 +1118,7 @@ void HostSend(uint8_t* base) {
   if (g.result != 0 && (g.result_sends++ < 120 || g.result_sends % 10 == 0)) {
     const Header h = MakeHeader(base, kResult, uint16_t(g.result));
     for (auto& [player, addr] : g.clients) SendTo(addr, &h, sizeof(h));
+    if (g.result <= 2) g.result_packet.assign(reinterpret_cast<const uint8_t*>(&h), reinterpret_cast<const uint8_t*>(&h + 1));
     std::vector<uint8_t> pkt(sizeof(Header) + sizeof(g.host_stats));
     const Header hs = MakeHeader(base, kStats, 4);
     std::memcpy(pkt.data(), &hs, sizeof(hs));
@@ -1095,6 +1127,7 @@ void HostSend(uint8_t* base) {
       const uint32_t kills = __builtin_bswap32(BondKills(i));  // word 7
       std::memcpy(pkt.data() + sizeof(hs) + 112 * i + 28, &kills, 4);
     }
+    g.stats_packet = pkt;
     for (auto& [player, addr] : g.clients) SendTo(addr, pkt.data(), pkt.size());
   }
 }
@@ -2514,8 +2547,44 @@ void SendShares(uint8_t* base) {
 static int g_port_tries = 0;  // times the channel could not be opened again this mission
 static std::chrono::steady_clock::time_point g_port_next;
 
+// Host, back in the menus: the mission's end goes out for a while longer. A
+// guest whose connection was down just then got the match's end from the game
+// but not the result: Game Over instead of its report, and nothing saved.
+struct Ending {
+  Socket sock = kNoSocket;
+  std::vector<sockaddr_in> to;
+  std::vector<uint8_t> result, stats;
+  std::chrono::steady_clock::time_point until, next;
+} g_ending;
+static void EndEnding() {
+  if (g_ending.sock != kNoSocket) CloseSocket(g_ending.sock);
+  g_ending = {};
+}
+void NetMenuTick(bool starting) {
+  if (g_ending.sock == kNoSocket) return;
+  const auto now = std::chrono::steady_clock::now();
+  // Not once the next mission's countdown runs: the same mission again would
+  // take it for its own end.
+  if (starting || now >= g_ending.until) return EndEnding();
+  if (now < g_ending.next) return;
+  g_ending.next = now + std::chrono::milliseconds(150);
+  double delay = 0;
+  for (const sockaddr_in& to : g_ending.to)
+    for (const auto* pkt : {&g_ending.stats, &g_ending.result})
+      if (!pkt->empty() && ImpairPacket(delay))
+        sendto(g_ending.sock, reinterpret_cast<const char*>(pkt->data()), int(pkt->size()), 0,
+               reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+}
+
 void NetStageStart(uint8_t* base) {
   (void)base;
+  EndEnding();  // (the port is this mission's)
+  if (!g_net && g.host && g.sock != kNoSocket && !g.clients.empty() && !g.result_packet.empty()) {
+    const auto now = std::chrono::steady_clock::now();
+    g_ending = {g.sock, {}, g.result_packet, g.stats_packet, now + std::chrono::seconds(20), now};
+    for (const auto& [player, addr] : g.clients) g_ending.to.push_back(addr);
+    g.sock = kNoSocket;
+  }
   Close();
   g_port_tries = 0;
   if (g_net && !Open()) g_port_next = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -2536,6 +2605,18 @@ bool NetPortRetry() {
 }
 bool NetPortTaken() { return g_net && g.sock == kNoSocket && g_port_tries >= 1; }
 bool NetPortGivenUp() { return NetIsHost() && g.sock == kNoSocket && g_port_tries >= 15; }
+// Taken by another program, or refused for another reason (Windows keeps some
+// ports for itself).
+bool NetPortInUse() {
+#ifdef _WIN32
+  return g_open_error == WSAEADDRINUSE;
+#else
+  return g_open_error == EADDRINUSE;
+#endif
+}
+// Client: the host never answered on the channel (it could not open its own, or
+// a firewall is in between).
+bool NetNoAnswer() { return NetIsClient() && !g.acked; }
 int NetPort() { return REXCVAR_GET(ge_coop_net_port); }
 
 // This PC's Bond in Streets' tank (move mode 0x82F1F8D4 = 1, the tank under
@@ -2750,6 +2831,10 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
   } else {
     ResolveGuards(ctx, base);
     ApplyEvents(ctx, base);
+    if (!g.removals_held.empty() && !HoldRemovals(base)) {
+      for (const RemovedEntry& e : g.removals_held) RemoveGuard(base, e);  // (repeats are known)
+      g.removals_held.clear();
+    }
     ClientSendHits(base);
     for (const DamageEntry& d : g.damage_in) ClientApplyDamage(ctx, base, d);
     g.damage_in.clear();

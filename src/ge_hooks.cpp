@@ -5345,12 +5345,13 @@ int CenterDots(float (&at)[4][2]) {
   if (stage == GE_TITLE_STAGE || stage >= 0x40u) return 0;
   if (LD32(base, GE_PAUSE_FLAG) != 0u) return 0;
   const bool several = LD32(base, ge::mp::kPlayerTable + 4u) != 0u;  // players[1]
+  if (several && (base[0x8272B3BDu] & 0x08u) != 0u) return 0;  // the match option Crosshairs Disabled
   int n = 0;
   for (uint32_t i = 0; i < ge::mp::kMaxPlayers && n < 4; ++i) {
     const uint32_t p = LD32(base, ge::mp::kPlayerTable + i * 4u);
     if (!p || ge_player_view(base, p) < 0) continue;
     if (LD32(base, p + GE_OFF_DISABLED) != 0u || LD32(base, p + GE_OFF_WATCH) != 0u ||
-        LD32(base, p + GE_OFF_AIM_MODE) != 0u || (several && LD32(base, p + 0x2044u) != 0u))  // +0x2044: paused
+        LD32(base, p + GE_OFF_AIM_MODE) != 0u || LD32(base, p + GE_OFF_DEAD) != 0u || (several && LD32(base, p + 0x2044u) != 0u))  // +0x2044: paused
       continue;
     // Size at +0x900, top left corner at +0x904, in 320 x 240 units.
     const float w = LD16(base, p + 0x900u) / 320.f, h = LD16(base, p + 0x902u) / 240.f;

@@ -803,7 +803,8 @@ void RulesFrame(PPCContext& ctx, uint8_t* base) {
     static uint32_t shown = 0;
     if (const uint32_t now = LD32(base, kLevelFrame); shown > now || now - shown > 300 || shown == 0) {
       shown = now;
-      ShowLine(ctx, base, fmt::format("No co-op connection: UDP port {} is in use", NetPort()));
+      ShowLine(ctx, base, fmt::format("No co-op connection: UDP port {} {}", NetPort(),
+                                      NetPortInUse() ? "is in use" : "cannot be opened"));
     }
   }
   TellLimited(base, me);

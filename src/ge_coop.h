@@ -62,6 +62,7 @@ bool NetIsHost();
 // hits on the host). ctx is the level frame's guest context (for calling game
 // functions).
 void NetStageStart(uint8_t* base);
+void NetMenuTick(bool starting);  // host, in the menus: the last mission's end again, for guests who missed it
 void NetFrame(PPCContext& ctx, uint8_t* base);
 
 // Client: put a guard where the host has it, just before its tick. False when
@@ -284,6 +285,8 @@ void NetShare(uint8_t* base, ShareKind kind, const ShareInfo& info);
 bool MissionItemPickup(const ShareInfo& info);  // a weapon object that is a key, a gadget or a document
 bool NetPortTaken();     // the co-op channel's port was taken; trying again
 bool NetPortGivenUp();   // host: and given up on, the mission has to end
+bool NetPortInUse();  // why it could not be opened
+bool NetNoAnswer();   // client: the host never answered
 int NetPort();
 // Host: what another PC's Bond took and carries (a prop, or below 0x10000 an item
 // number, with how many of it above the low byte), with its player.

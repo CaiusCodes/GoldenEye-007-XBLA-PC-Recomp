@@ -18,6 +18,7 @@
 // lookup (sub_82136AD8) from UTF-16 strings kept in guest memory.
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -2581,10 +2583,46 @@ void ge_lan_draw_refresh(PPCRegister& /*r3*/) {
   ctx->r5.u64 = keep5;
 }
 
+// The list of games found: 120 bytes each, the host's address at +32. The game
+// only ever adds to it. The search goes on while the screen is open (the SDK's
+// net_search_repeat) and every host answers again, so a game that has not
+// answered for a while is closed or has started: off the list.
+static std::map<std::array<uint8_t, 36>, uint64_t> g_lan_answered;
+extern "C" REX_FUNC(sub_8215EDF0) {  // a host's answer (r3; its address at +88)
+  std::array<uint8_t, 36> host;
+  std::memcpy(host.data(), base + ctx.r3.u32 + 88u, host.size());
+  g_lan_answered[host] = GetTickCount64();
+  __imp__sub_8215EDF0(ctx, base);
+}
+static void DropClosedGames(uint8_t* base) {
+  constexpr uint32_t kFound = 0x8307C78Cu, kGames = 0x83079898u, kGameSize = 120, kHost = 32;
+  constexpr uint64_t kSilentMs = 13000;  // three answers missed at the slowest
+  if (LD32(base, kLanState) != 2 || rex::cvar::GetFlagByName("net_search_repeat") != "true") return;
+  const uint64_t now = GetTickCount64();
+  uint32_t count = LD32(base, kFound);
+  if (count > 100) return;
+  for (uint32_t i = 0; i < count;) {
+    uint8_t* game = base + kGames + kGameSize * i;
+    std::array<uint8_t, 36> host;
+    std::memcpy(host.data(), game + kHost, host.size());
+    const uint64_t last = g_lan_answered.try_emplace(host, now).first->second;
+    if (now - last < kSilentMs) {
+      ++i;
+      continue;
+    }
+    std::memmove(game, game + kGameSize, kGameSize * (count - i - 1));
+    ST32(base, kFound, --count);
+    ST32(base, kLanHoveredGame, 0xFFFFFFFFu);
+    g_lan_answered.erase(host);
+    REXKRNL_INFO("GELAN join screen: a game stopped answering, off the list ({} left)", count);
+  }
+}
+
 // Update (sub_820F3310 entry): a select press on Refresh restarts the search
 // and skips this frame's update, so the press does not also join or create.
 bool ge_lan_refresh_update(PPCRegister& /*r3*/) {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  DropClosedGames(base);
   if (!g_string_block || LD32(base, kLanState) != 2) return false;
   const uint64_t keep3 = ctx->r3.u64;
   GuestFrame frame(*ctx);
@@ -3048,6 +3086,7 @@ void LobbyPollTick(uint8_t* base, uint32_t menu) {
   MaxPlayersTick(base);
   MultiplayerMenuSoundTick(base, menu);
   LobbyNetTick(base, menu);
+  ge::coop::NetMenuTick(g_countdown_ms != 0);
   // The card went away under a name being typed (the match started): the
   // typing ends as with Esc. It swallows all input, so nothing could be done
   // in the match.
@@ -3386,6 +3425,7 @@ constexpr const char* kCoopPickups[] = {"Shared", "Separate"};
 constexpr uint32_t kCoopVarTag = 0x4000u, kCoopVarTagMask = 0xF000u;
 constexpr uint32_t kMatchMaxPlayers = 0x82F61080u;  // synced to the other PCs by the lobby
 constexpr uint32_t kMatchScenario = 0x82F61084u;
+constexpr uint32_t kPlayersHere = 0x82F6107Cu;      // players in the lobby
 constexpr uint32_t kMatchLength = 0x8272B420u;      // game length row (0 = No Limit)
 constexpr uint32_t kLobbyHover = 0x82F610D0u;       // settings page: the game's hovered row
 constexpr float kLobbyRowY0 = 115.0f, kLobbyRowStep = 20.0f;
@@ -3573,6 +3613,35 @@ void KeepCoopMatchRules(PPCContext& ctx, uint8_t* base) {
   if (LD32(base, kMatchLength) != 0) ST32(base, kMatchLength, 0);
   if (LD32(base, kMatchMaxPlayers) > ge::mp::kClassicPlayers) ST32(base, kMatchMaxPlayers, ge::mp::kClassicPlayers);
 }
+
+// The match's own settings from before co-op was turned on, put back when it is
+// turned off again.
+struct MatchBefore {
+  bool kept = false;
+  uint32_t scenario = 0, length = 0, max_players = 0, cheats = 0;
+} g_before_coop;
+void KeepMatchBefore(PPCContext& ctx, uint8_t* base) {
+  sub_820EB128(ctx, base);  // the match cheats that are on, as bits
+  g_before_coop = {true, LD32(base, kMatchScenario), LD32(base, kMatchLength), LD32(base, kMatchMaxPlayers),
+                   ctx.r3.u32};
+}
+void PutMatchBack(PPCContext& ctx, uint8_t* base) {
+  if (!g_before_coop.kept) return;
+  g_before_coop.kept = false;
+  if (LD32(base, kMatchScenario) != g_before_coop.scenario) {
+    ctx.r3.u64 = g_before_coop.scenario;
+    sub_820F6680(ctx, base);
+  }
+  ST32(base, kMatchLength, g_before_coop.length);
+  // More than four only while nobody else is here: the ones who joined co-op
+  // are in a match made for four.
+  const uint32_t here = LD32(base, kPlayersHere);
+  uint32_t most = std::max(g_before_coop.max_players, here);
+  if (here > 1) most = std::min<uint32_t>(most, std::max<uint32_t>(ge::mp::kClassicPlayers, here));
+  ST32(base, kMatchMaxPlayers, most);
+  ctx.r3.u64 = g_before_coop.cheats;
+  sub_820EB1C0(ctx, base);
+}
 }  // namespace
 
 // Rows of the System Link settings page and lobby (r3 = the hovered row,
@@ -3674,13 +3743,19 @@ extern "C" REX_FUNC(sub_82100738) {
     switch (rows[row].action) {
       case kActToggle:
         // Not once others are in a match made for more than four.
-        if (!g_coop_on && ge::mp::Large() && LD32(base, 0x82F6107Cu) > 1) break;
+        if (!g_coop_on && ge::mp::Large() && LD32(base, kPlayersHere) > 1) break;
         g_coop_on = !g_coop_on;
-        if (g_coop_on) KeepCoopMatchRules(ctx, base);
+        if (g_coop_on) {
+          KeepMatchBefore(ctx, base);
+          KeepCoopMatchRules(ctx, base);
+        } else {
+          PutMatchBack(ctx, base);
+        }
         break;
       case kActMaxPlayers: {
         const uint32_t n = LD32(base, kMatchMaxPlayers);
-        ST32(base, kMatchMaxPlayers, dir > 0 ? (n >= 4 ? 2 : n + 1) : (n <= 2 ? 4 : n - 1));
+        const uint32_t least = std::clamp(LD32(base, kPlayersHere), 2u, 4u);  // not below who is here
+        ST32(base, kMatchMaxPlayers, dir > 0 ? (n >= 4 ? least : n + 1) : (n <= least ? 4 : n - 1));
         break;
       }
       case kActMission:
