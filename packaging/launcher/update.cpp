@@ -1,6 +1,6 @@
 // GoldenEye 007 XBLA PC Recomp - the update window (GoldenEye 007.exe --update).
 //
-// Opened by the game's Help & Options > Online Settings > Check for Updates
+// Opened by the game's Help & Options > Check for Updates
 // once the player chose Update Now (the game closes itself first). It asks
 // GitHub for the latest release (src/ge_update.h), downloads its ZIP into
 // resources\.update, checks it against the SHA-256 GitHub gives for it,

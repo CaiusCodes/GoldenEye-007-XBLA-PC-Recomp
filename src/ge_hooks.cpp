@@ -29,7 +29,7 @@
 #include "ge_init.h"   // PPCRegister/PPCContext + generated function decls
 #include "ge_gpu_detect.h"  // DisplayRefreshHz
 #include <rex/cvar.h>  // REXCVAR_* (mouse-look settings)
-#include <rex/audio/downmix.h>  // SetOutputFocused (Mute When Unfocused)
+#include <rex/audio/downmix.h>  // SetOutputFocused (Mute in Background)
 #include <rex/logging/api.h>  // FlushLogging (crash / closing lines)
 #include <rex/kernel/xam/ge_online_control.h>  // GeNetworkGameActive
 #include <rex/ui/keybinds.h>     // ParseVirtualKey (keyboard rebinding)
@@ -238,7 +238,7 @@ std::wstring LauncherPath() {
   return std::filesystem::is_regular_file(script, ec) ? script.wstring() : std::wstring();
 }
 
-// Help & Options > Other Settings > Run Setup Again: open setup through the
+// Help & Options > Run Setup Again: open setup through the
 // script and end the game (settings are saved by the caller). Started like
 // Update Now: none of the game's open files and sockets (its LAN ports) live on
 // in setup, which becomes the game again when Play is pressed.
@@ -501,7 +501,7 @@ std::wstring LauncherPath() {
   return std::filesystem::is_regular_file(launcher, ec) ? launcher.wstring() : std::wstring();
 }
 
-// Help & Options > Video Settings > Run Setup Again: open the launcher's setup
+// Help & Options > Run Setup Again: open the launcher's setup
 // window and end the game (settings are saved by the caller).
 void RunSetupAgain() {
   const std::wstring launcher = LauncherPath();
@@ -2281,7 +2281,7 @@ REXCVAR_DEFINE_DOUBLE(ge_menu_sensitivity, 1.0, "Input",
                       "Mouse sensitivity in menus").range(0.05, 20.0);
 REXCVAR_DEFINE_DOUBLE(ge_aim_turn_distance, 0.4, "Input",
                       "Crosshair travel in aim-mode before the camera turns [0-1]").range(0.0, 1.0);
-// Weapon Sway (Other Settings, one row for mouse and controller). On (the game's own
+// Weapon Sway (Gameplay, one row for mouse and controller). On (the game's own
 // feel): turning drifts the gun AND the aim point shots go to, so a fixed
 // centre crosshair is not where shots land while turning. Off (issue #26): both
 // stay centred when not aiming (mouse: ge_mouse_camera; controller:
@@ -2309,7 +2309,7 @@ static void ge_mouse_turn_add(uint32_t player, float yaw_deg, float pitch_deg) {
   g_mouse_turn_yaw += yaw_deg;
   g_mouse_turn_pitch += pitch_deg;
 }
-// Vibration (the game's Gamepad Settings page). The game sends every pad's motor speeds each
+// Vibration (the game's Gamepad Settings page, Gamepad Controls in the menu). The game sends every pad's motor speeds each
 // frame through one XInputSetState wrapper (sub_824082F8, called from the pad
 // loop in sub_823B2548), so zeroing the speeds just before its
 // XamInputSetState call stops rumble for every pad and every input driver
@@ -2653,7 +2653,7 @@ LRESULT CALLBACK GeRawWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return 0;
   }
   if (msg == WM_TIMER) {
-    rex::audio::SetOutputFocused(ge_game_has_focus());  // Mute When Unfocused
+    rex::audio::SetOutputFocused(ge_game_has_focus());  // Mute in Background
     ge_update_mouse_capture();
     return 0;
   }
@@ -2771,7 +2771,7 @@ void ge_mouse_thread() {
   SDL_AddEventWatch(ge_mouse_event_watch, nullptr);
   REXKRNL_INFO("GEMOUSE thread up: SDL event watch");
   for (;;) {  // ~60Hz capture-state poll, like the Windows timer
-    rex::audio::SetOutputFocused(ge_game_has_focus());  // Mute When Unfocused
+    rex::audio::SetOutputFocused(ge_game_has_focus());  // Mute in Background
     ge_update_mouse_capture();
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
   }
@@ -3018,7 +3018,7 @@ bool ge_skip_joke_screen(PPCRegister& /*r3*/) { return true; }
 // following the Xbox profile's Y inversion.
 void ge_look_default(PPCRegister& r5) { r5.u64 = 1; }
 
-// Camera Bob (Other Settings; the setting is ge_view_bob). The head update
+// Camera Bob (Gameplay; the setting is ge_view_bob). The head update
 // sub_820AEB80 (the N64's bheadUpdate) builds the eye's offset (r1+96), look
 // (r1+112) and up (r1+80) vectors from
 // Bond's walk animation and idle breathing, then hands them on at 0x820AF08C.
@@ -5126,7 +5126,7 @@ void ge_screen_ratio_tick(uint8_t* base) {
   REXKRNL_INFO("GERATIO window {}x{} -> screen ratio {}", rc.right, rc.bottom, kName[ratio]);
 }
 
-// Watch Options tab: Show Crosshair is added as draw row 3 (selection 5) and the
+// Watch Options tab: Centre Dot is added as draw row 3 (selection 5) and the
 // game's rows from Show Aim Crosshair down move one place (ge_native_menu.cpp);
 // Screen Letterbox and Screen Ratio are not drawn (the row loop in sub_820C61A8,
 // checked at 0x820C69F8, stops after draw row 8) and up/down wraps within
@@ -5347,9 +5347,9 @@ bool MenuCrosshairInWindow(float w, float h, float& x, float& y, float& unit_px)
 }  // namespace ge
 
 // Other Settings rows: see ge_other_rows_draw / ge_other_row_select in
-// ge_native_menu.cpp (Screen Ratio hidden, Show Crosshair added).
+// ge_native_menu.cpp (Screen Ratio hidden, Centre Dot added).
 
-// Show Crosshair (ge_center_dot): the white centre dot is drawn by the overlay
+// Centre Dot (ge_center_dot): the white centre dot is drawn by the overlay
 // (ge_postfx.cpp) only while the local player is in control in a mission:
 // not on the front end, paused (watch), in a cutscene or aiming (the game draws
 // its own crosshair then).
@@ -6173,7 +6173,7 @@ int ge_watch_row(uint8_t* base, uint32_t tab, float x, float y) {
       if (x < 230.f || x > 1160.f) return -1;
       if (y >= 88.f && y <= 136.f) return 0;
       if (y >= 150.f && y <= 200.f) return 1;
-      for (int r = 3; r <= 10; ++r)  // 5 = Show Crosshair; 11 (ratio) is hidden
+      for (int r = 3; r <= 10; ++r)  // 5 = Centre Dot; 11 (ratio) is hidden
         if (std::fabs(y - (268.f + 45.f * (r - 3))) <= 22.f) return r;
       return -1;
     default:

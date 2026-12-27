@@ -77,7 +77,7 @@ You only do this once. After that, the game starts straight away.
 
 Windows may warn you the first time because the program isn't signed. Choose **More info**, then **Run anyway**.
 
-**To change your setup later:** choose **Help & Options → Other Settings → Run Setup Again** in the game.
+**To change your setup later:** choose **Help & Options → Run Setup Again** in the game.
 
 **Steam Deck:** see [Steam Deck setup](docs/steam-deck.md).
 

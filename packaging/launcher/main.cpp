@@ -5,9 +5,9 @@
 //                                     needed file is missing)
 //   GoldenEye 007.exe --setup         open the setup window (as does holding
 //                                     Shift while opening it, or the game's
-//                                     Video Settings > Run Setup Again)
-//   GoldenEye 007.exe --update        the update window (the game's Online
-//                                     Settings > Check for Updates > Update Now):
+//                                     Run Setup Again)
+//   GoldenEye 007.exe --update        the update window (the game's Help &
+//                                     Options > Check for Updates > Update Now):
 //                                     installs the latest release's program files
 //
 // GE_UPDATE_API (environment, for testing) points --update and the game's

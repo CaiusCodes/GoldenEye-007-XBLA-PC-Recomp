@@ -56,13 +56,13 @@ FIRST-TIME SETUP
    game straight away.
 
    "Start in fullscreen" is ticked to begin with; untick it to play in a
-   window. You can switch at any time in Help & Options > Video Settings.
+   window. You can switch at any time in Help & Options > Video.
 
 To open setup again (a new copy of the package, or a broken import):
 
   ./"GoldenEye 007.sh" --setup [package]
 
-or in the game: Help & Options > Other Settings > Run Setup Again.
+or in the game: Help & Options > Run Setup Again.
 
 Without a window (over SSH, in a script), which imports and does not start
 the game:

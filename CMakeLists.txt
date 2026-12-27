@@ -174,7 +174,7 @@ if(WIN32)
     target_link_libraries(ge PRIVATE windowscodecs ole32)
     # Check for Updates (src/ge_update.h): WinHTTP and CNG's SHA-256.
     target_link_libraries(ge PRIVATE winhttp bcrypt)
-    # Online Settings > LAN Address (src/ge_lan_adapters.cpp): the network names.
+    # LAN Play > LAN Address (src/ge_lan_adapters.cpp): the network names.
     target_link_libraries(ge PRIVATE iphlpapi ws2_32)
     # [lan-check] log lines (src/ge_lan_diagnostics.cpp): firewall rules, network profiles.
     target_link_libraries(ge PRIVATE oleaut32)

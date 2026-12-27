@@ -80,7 +80,7 @@ struct ExtraDef {
   const wchar_t* detail;
 };
 const ExtraDef kExtraDefs[4] = {
-    {L"START IN FULLSCREEN", L"You can switch at any time in Help & Options > Video Settings."},
+    {L"START IN FULLSCREEN", L"You can switch at any time in Help & Options > Video."},
     {L"CREATE DESKTOP SHORTCUT", L"Adds a GoldenEye 007 icon to your desktop that opens this folder's game."},
     {L"100% GAME COMPLETION", L"Unlocks every mission on every difficulty, 007 mode and all cheats."},
     {L"ALLOW LAN PLAY THROUGH WINDOWS FIREWALL",

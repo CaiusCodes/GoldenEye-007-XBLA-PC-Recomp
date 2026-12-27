@@ -219,7 +219,7 @@ REXCVAR_DEFINE_INT32(gpu_native_debug_clear, 0, "GPU",
 REXCVAR_DEFINE_STRING(gpu_native_screenshot, "", "GPU",
                       "Native renderer test: save the next picture the game shows to <exe>\\screenshots\\<name>.bmp "
                       "(then cleared). The test pipe sets it with CVAR=gpu_native_screenshot=<name>");
-// Frame Rate (HIGHFPS-NOTES.md): see "Frame interpolation" below. Settings > Video Settings.
+// Frame Rate (HIGHFPS-NOTES.md): see "Frame interpolation" below. Help & Options > Video.
 // The game itself always runs at 60; above 60 the renderer draws extra pictures between its
 // frames with every moving thing (camera, characters, doors) placed in between (interpolated).
 REXCVAR_DEFINE_INT32(ge_frame_rate, 60, "Video",

@@ -74,7 +74,7 @@ void SetUpscalingChangedHandler(std::function<void()> handler);
 void ApplyDiagnostics();
 // Windowed mode: resize the game window's client area (call on the UI thread).
 void ResizeGameWindow(int w, int h);
-// Native Video Settings page: resize the window for a chosen resolution.
+// Native Video page: resize the window for a chosen resolution.
 void SetWindowSizeHandler(std::function<void(int, int)> handler);
 // Start the raw-mouse + cursor-capture thread at startup. Implemented in
 // ge_hooks.cpp.
@@ -383,7 +383,7 @@ class GeApp : public rex::ReXApp {
     // stays hidden except while the PC menu is open.
     if (window()) window()->SetCursorVisibility(rex::ui::Window::CursorVisibility::kHidden);
     if (ge::MigrateKeymap()) PersistConfig();
-    // Windowed size chosen on the Video Settings page. The SDK's own
+    // Windowed size chosen on the Video page. The SDK's own
     // window_width/height stay 1280x720: it also uses them as the guest video
     // mode, which must not change.
     {

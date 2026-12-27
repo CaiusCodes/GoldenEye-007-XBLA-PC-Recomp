@@ -1,4 +1,4 @@
-// ge - this PC's network adapters, for Online Settings' LAN Address row.
+// ge - this PC's network adapters, for LAN Play's LAN Address row.
 #pragma once
 
 #include <cstdint>

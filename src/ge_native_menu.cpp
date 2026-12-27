@@ -1,18 +1,20 @@
 // ge - native PC settings pages inside the game's own Help & Options menu.
 //
 // Help & Options (menu 33) normally lists five rows from a table of text ids at
-// 0x8272C344. We give it eleven:
-//   How to Play | Keyboard & Mouse | Gamepad Settings | Gamepad Look |
-//   Video Settings | Audio Settings | Online Settings | Other Settings |
-//   Check for Updates | Credits | Done
+// 0x8272C344. We give it ten:
+//   How to Play | Controls | Video | Audio | Gameplay | LAN Play |
+//   Check for Updates | Run Setup Again | Credits | Done
+// (Run Setup Again only where there is a launcher to open), and Controls shows a
+// second list on the same menu:
+//   Keyboard & Mouse | Gamepad Controls | Gamepad Sticks | Hold to Crouch | Done
 // The PC rows open the game's Other Settings page (menu 35) with a page
 // flag set; while the flag is set, the Other Settings draw and update
 // functions are skipped and our own rows are drawn with the game's own text,
 // highlight and sound routines, and driven by the game's menu cursor and
 // buttons, so the pages look and behave like the rest of the menus.
-// Audio Settings and Other Settings are both the game's own Other Settings
-// page: Audio Settings shows only its two volume bars, Other Settings only the
-// rows below them (see "Other Settings" further down).
+// Audio and Gameplay are both the game's own Other Settings page: Audio shows
+// only its two volume bars, Gameplay only the rows below them (see "Other
+// Settings" further down). Gamepad Controls is the game's Gamepad Settings page.
 //
 // New text uses ids 0xF000 and up, answered by a hook on the game's string
 // lookup (sub_82136AD8) from UTF-16 strings kept in guest memory.
@@ -66,7 +68,7 @@
 #include <atomic>
 #include <mutex>
 
-#include "ge_lan_adapters.h"  // Online Settings' LAN Address
+#include "ge_lan_adapters.h"  // LAN Play's LAN Address
 #if defined(_WIN32)
 #include "ge_update.h"      // Check for Updates (WinHTTP; the launcher exe installs)
 #else
@@ -137,14 +139,14 @@ constexpr uint32_t kCustomBase = 0xF000;
 constexpr uint32_t kCustomCount = 256;
 constexpr uint32_t kCustomChars = 64;
 uint32_t g_string_block = 0;  // guest address of kCustomCount * kCustomChars UTF-16 chars
-uint32_t g_help_table = 0;    // guest address of our Help & Options table (kHelpRows ids)
+uint32_t g_help_table = 0;    // guest address of our Help & Options table (HelpRows() ids)
 std::vector<std::string> g_custom_text(kCustomCount);
 
 bool EnsureGuestBlocks(uint8_t* base) {
   if (g_string_block) return true;
   auto* mem = rex::system::kernel_state()->memory();
   g_string_block = mem->SystemHeapAlloc(kCustomCount * kCustomChars * 2);
-  g_help_table = mem->SystemHeapAlloc(16 * 4);  // Help & Options rows (ten used)
+  g_help_table = mem->SystemHeapAlloc(16 * 4);  // Help & Options rows (ten at most)
   if (!g_string_block || !g_help_table) return false;
   std::memset(base + g_string_block, 0, kCustomCount * kCustomChars * 2);
   return true;
@@ -176,6 +178,10 @@ enum : uint32_t {
   kTxtGamepadLook,
   kTxtAudio,
   kTxtLevelTitles,  // three: Dam, Frigate, Depot
+  kTxtControls = kTxtLevelTitles + 3,
+  kTxtGameplay,
+  kTxtSetup,
+  kTxtHoldCrouch,
   kTxtFirstDynamic = kCustomBase + 16,  // page labels and values, rewritten per frame
 };
 
@@ -186,7 +192,7 @@ std::function<void()> g_restart;
 std::function<void(int, int)> g_window_size;
 
 // ---------------------------------------------------------------- pages ---
-enum class Page { None, Keyboard, Video, PostFx, Online, Bindings1, Bindings2, Update, Gamepad };
+enum class Page { None, Keyboard, Video, PostFx, Online, Bindings1, Bindings2, Update, Gamepad, Quality, Setup };
 Page g_page = Page::None;
 bool g_leave_page = false;  // a Done row asked to go back to Help & Options
 
@@ -203,9 +209,10 @@ struct Row {
   const char* cvar = nullptr;
   std::vector<Choice> choices;          // Choice
   float min = 0, max = 1, step = 0.1f;  // Slider
-  std::function<void()> action;         // Action; Toggle / Choice: after the change
+  std::function<void()> action;         // Action; Toggle / Choice / Slider: after the change
   std::function<std::string()> value;   // Label / custom value text
   int max_len = 15;                     // Text
+  bool off = false;                     // does nothing now: drawn faint, not selectable
 };
 
 std::string GetS(const char* cvar) { return rex::cvar::GetFlagByName(cvar); }
@@ -309,7 +316,7 @@ std::vector<WindowSize> OfferedWindowSizes(const std::string& ratio) {
 }
 // The renderer this run started with: -1 not known yet, 0 classic, 1 native.
 int g_renderer_active = -1;
-// Leaving the Video page with a different Render Scale: save and restart now
+// Leaving the Video pages with a different Render Scale: save and restart now
 // (the emulated GPU reads the scale only when it starts).
 void RestartIfRenderScaleChanged() {
   if (g_render_scale_active && DesiredRenderScale() != g_render_scale_active && g_restart) {
@@ -317,7 +324,7 @@ void RestartIfRenderScaleChanged() {
   }
 }
 
-// ------------------------------------------------- Online: LAN Address ---
+// ----------------------------------------------- LAN Play: LAN Address ---
 // LAN Address picks net_address: Automatic ("") or one of this PC's networks.
 // The LAN code reads net_address once, so leaving the page with a different
 // choice restarts the game, as Render Scale does.
@@ -382,8 +389,13 @@ void RestartIfNetAddressChanged() {
 }
 
 std::vector<Row> BuildPage(Page page);
+// Video's Screen Letterbox row: the game's own option, read and changed by its own
+// functions in UpdatePage / DrawPage, where the guest registers are at hand.
+bool g_cycle_letterbox = false;
+std::string g_letterbox_text;
+void ReadLetterbox(PPCContext& ctx, uint8_t* base);
 void CycleName(int dir);  // the player card's name list (below)
-int g_name_arrow = 0;     // Online Settings' Player Name arrow pointed at: -1, 1, 0 none
+int g_name_arrow = 0;     // LAN Play's Player Name arrow pointed at: -1, 1, 0 none
 
 
 // Editing state.
@@ -404,7 +416,7 @@ constexpr int kRowsAtFullSpacing = 10;  // more rows are drawn closer, so the la
 constexpr float kSliderW = 60.0f;  // short enough for the value to fit the 4:3 page
 constexpr float kSliderH = 12.0f;
 
-// Online Settings' Player Name row: "<" and ">" either side of the name step
+// LAN Play's Player Name row: "<" and ">" either side of the name step
 // through the same name list as the player card. The ">" stays where a
 // 15-character name ends, so it does not move as names change length.
 // Menu units, as the page's rows.
@@ -495,7 +507,7 @@ void AddAction(std::vector<Row>& rows, const char* label, std::function<void()> 
 }
 
 // ---------------------------------------------------- Check for Updates ---
-// Online Settings > Check for Updates opens Page::Update, and only then is
+// Help & Options > Check for Updates opens Page::Update, and only then is
 // GitHub asked (on a worker thread, src/ge_update.h) whether a newer release
 // exists; nothing is checked at start or in the background. "Update Now"
 // (front end only, never in a LAN / online game) starts the launcher with
@@ -705,16 +717,18 @@ std::vector<Row> BuildPage(Page page) {
   std::vector<Row> rows;
   switch (page) {
     case Page::Keyboard: {
-      rows.push_back(Row{RowKind::Toggle, "Invert Look Up/Down:", "ge_invert_y"});
-      rows.push_back(Row{RowKind::Toggle, "Invert Look Left/Right:", "ge_invert_x"});
+      // The two switches first; that also keeps the sliders' numbers clear of the
+      // crest picture beside the first two rows.
       rows.push_back(Row{RowKind::Toggle, "Mouse Look:", "ge_mouselook_enable"});
+      rows.push_back(Row{RowKind::Toggle, "Keyboard Controls:", "ge_keyboard_enable"});
       AddSlider(rows, "Mouse Sensitivity:", "ge_mouse_sens", 0.1f, 5.0f, 0.05f);
       AddSlider(rows, "Precise Aim Sensitivity:", "ge_aim_sens", 0.1f, 1.5f, 0.05f);
-      // (Weapon Sway, one setting for mouse and controller, is on Other Settings.)
-      rows.push_back(Row{RowKind::Toggle, "Hold to Crouch:", "ge_hold_crouch"});  // on both pages: one setting
-      rows.push_back(Row{RowKind::Toggle, "Keyboard Controls:", "ge_keyboard_enable"});
-      AddAction(rows, "Key Bindings: Movement", [] { g_page = Page::Bindings1; });
-      AddAction(rows, "Key Bindings: Buttons", [] { g_page = Page::Bindings2; });
+      rows.push_back(Row{RowKind::Toggle, "Invert Look Up/Down:", "ge_invert_y"});
+      rows.push_back(Row{RowKind::Toggle, "Invert Look Left/Right:", "ge_invert_x"});
+      // (Hold to Crouch, one setting for keyboard and controller, is on Controls;
+      // Weapon Sway, one for mouse and controller, on Gameplay.)
+      AddAction(rows, "Keys: Movement & Menus", [] { g_page = Page::Bindings1; });
+      AddAction(rows, "Keys: Weapons", [] { g_page = Page::Bindings2; });
       // The way back to the keys a row can't take: the wheel pair, two keys on one
       // action, and Esc for the pause menu (Esc cancels "Press a key...").
       AddAction(
@@ -726,8 +740,8 @@ std::vector<Row> BuildPage(Page page) {
     case Page::Gamepad: {
       // Modern stick look (ge_hooks.cpp, ge_pad_look): the look stick turns the
       // camera directly, for every pad. The speed and deadzone rows only matter
-      // with it on. Up/down inversion stays the game's own Look Up/Down option
-      // (Gamepad Settings), so each player keeps their own.
+      // with it on, and are faint until then. Up/down inversion stays the game's own
+      // Look Up/Down option (Gamepad Controls), so each player keeps their own.
       rows.push_back(Row{RowKind::Toggle, "Modern Stick Look:", "ge_pad_modern_look"});
       // Second row: a short value, clear of the crest picture at the top right.
       AddAction(
@@ -745,8 +759,9 @@ std::vector<Row> BuildPage(Page page) {
       AddSlider(rows, "Precise Aim Speed:", "ge_pad_aim_sens", 0.1f, 1.5f, 0.05f);
       AddSlider(rows, "Deadzone:", "ge_pad_deadzone", 0.0f, 0.5f, 0.01f);
       AddSlider(rows, "Outer Deadzone:", "ge_pad_outer_deadzone", 0.0f, 0.3f, 0.01f);
-      rows.push_back(Row{RowKind::Toggle, "Hold to Crouch:", "ge_hold_crouch"});
-      // (Weapon Sway is on Other Settings, Vibration on the game's Gamepad Settings.)
+      if (!GetB("ge_pad_modern_look"))
+        for (size_t i = 1; i < rows.size(); ++i) rows[i].off = true;
+      // (Weapon Sway is on Gameplay, Vibration on the game's Gamepad Controls page.)
       AddAction(rows, "Done", [] { g_leave_page = true; });
       break;
     }
@@ -755,27 +770,27 @@ std::vector<Row> BuildPage(Page page) {
                          {"Move Back:", "ge_key_mv_down"},
                          {"Move Left:", "ge_key_mv_left"},
                          {"Move Right:", "ge_key_mv_right"},
-                         {"Fire (RT):", "ge_key_rt"},
-                         {"Aim (LT):", "ge_key_lt"},
-                         {"Start:", "ge_key_start"},
+                         {"Crouch:", "ge_key_l3"},
+                         {"Activate:", "ge_key_a"},
+                         {"Pause:", "ge_key_start"},
                          {"Objectives / Scores:", "ge_key_back"}});
       AddAction(rows, "Done", [] { g_page = Page::Keyboard; });
       break;
     case Page::Bindings2:
-      // Game actions; each still drives its controller button (A, B, X, Y,
-      // LB, RB, L3) underneath, except Cycle Weapons Backward (ge_weapon_back).
-      BindingRows(rows, {{"Activate:", "ge_key_a"},
-                         {"Cycle Gadgets:", "ge_key_b"},
+      // Each key still drives its controller button (RT, LT, LB, X, Y, B, RB)
+      // underneath, except Cycle Weapons Backward (ge_weapon_back).
+      BindingRows(rows, {{"Fire:", "ge_key_rt"},
+                         {"Aim:", "ge_key_lt"},
+                         {"Precise Aim:", "ge_key_lb"},
                          {"Reload:", "ge_key_x"},
                          {"Cycle Weapons Forward:", "ge_key_y"},
                          {"Cycle Weapons Backward:", "ge_key_weapon_back"},
-                         {"Precise Aim:", "ge_key_lb"},
-                         {"Toggle Graphics:", "ge_key_rb"},
-                         {"Crouch:", "ge_key_l3"}});
+                         {"Cycle Gadgets:", "ge_key_b"},
+                         {"Toggle Graphics:", "ge_key_rb"}});
       AddAction(rows, "Done", [] { g_page = Page::Keyboard; });
       break;
     case Page::Video: {
-      // Order: display and window first, then picture quality, then the rest.
+      // The screen and the frame rate; picture quality and colours have their own pages.
       AddAction(
           rows, "Display Mode:",
           [] {
@@ -845,6 +860,8 @@ std::vector<Row> BuildPage(Page page) {
             SetWindowSize(*best);
           },
           [] { return EffectiveScreenRatio(); });
+      // Screen Letterbox: the game's own option (kept in the player's profile).
+      AddAction(rows, "Screen Letterbox:", [] { g_cycle_letterbox = true; }, [] { return g_letterbox_text; });
       rows.push_back(Row{RowKind::Toggle, "V-Sync:", "vsync"});
       // V-Sync on holds the pictures to the screen's refresh rate, so turning it on while Frame Rate asks
       // for more (Unlimited, or a rate above the refresh rate) sets Frame Rate to Display: the two rows
@@ -854,6 +871,56 @@ std::vector<Row> BuildPage(Page page) {
           g_vsync_off_for_rate = false;  // the player's own choice from here on
           if (GetB("vsync") && FrameRateAboveScreen()) SetS("ge_frame_rate", "1");
         };
+      // No Renderer row: the classic Xenos renderer stays a ge.toml fallback
+      // (gpu_native = false), read when the game starts.
+      // No Field of View row (#21): ge_fov_extra never widened the picture, only
+      // the game's shot maths, so off-centre shots missed the crosshair. Off for now.
+      // No Frame Limit row: the game always runs at its own 60 FPS (its clock
+      // is the 60 Hz vblank; a lower cap slowed the game itself down).
+      // Frame Rate (ge_frame_rate, ge_native_gpu.cpp; the native renderer's, so not shown with the
+      // classic one): pictures a second, still being tested. The game itself still runs at its own 60
+      // frames a second (its clock, movement, AI and network play don't change); above 60 the extra
+      // pictures are drawn between its frames with Frame Smoothing, everything where it was at that
+      // moment. The rate picked is the rate that runs: Unlimited or a rate above the screen's refresh
+      // rate turns V-Sync off (with it on the screen would show only its refresh rate; off, the extra
+      // pictures can tear). Applies at once (V-Sync with Vulkan: on the next start or window resize).
+      if (g_renderer_active == 1) {
+        AddChoice(rows, "Frame Rate (Experimental):", "ge_frame_rate",
+                  {{"60", "60"}, {"90", "90"}, {"120", "120"}, {"144", "144"}, {"240", "240"}, {"Unlimited", "0"},
+                   {"Display", "1"}});
+        rows.back().value = [] {
+          const int v = std::atoi(GetS("ge_frame_rate").c_str());
+          // Display names the screen's refresh rate, e.g. "Display (100)" (59.94 Hz shows as 60).
+          if (v == 1) return "Display (" + std::to_string(std::lround(ge::NativeDisplayRefreshHz())) + ")";
+          return v == 0 ? std::string("Unlimited") : v <= 60 ? std::string("60 (Default)") : std::to_string(v);
+        };
+        rows.back().action = [] {
+          // Stepping past Unlimited to another choice puts V-Sync back on, if it
+          // was this row that turned it off.
+          if (FrameRateAboveScreen()) {
+            if (GetB("vsync")) {
+              SetS("vsync", "false");
+              g_vsync_off_for_rate = true;
+            }
+          } else if (g_vsync_off_for_rate) {
+            g_vsync_off_for_rate = false;
+            SetS("vsync", "true");
+          }
+        };
+      }
+      rows.push_back(Row{RowKind::Toggle, "Show FPS:", "ge_show_fps"});
+      AddAction(rows, "Graphics Quality", [] { g_page = Page::Quality; });
+      AddAction(rows, "Brightness & Colour", [] { g_page = Page::PostFx; });
+      AddAction(rows, "Done", [] {
+        RestartIfRenderScaleChanged();
+        g_leave_page = true;
+      });
+      break;
+    }
+    case Page::Quality:
+      // (As on LAN Play: Render Scale's value is long, so it starts below the crest picture.)
+      rows.push_back(Row{RowKind::Label, "GRAPHICS QUALITY"});
+      rows.push_back(Row{RowKind::Label, ""});
       // No Graphics API row: Auto picks it (NVIDIA -> Direct3D 12, other GPUs
       // -> Vulkan); gpu = "d3d12" / "vulkan" in ge.toml still overrides it.
       AddAction(
@@ -895,62 +962,26 @@ std::vector<Row> BuildPage(Page page) {
       } else
         AddChoice(rows, "Anti-Aliasing:", "swap_post_effect",
                   {{"OFF", "none"}, {"FXAA", "fxaa"}, {"FXAA Extreme", "fxaa_extreme"}});
-      // No Renderer row: the classic Xenos renderer stays a ge.toml fallback
-      // (gpu_native = false), read when the game starts.
-      // No Field of View row (#21): ge_fov_extra never widened the picture, only
-      // the game's shot maths, so off-centre shots missed the crosshair. Off for now.
-      // No Frame Limit row: the game always runs at its own 60 FPS (its clock
-      // is the 60 Hz vblank; a lower cap slowed the game itself down).
-      rows.push_back(Row{RowKind::Toggle, "Show FPS:", "ge_show_fps"});
-      // Frame Rate (ge_frame_rate, ge_native_gpu.cpp; the native renderer's, so not shown with the
-      // classic one): pictures a second, still being tested. The game itself still runs at its own 60
-      // frames a second (its clock, movement, AI and network play don't change); above 60 the extra
-      // pictures are drawn between its frames with Frame Smoothing, everything where it was at that
-      // moment. The rate picked is the rate that runs: Unlimited or a rate above the screen's refresh
-      // rate turns V-Sync off (with it on the screen would show only its refresh rate; off, the extra
-      // pictures can tear). Applies at once (V-Sync with Vulkan: on the next start or window resize).
-      if (g_renderer_active == 1) {
-        AddChoice(rows, "Frame Rate (Experimental):", "ge_frame_rate",
-                  {{"60", "60"}, {"90", "90"}, {"120", "120"}, {"144", "144"}, {"240", "240"}, {"Unlimited", "0"},
-                   {"Display", "1"}});
-        rows.back().value = [] {
-          const int v = std::atoi(GetS("ge_frame_rate").c_str());
-          // Display names the screen's refresh rate, e.g. "Display (100)" (59.94 Hz shows as 60).
-          if (v == 1) return "Display (" + std::to_string(std::lround(ge::NativeDisplayRefreshHz())) + ")";
-          return v == 0 ? std::string("Unlimited") : v <= 60 ? std::string("60 (Default)") : std::to_string(v);
-        };
-        rows.back().action = [] {
-          // Stepping past Unlimited to another choice puts V-Sync back on, if it
-          // was this row that turned it off.
-          if (FrameRateAboveScreen()) {
-            if (GetB("vsync")) {
-              SetS("vsync", "false");
-              g_vsync_off_for_rate = true;
-            }
-          } else if (g_vsync_off_for_rate) {
-            g_vsync_off_for_rate = false;
-            SetS("vsync", "true");
-          }
-        };
-      }
-      AddAction(rows, "Post-Processing", [] { g_page = Page::PostFx; });
-      // Run Setup Again is the last row of Other Settings.
-      AddAction(rows, "Done", [] {
-        RestartIfRenderScaleChanged();
-        g_leave_page = true;
-      });
+      AddAction(rows, "Done", [] { g_page = Page::Video; });
       break;
-    }
     case Page::PostFx:
-      rows.push_back(Row{RowKind::Toggle, "Post-Processing:", "postfx_enabled"});
+      // (The heading keeps Brightness's number clear of the crest picture.)
+      rows.push_back(Row{RowKind::Label, "BRIGHTNESS & COLOUR"});
+      rows.push_back(Row{RowKind::Toggle, "Use These Settings:", "postfx_enabled"});
       AddSlider(rows, "Brightness:", "postfx_brightness", -1.0f, 1.0f, 0.02f);
       AddSlider(rows, "Contrast:", "postfx_contrast", 0.0f, 2.0f, 0.02f);
+      AddSlider(rows, "Gamma:", "postfx_gamma", 0.3f, 3.0f, 0.02f);
       AddSlider(rows, "Saturation:", "postfx_saturation", 0.0f, 2.0f, 0.02f);
       AddSlider(rows, "Vibrance:", "postfx_vibrance", -1.0f, 1.0f, 0.02f);
       AddSlider(rows, "Temperature:", "postfx_temperature", -1.0f, 1.0f, 0.02f);
-      AddSlider(rows, "Gamma:", "postfx_gamma", 0.3f, 3.0f, 0.02f);
       AddSlider(rows, "Vignette:", "postfx_vignette", 0.0f, 1.0f, 0.02f);
       AddSlider(rows, "Scanlines:", "postfx_scanlines", 0.0f, 1.0f, 0.02f);
+      // The sliders do nothing while that row is off, so moving one turns it on.
+      for (Row& r : rows)
+        if (r.kind == RowKind::Slider)
+          r.action = [] {
+            if (!GetB("postfx_enabled")) SetS("postfx_enabled", "true");
+          };
       AddAction(rows, "Done", [] { g_page = Page::Video; });
       break;
     case Page::Online: {
@@ -963,12 +994,12 @@ std::vector<Row> BuildPage(Page page) {
       // picture at the page's top right.
       rows.push_back(Row{RowKind::Label, "LAN PLAY"});
       rows.push_back(Row{RowKind::Label, ""});
-      AddAction(rows, "LAN Address:", [] { CycleLanAddress(); }, [] { return LanAddressText(); });
-      rows.push_back(Row{RowKind::Label, "This PC's Address:", nullptr, {}, 0, 1, 0.1f, nullptr,
-                         [] { return AddressInUseText(); }});
       Row name{RowKind::Text, "Player Name:", "ge_username"};
       name.max_len = 15;
       rows.push_back(name);
+      AddAction(rows, "LAN Address:", [] { CycleLanAddress(); }, [] { return LanAddressText(); });
+      rows.push_back(Row{RowKind::Label, "This PC's Address:", nullptr, {}, 0, 1, 0.1f, nullptr,
+                         [] { return AddressInUseText(); }});
       AddAction(rows, "Done", [] {
         RestartIfNetAddressChanged();
         g_leave_page = true;
@@ -977,6 +1008,16 @@ std::vector<Row> BuildPage(Page page) {
     }
     case Page::Update:
       BuildUpdatePage(rows);
+      break;
+    case Page::Setup:
+      // Asked first: setup is the launcher's window, so the game has to close.
+      rows.push_back(Row{RowKind::Label, "RUN SETUP AGAIN"});
+      AddTextLines(rows, "The game closes and setup opens. Your saves and settings are kept.");
+      AddAction(rows, "Close and Run Setup", [] {
+        ge::PersistSettings();
+        ge::RunSetupAgain();
+      });
+      AddAction(rows, "Not Now", [] { g_leave_page = true; });
       break;
     case Page::None:
       break;
@@ -1249,11 +1290,35 @@ void BeginCapture(const Row& r) {
 }
 
 // ------------------------------------------------------------ the page ---
+constexpr uint32_t kOffAlpha = 112;  // a row that does nothing now (as the co-op rows' notes)
+
+// The game's Screen Letterbox: its value (0..2) and texts, as its own row (6) of
+// Other Settings shows them.
+constexpr uint32_t kLetterboxTexts = 0x8272C500u + 6u * 16u + 4u;
+void ReadLetterbox(PPCContext& ctx, uint8_t* base) {
+  sub_820C30E8(ctx, base);
+  const uint32_t value = std::min<uint32_t>(ctx.r3.u32, 2u);
+  const uint32_t text = LookupText(ctx, base, LD32(base, kLetterboxTexts + value * 4u));
+  g_letterbox_text.clear();
+  for (uint32_t i = 0; text && i < 24; ++i) {
+    const uint16_t c = LD16(base, text + i * 2);
+    if (!c) break;
+    if (c != '\n') g_letterbox_text.push_back(static_cast<char>(c));
+  }
+}
+// As the game's row does on select (0x820F21B0).
+void CycleLetterbox(PPCContext& ctx, uint8_t* base) {
+  sub_820C30E8(ctx, base);
+  ctx.r3.u64 = (ctx.r3.u32 + 1) % 3;
+  sub_820C3158(ctx, base);
+}
+
 void DrawPage(PPCContext& ctx, uint8_t* base) {
   if (!EnsureGuestBlocks(base)) return;
+  GuestFrame frame(ctx);
+  if (g_page == Page::Video) ReadLetterbox(ctx, base);
   const std::vector<Row> rows = BuildPage(g_page);
   SetRowCount(rows.size());
-  GuestFrame frame(ctx);
   const uint32_t sp = frame.sp;
   for (size_t i = 0; i < rows.size(); ++i) {
     const Row& r = rows[i];
@@ -1263,13 +1328,14 @@ void DrawPage(PPCContext& ctx, uint8_t* base) {
     SetCustomText(base, value_id, ValueText(r, static_cast<int>(i)));
     const float y = RowY(static_cast<int>(i));
     const uint32_t label = LookupText(ctx, base, label_id);
-    if (static_cast<int>(i) == g_hover && r.kind != RowKind::Label) {
+    const uint32_t alpha = r.off ? kOffAlpha : 255u;
+    if (static_cast<int>(i) == g_hover && r.kind != RowKind::Label && !r.off) {
       int w = 0, h = 0;
       MeasureText(ctx, base, sp, label, w, h);
       const float pad = LDF32(base, kHighlightPad);
       DrawBox(ctx, base, 50, kLabelX - pad, y - pad, kLabelX - pad + w + 4, y - pad + h + 4);
     }
-    DrawText(ctx, base, sp, label, kLabelX, y, 255);
+    DrawText(ctx, base, sp, label, kLabelX, y, alpha);
     if (r.cvar && std::strcmp(r.cvar, "ge_username") == 0 && !(g_capture_text && g_capture_cvar == r.cvar)) {
       SetCustomText(base, kTxtFirstDynamic + 120, "<");
       SetCustomText(base, kTxtFirstDynamic + 121, ">");
@@ -1283,11 +1349,11 @@ void DrawPage(PPCContext& ctx, uint8_t* base) {
     }
     if (r.kind == RowKind::Slider) {
       const float t = std::clamp((GetF(r.cvar) - r.min) / (r.max - r.min), 0.0f, 1.0f);
-      DrawBox(ctx, base, 60, kValueX, y + 2, kValueX + kSliderW, y + 2 + kSliderH);
-      DrawBox(ctx, base, 200, kValueX, y + 2, kValueX + kSliderW * t, y + 2 + kSliderH);
-      DrawText(ctx, base, sp, LookupText(ctx, base, value_id), kValueX + kSliderW + 10, y, 255);
+      DrawBox(ctx, base, r.off ? 30 : 60, kValueX, y + 2, kValueX + kSliderW, y + 2 + kSliderH);
+      DrawBox(ctx, base, r.off ? 80 : 200, kValueX, y + 2, kValueX + kSliderW * t, y + 2 + kSliderH);
+      DrawText(ctx, base, sp, LookupText(ctx, base, value_id), kValueX + kSliderW + 10, y, alpha);
     } else {
-      DrawText(ctx, base, sp, LookupText(ctx, base, value_id), kValueX, y, 255);
+      DrawText(ctx, base, sp, LookupText(ctx, base, value_id), kValueX, y, alpha);
     }
   }
 }
@@ -1328,6 +1394,7 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
   SetRowCount(rows.size());
   if (g_capture_cvar) return false;  // typing: the menu waits
   g_hover = RowAtCursor(base, static_cast<int>(rows.size()));
+  if (g_hover >= 0 && rows[g_hover].off) g_hover = -1;
 
   // Sliders follow the cursor while select is held, like the game's volume bars.
   if (g_slider_row >= 0) {
@@ -1340,6 +1407,7 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
       char buf[32];
       std::snprintf(buf, sizeof(buf), "%.3f", v);
       rex::cvar::SetFlagByName(r.cvar, buf);
+      if (r.action) r.action();
       return false;
     }
     g_slider_row = -1;
@@ -1347,7 +1415,7 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
   }
 
   if (ButtonPressed(ctx, base, kBackMask)) {
-    const Page parent = (g_page == Page::PostFx)                                   ? Page::Video
+    const Page parent = (g_page == Page::PostFx || g_page == Page::Quality)        ? Page::Video
                         : (g_page >= Page::Bindings1 && g_page <= Page::Bindings2) ? Page::Keyboard
                                                                                    : Page::None;
     PlaySelectSound(ctx, base);
@@ -1390,6 +1458,7 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
       std::snprintf(buf, sizeof(buf), "%.3f", v);
       PlaySelectSound(ctx, base);
       SetS(r.cvar, buf);
+      if (r.action) r.action();
       return false;
     }
   }
@@ -1400,6 +1469,15 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
       g_slider_row = g_hover;
     } else {
       Activate(r);
+      if (g_cycle_letterbox) {
+        g_cycle_letterbox = false;
+        const PPCContext saved = ctx;
+        {
+          GuestFrame frame(ctx);
+          CycleLetterbox(ctx, base);
+        }
+        ctx = saved;
+      }
     }
   }
   if (g_leave_page) {
@@ -1451,39 +1529,86 @@ bool ge_str_lookup(PPCRegister& r3) {
 }
 
 // --- Help & Options (menu 33) ---------------------------------------------
-// Rows: 0 How to Play, 1 Keyboard & Mouse, 2 Gamepad, 3 Gamepad Look, 4 Video,
-//       5 Audio, 6 Online, 7 Other Settings, 8 Check for Updates, 9 Credits,
-//       10 Done.
+// Two lists on the one menu: the main list, and Controls. The pages opened from
+// Controls come back to this menu, and so to Controls; its Done, B or PREVIOUS
+// goes to the main list, and only from there does back leave Help & Options.
 namespace {
-constexpr int kHelpRows = 11;
+enum class HelpRow { HowTo, Controls, Video, Audio, Gameplay, Lan, Update, Setup, Credits, Done,
+                     Keyboard, GamepadControls, GamepadSticks, HoldCrouch };
+bool g_help_controls = false;  // the Controls list is up
+const std::vector<HelpRow>& HelpList() {
+  static const std::vector<HelpRow> main = [] {
+    std::vector<HelpRow> rows{HelpRow::HowTo, HelpRow::Controls, HelpRow::Video, HelpRow::Audio,
+                              HelpRow::Gameplay, HelpRow::Lan, HelpRow::Update};
+    if (!ge::LauncherPath().empty()) rows.push_back(HelpRow::Setup);  // no launcher: nothing to run
+    rows.push_back(HelpRow::Credits);
+    rows.push_back(HelpRow::Done);
+    return rows;
+  }();
+  static const std::vector<HelpRow> controls{HelpRow::Keyboard, HelpRow::GamepadControls, HelpRow::GamepadSticks,
+                                             HelpRow::HoldCrouch, HelpRow::Done};
+  return g_help_controls ? controls : main;
+}
+int HelpRows() { return static_cast<int>(HelpList().size()); }
+uint32_t HelpText(HelpRow row) {
+  switch (row) {
+    case HelpRow::HowTo: return 0x9D55;
+    case HelpRow::Controls: return kTxtControls;
+    case HelpRow::Video: return kTxtVideo;
+    case HelpRow::Audio: return kTxtAudio;
+    case HelpRow::Gameplay: return kTxtGameplay;
+    case HelpRow::Lan: return kTxtOnline;
+    case HelpRow::Update: return kTxtUpdates;
+    case HelpRow::Setup: return kTxtSetup;
+    case HelpRow::Credits: return 0x9D67;
+    case HelpRow::Keyboard: return kTxtKeyboard;
+    case HelpRow::GamepadControls: return kTxtGamepad;
+    case HelpRow::GamepadSticks: return kTxtGamepadLook;
+    case HelpRow::HoldCrouch: return kTxtHoldCrouch;
+    case HelpRow::Done: break;
+  }
+  return 0x9D66;
+}
 // Which part of the game's Other Settings page (menu 35) is shown, while no
-// page of ours is (g_page == Page::None): Audio Settings = its two volume
-// bars, Other Settings = the rows below them.
+// page of ours is (g_page == Page::None): Audio = its two volume bars,
+// Gameplay = the rows below them.
 enum class OtherMode { Settings, Audio };
 OtherMode g_other_mode = OtherMode::Settings;
 void PrepareHelpTable(uint8_t* base) {
   if (!EnsureGuestBlocks(base)) return;
-  static bool done = false;
-  if (done) return;
-  done = true;
-  SetCustomText(base, kTxtGamepad, "Gamepad Settings");
+  SetCustomText(base, kTxtControls, "Controls");
   SetCustomText(base, kTxtKeyboard, "Keyboard & Mouse");
-  SetCustomText(base, kTxtVideo, "Video Settings");
-  SetCustomText(base, kTxtAudio, "Audio Settings");
-  SetCustomText(base, kTxtOnline, "Online Settings");
+  SetCustomText(base, kTxtGamepad, "Gamepad Controls");
+  SetCustomText(base, kTxtGamepadLook, "Gamepad Sticks");
+  SetCustomText(base, kTxtHoldCrouch, "Hold to Crouch:");
+  SetCustomText(base, kTxtVideo, "Video");
+  SetCustomText(base, kTxtAudio, "Audio");
+  SetCustomText(base, kTxtGameplay, "Gameplay");
+  SetCustomText(base, kTxtOnline, "LAN Play");
   SetCustomText(base, kTxtUpdates, "Check for Updates");
-  SetCustomText(base, kTxtGamepadLook, "Gamepad Look");
-  const uint32_t ids[kHelpRows] = {0x9D55, kTxtKeyboard, kTxtGamepad, kTxtGamepadLook, kTxtVideo, kTxtAudio,
-                                   kTxtOnline, 0x9D54, kTxtUpdates, 0x9D67, 0x9D66};
-  for (int i = 0; i < kHelpRows; ++i) ST32(base, g_help_table + i * 4, ids[i]);
-  // Eleven rows need a tighter column than the original five; Done stays
-  // where it was with ten (112 + 9 * 19.5 = 98 + 10 * 19 = 288).
-  STF32(base, kHelpY0, 98.0f);
-  STF32(base, kHelpSpacing, 19.0f);
-  // Gamepad Settings (only opened from here) has a sixth row, Vibration: its
+  SetCustomText(base, kTxtSetup, "Run Setup Again");
+  const std::vector<HelpRow>& rows = HelpList();
+  for (size_t i = 0; i < rows.size(); ++i) ST32(base, g_help_table + static_cast<uint32_t>(i) * 4, HelpText(rows[i]));
+  // The main list needs a tighter, higher column than the original five rows
+  // (98 + 9 * 21 = 287); Controls has five rows, as the original.
+  STF32(base, kHelpY0, g_help_controls ? 112.0f : 98.0f);
+  STF32(base, kHelpSpacing, g_help_controls ? 24.0f : 21.0f);
+  // Gamepad Controls (only opened from here) has a sixth row, Vibration: its
   // rows go 18 apart instead of 20, so the last stays clear of the screen's
   // bottom edge (205 + 5 * 18 = 295). Its draw and hover both read this.
   STF32(base, 0x8272C3DCu, 18.0f);
+}
+// Shows the other list, with nothing lit up until the crosshair has been read
+// again, and the menu sound.
+void ShowHelpList(PPCContext& ctx, uint8_t* base, bool controls) {
+  g_help_controls = controls;
+  PrepareHelpTable(base);
+  const PPCContext saved = ctx;
+  {
+    GuestFrame frame(ctx);
+    PlaySelectSound(ctx, base);
+  }
+  ctx = saved;
 }
 }  // namespace
 
@@ -1492,49 +1617,82 @@ void ge_help_draw_table(PPCRegister& r26) {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   PrepareHelpTable(base);
   if (g_help_table) r26.u64 = g_help_table;
+  if (!g_help_controls) return;
+  // Hold to Crouch's value: the menu itself draws only the labels.
+  const PPCContext saved = *ctx;
+  {
+    GuestFrame frame(*ctx);
+    const std::vector<HelpRow>& rows = HelpList();
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (rows[i] != HelpRow::HoldCrouch) continue;
+      const float y = LDF32(base, kHelpY0) + LDF32(base, kHelpSpacing) * static_cast<float>(i);
+      SetCustomText(base, kTxtFirstDynamic + 1, GetB("ge_hold_crouch") ? "ON" : "OFF");
+      DrawText(*ctx, base, frame.sp, LookupText(*ctx, base, kTxtFirstDynamic + 1), kValueX, y, 255);
+    }
+  }
+  *ctx = saved;
 }
-// Draw loop end: after `addi r11,r26,20` make it eight entries.
+// Draw loop end: after `addi r11,r26,20` make it our number of entries.
 void ge_help_draw_end(PPCRegister& r11, PPCRegister& r26) {
-  r11.u64 = r26.u32 + kHelpRows * 4;
+  r11.u64 = r26.u32 + HelpRows() * 4;
 }
 // Update (sub_820F1248): the default row when the cursor is below the list.
 void ge_help_default_row(PPCRegister& r11) {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   PrepareHelpTable(base);
-  r11.u64 = kHelpRows - 1;
+  r11.u64 = HelpRows() - 1;
 }
 // Update: the hover loop runs over all our rows (was `cmpwi r11,5`).
-bool ge_help_row_loop(PPCRegister& r11) { return r11.s32 < kHelpRows; }
+bool ge_help_row_loop(PPCRegister& r11) { return r11.s32 < HelpRows(); }
 // Update: the chosen row (r9) is mapped onto the original handlers; the PC
-// rows use the Other Settings path with our page flag set.
+// rows use the Other Settings path with our page flag set. 4 = back; more than
+// 4 = nothing for the game to do.
 void ge_help_route(PPCRegister& r9) {
-  switch (r9.s32) {
-    case 0: r9.u64 = 0; break;                                  // How to Play
-    case 1: g_page = Page::Keyboard; r9.u64 = 2; break;         // -> menu 35, ours
-    case 2: r9.u64 = 1; break;                                  // Gamepad (the game's)
-    case 3: g_page = Page::Gamepad; r9.u64 = 2; break;          // Gamepad Look
-    case 4: g_page = Page::Video; r9.u64 = 2; break;
-    case 5:                                                     // Audio Settings
-      g_page = Page::None;
-      g_other_mode = OtherMode::Audio;
-      r9.u64 = 2;
-      break;
-    case 6: g_page = Page::Online; r9.u64 = 2; break;
-    case 7:                                                     // Other Settings
-      g_page = Page::None;
-      g_other_mode = OtherMode::Settings;
-      r9.u64 = 2;
-      break;
-    case 8:                                                     // Check for Updates
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  const std::vector<HelpRow>& rows = HelpList();
+  const HelpRow row = r9.u32 < rows.size() ? rows[r9.u32] : HelpRow::Done;
+  constexpr uint64_t kPage = 2, kNothing = 5;
+  switch (row) {
+    case HelpRow::HowTo: r9.u64 = 0; break;
+    case HelpRow::GamepadControls: r9.u64 = 1; break;            // the game's own page
+    case HelpRow::Credits: r9.u64 = 3; break;
+    case HelpRow::Done: r9.u64 = 4; break;                      // (ge_help_back)
+    case HelpRow::Keyboard: g_page = Page::Keyboard; r9.u64 = kPage; break;
+    case HelpRow::GamepadSticks: g_page = Page::Gamepad; r9.u64 = kPage; break;
+    case HelpRow::Video: g_page = Page::Video; r9.u64 = kPage; break;
+    case HelpRow::Lan: g_page = Page::Online; r9.u64 = kPage; break;
+    case HelpRow::Setup: g_page = Page::Setup; r9.u64 = kPage; break;
+    case HelpRow::Update:
       g_page = Page::Update;
       StartUpdateCheck();
-      r9.u64 = 2;
+      r9.u64 = kPage;
       break;
-    case 9: r9.u64 = 3; break;                                  // Credits
-    default: r9.u64 = 4; break;                                 // Done
+    case HelpRow::Audio:
+    case HelpRow::Gameplay:
+      g_page = Page::None;
+      g_other_mode = row == HelpRow::Audio ? OtherMode::Audio : OtherMode::Settings;
+      r9.u64 = kPage;
+      break;
+    case HelpRow::Controls:
+      ShowHelpList(*ctx, base, true);
+      r9.u64 = kNothing;
+      break;
+    case HelpRow::HoldCrouch:
+      SetS("ge_hold_crouch", GetB("ge_hold_crouch") ? "false" : "true");
+      ShowHelpList(*ctx, base, true);  // (stays; the menu sound)
+      r9.u64 = kNothing;
+      break;
   }
   g_hover = -1;
   g_slider_row = -1;
+}
+// Update, going back (0x820F1484: B, PREVIOUS or Done): Controls goes to the
+// main list; true = the game's own way out of Help & Options is skipped.
+bool ge_help_back() {
+  if (!g_help_controls) return false;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  ShowHelpList(*ctx, base, false);
+  return true;
 }
 
 void ge_other_rows_draw();  // below
@@ -1573,18 +1731,18 @@ bool ge_other_update(PPCRegister& r25) {
 // The game draws rows 0-1 (Music and Sound Effects volume bars) and rows 2-7 in
 // a loop (sub_820FE1B8 from 0x820FE53C): y = 122 + 23 * row, label/value texts
 // from the row table. Help & Options opens this page twice:
-//   - Audio Settings: the game's own volume bars, then three rows of ours below
+//   - Audio: the game's own volume bars, then three rows of ours below
 //     them (the game's rows 2-7 are not drawn, and their hover and select are
 //     dropped): Speakers (audio_speakers: Surround / Stereo / Mono), Bass in
-//     Stereo (audio_stereo_bass) and Mute When Unfocused (audio_mute_unfocused),
+//     Stereo (audio_stereo_bass) and Mute in Background (audio_mute_unfocused),
 //     all in the SDK's SDL audio driver and all live.
-//   - Other Settings: the volume bars are not drawn (ge_other_draw) and the rows
-//     below them move up into their place, at the game's own row spacing:
-//     Show Crosshair (ge_center_dot, a white dot at the centre of the screen
-//     when not aiming), the game's rows 2-5, Camera Bob (ge_view_bob,
-//     ge_hooks.cpp), Weapon Sway (ge_gun_sway, ge_hooks.cpp: one setting for
-//     mouse and controller), the game's Screen Letterbox (row 6) and Run Setup
-//     Again. The game's row 7 (Screen Ratio, set from the window shape) is gone.
+//   - Gameplay: the volume bars are not drawn (ge_other_draw) and the rows below
+//     them move up into their place, at the game's own row spacing: Centre Dot
+//     (ge_center_dot, a white dot at the centre of the screen when not aiming),
+//     the game's rows 2-5 (some under shorter names), Camera Bob (ge_view_bob,
+//     ge_hooks.cpp) and Weapon Sway (ge_gun_sway, ge_hooks.cpp: one setting for
+//     mouse and controller). The game's row 6 (Screen Letterbox) is on Video, and
+//     its row 7 (Screen Ratio, set from the window shape) is gone.
 //     The rows are hovered by our own cursor test (ge_other_hover keeps the
 //     game's hover off the volume bars), and ge_other_row_select maps a chosen
 //     row back to the game's row.
@@ -1597,14 +1755,12 @@ constexpr uint32_t kOtherHover = 0x8272C4FC;  // hovered row (the game's, or our
 constexpr int kCenterDotRow = 2;              // screen positions of our rows
 constexpr int kCameraBobRow = 7;
 constexpr int kWeaponSwayRow = 8;
-constexpr int kLetterboxRow = 9;              // the game's row 6
-constexpr int kSetupRow = 10;                 // Run Setup Again (release layout only)
-constexpr uint32_t kPrevTab = 0x82F60FA8;     // the crosshair is on the PREVIOUS tab (this page's and Gamepad Settings')
+constexpr int kOtherLastRow = kWeaponSwayRow;
+constexpr uint32_t kPrevTab = 0x82F60FA8;     // the crosshair is on the PREVIOUS tab (this page's and Gamepad Controls')
 
 // The game's row shown at a screen position (-1: one of ours).
 int OtherGameRow(int pos) {
   if (pos > kCenterDotRow && pos < kCameraBobRow) return pos - 1;  // rows 2..5
-  if (pos == kLetterboxRow) return 6;                               // Screen Letterbox
   return -1;
 }
 // Rows from where Music Volume's label is (row 0), a game row spacing apart.
@@ -1613,23 +1769,19 @@ float OtherRowY(uint8_t* base, int pos) {
   const float step = LDF32(base, kOtherPos + 12);
   return y0 + step * static_cast<float>(pos - 2);
 }
-int OtherLastRow() {
-  static const bool have_launcher = !ge::LauncherPath().empty();
-  return have_launcher ? kSetupRow : kSetupRow - 1;
-}
-// The row of ours under the crosshair (2..10), or -1 (off the rows, or on the
+// The row of ours under the crosshair (2..8), or -1 (off the rows, or on the
 // PREVIOUS tab).
 int OtherHoverRow(uint8_t* base) {
   if (LD32(base, kPrevTab) != 0) return -1;
   const float step = LDF32(base, kOtherPos + 12);
   const float cy = LDF32(base, kCursorY);
-  for (int pos = 2; pos <= OtherLastRow(); ++pos) {
+  for (int pos = 2; pos <= kOtherLastRow; ++pos) {
     if (InRowBand(cy, OtherRowY(base, pos), step)) return pos;
   }
   return -1;
 }
 
-// The game's value for its row 2..6 (the getters its own draw calls).
+// The game's value for its row 2..5 (the getters its own draw calls).
 uint32_t OtherRowValue(PPCContext& ctx, uint8_t* base, int row) {
   ctx.r3.u64 = LD32(base, 0x82F61070u);
   sub_820CA240(ctx, base);  // -> profile
@@ -1640,7 +1792,6 @@ uint32_t OtherRowValue(PPCContext& ctx, uint8_t* base, int row) {
     case 3: sub_820C2F20(ctx, base); break;
     case 4: sub_820C2FB8(ctx, base); break;
     case 5: sub_820C3050(ctx, base); break;
-    case 6: ctx.r3.u64 = 0xFFFFFFFFu; sub_820C30E8(ctx, base); break;
     default: return 0;
   }
   return ctx.r3.u32;
@@ -1649,9 +1800,9 @@ uint32_t OtherRowValue(PPCContext& ctx, uint8_t* base, int row) {
 // The game's ON / OFF texts (its own toggle rows').
 uint32_t OnOffText(uint8_t* base, bool on) { return LD32(base, kOtherText + 2 * 16 + 4 + (on ? 4 : 0)); }
 
-// Audio Settings: our rows under the volume bars (each bar is a label line and
+// Audio: our rows under the volume bars (each bar is a label line and
 // a bar line, so the first free row is 4 rows below Music Volume's label).
-constexpr int kAudioRowCount = 3;  // Speakers, Bass in Stereo, Mute When Unfocused
+constexpr int kAudioRowCount = 3;  // Speakers, Bass in Stereo, Mute in Background
 float AudioRowY(uint8_t* base, int i) {
   return LDF32(base, kOtherPos + 16) + LDF32(base, kOtherPos + 12) * static_cast<float>(4 + i);
 }
@@ -1674,7 +1825,7 @@ void DrawAudioRows(PPCContext& ctx, uint8_t* base, uint32_t sp) {
   SetCustomText(base, kTxtFirstDynamic + 127, "Speakers:");
   SetCustomText(base, kTxtFirstDynamic + 128, kSpeakers[SpeakersValue()]);
   SetCustomText(base, kTxtFirstDynamic + 129, "Bass in Stereo:");
-  SetCustomText(base, kTxtFirstDynamic + 130, "Mute When Unfocused:");
+  SetCustomText(base, kTxtFirstDynamic + 130, "Mute in Background:");
   const int hover_now = AudioHoverRow(base);
   for (int i = 0; i < kAudioRowCount; ++i) {
     const float y = AudioRowY(base, i);
@@ -1695,8 +1846,8 @@ void DrawAudioRows(PPCContext& ctx, uint8_t* base, uint32_t sp) {
 }
 }  // namespace
 
-// Draws the Other Settings rows (from ge_other_draw), and stands in for the
-// game's loop over rows 2-7 (0x820FE53C): Audio Settings shows our audio rows
+// Draws the Gameplay rows (from ge_other_draw), and stands in for the
+// game's loop over rows 2-7 (0x820FE53C): Audio shows our audio rows
 // there instead.
 void ge_other_rows_draw() {
   if (g_page != Page::None) return;
@@ -1716,12 +1867,14 @@ void ge_other_rows_draw() {
     const uint32_t sp = frame.sp;
     const float label_x = LDF32(base, kOtherPos);
     const float value_x = LDF32(base, kOtherPos + 4);
-    SetCustomText(base, kTxtFirstDynamic + 122, "Show Crosshair:");
-    SetCustomText(base, kTxtFirstDynamic + 123, "Run Setup Again");
+    SetCustomText(base, kTxtFirstDynamic + 122, "Centre Dot:");
+    SetCustomText(base, kTxtFirstDynamic + 123, "Aiming Crosshair:");
+    SetCustomText(base, kTxtFirstDynamic + 119, "Aiming Border:");
+    SetCustomText(base, kTxtFirstDynamic + 118, "Camera Roll:");
     SetCustomText(base, kTxtFirstDynamic + 124, "Camera Bob:");
     SetCustomText(base, kTxtFirstDynamic + 125, "Weapon Sway:");
     const int hover_now = OtherHoverRow(base);
-    for (int pos = 2; pos <= OtherLastRow(); ++pos) {
+    for (int pos = 2; pos <= kOtherLastRow; ++pos) {
       const float y = OtherRowY(base, pos);
       uint32_t label_id, value_id = 0;
       const int row = OtherGameRow(pos);
@@ -1734,12 +1887,15 @@ void ge_other_rows_draw() {
       } else if (pos == kWeaponSwayRow) {
         label_id = kTxtFirstDynamic + 125;
         value_id = OnOffText(base, GetB("ge_gun_sway"));
-      } else if (pos == kSetupRow) {
-        label_id = kTxtFirstDynamic + 123;
       } else {
         const uint32_t entry = kOtherText + static_cast<uint32_t>(row) * 16u;
         const uint32_t value = std::min<uint32_t>(OtherRowValue(*ctx, base, row), 2u);
-        label_id = LD32(base, entry);
+        // Shorter names than the game's for its rows 2, 4 and 5 (Show Crosshair in Aim
+        // Mode, Show Border in Aim Mode, Camera Roll While Walking); 3 is Show Ammo Counter.
+        label_id = row == 2   ? kTxtFirstDynamic + 123
+                   : row == 4 ? kTxtFirstDynamic + 119
+                   : row == 5 ? kTxtFirstDynamic + 118
+                              : LD32(base, entry);
         value_id = LD32(base, entry + 4 + value * 4);
       }
       const uint32_t label = LookupText(*ctx, base, label_id);
@@ -1759,7 +1915,7 @@ void ge_other_rows_draw() {
 // Update (sub_820F1DA8 at 0x820F1E3C), once the game has worked out which row
 // the crosshair is on (it does while select is up) and before it reads select:
 // a volume bar is dragged while select is held over row 0 or 1. Other Settings
-// has no bars, so the hovered row is ours (or none); on Audio Settings the
+// has no bars, so the hovered row is ours (or none); on Audio the
 // game's rows 2-7 are never hovered, and our audio rows below the bars are
 // hovered as rows 2-4. On the PREVIOUS tab the game keeps
 // the last row it hovered (lit up); both pages hover nothing there instead.
@@ -1783,7 +1939,7 @@ void ge_other_hover() {
 }
 
 // A row was chosen (r11 = the hovered row): on Other Settings the row is the
-// one under the crosshair. Show Crosshair, Camera Bob and Weapon Sway toggle
+// one under the crosshair. Centre Dot, Camera Bob and Weapon Sway toggle
 // here; the game's rows are passed on as their own row numbers.
 void ge_other_row_select(PPCRegister& r11) {
   if (g_other_mode == OtherMode::Audio) {
@@ -1823,11 +1979,6 @@ void ge_other_row_select(PPCRegister& r11) {
     }
     *ctx = saved;
     r11.u64 = 0xFFFFFFFFu;  // nothing for the game to do
-  } else if (pos == kSetupRow) {
-    // Re-run the launcher's setup (re-import the game, extras); closes the game.
-    ge::PersistSettings();
-    ge::RunSetupAgain();
-    r11.u64 = 0xFFFFFFFFu;
   } else {
     r11.u64 = static_cast<uint32_t>(OtherGameRow(pos));
   }
@@ -1836,12 +1987,12 @@ void ge_other_row_select(PPCRegister& r11) {
 // The page's sound once a row is chosen (0x820F2288, bl sub_82144920 with the
 // id in r4): the game's own toggle rows play its option click (18), the rows
 // added here the menu sound (199). On Other Settings they all play 199, so the
-// list sounds the same all the way down; Audio Settings' volume bars keep 18.
+// list sounds the same all the way down; Audio' volume bars keep 18.
 void ge_other_option_sound(PPCRegister& r4) {
   if (g_other_mode == OtherMode::Settings && r4.u32 == 18u) r4.u64 = 199;
 }
 
-// --- Gamepad Settings (the game's own page, menu 34): Vibration -------------
+// --- Gamepad Controls (the game's own page, menu 34): Vibration -------------
 // The page (draw sub_820FDEB8, update sub_820F15B8) lists five rows (Control
 // Style, Look Up/Down, Autoaim, Aim Control, Look Ahead) from a table at
 // 0x8272C368 under the controller picture: label x, value x, first y and row
@@ -1918,18 +2069,18 @@ void ge_pad_settings_select(PPCRegister& r11) {
   r11.u64 = 0xFFFFFFFFu;
 }
 
-// --- Watch Options tab: Show Crosshair -------------------------------------
+// --- Watch Options tab: Centre Dot -------------------------------------
 // The tab (draw sub_820C61A8) draws rows 1..9 (selection = draw row + 2) from a
 // table of 8-byte entries {label, value 0, value 1, value 2} (u16 text ids) at
 // 0x824245E8, shows each row's value (sub_820C5B28 getters) and passes the
 // highlighted row to sub_820C5BA0, which reads left/right/A and changes it.
-// Show Crosshair goes in as draw row 3, above Show Aim Crosshair: the game's
+// Centre Dot goes in as draw row 3, above Show Aim Crosshair: the game's
 // rows 3..7 move down one place (their table entries, values and input are
 // shifted by one), and rows 8/9 (Screen Letterbox, Screen Ratio) are not drawn.
 namespace {
 constexpr uint32_t kWatchOptTable = 0x824245E8;
 constexpr uint32_t kWatchTab = 0x82F1F970;
-constexpr int kWatchDotRow = 3;   // draw row of Show Crosshair (selection 5)
+constexpr int kWatchDotRow = 3;   // draw row of Centre Dot (selection 5)
 constexpr int kWatchLastRow = 8;  // last draw row shown (the game's row 7)
 
 void WatchToggleSound(PPCContext& ctx, uint8_t* base) {
@@ -1974,7 +2125,7 @@ void WatchCenterDotRow(uint8_t* base) {
         original[r][i] = LD16(base, kWatchOptTable + r * 8u + i * 2u);
     saved = true;
   }
-  if (!SetGameText(base, 0xF0F2u, "show crosshair")) return;  // lower case = small caps
+  if (!SetGameText(base, 0xF0F2u, "centre dot")) return;  // lower case = small caps
   for (int row = kWatchDotRow; row <= kWatchLastRow; ++row) {
     uint16_t want[4];
     if (row == kWatchDotRow) {
@@ -2002,7 +2153,7 @@ void ge_watch_value_row(PPCRegister& r3, PPCRegister& r27, PPCRegister& r17) {
   r3.u64 = WatchRowValue(r27.s32, r17.u32, r3.u32);
 }
 
-// Entry of sub_820C5BA0 (r4 = highlighted draw row): Show Crosshair's input is
+// Entry of sub_820C5BA0 (r4 = highlighted draw row): Centre Dot's input is
 // handled here; the game's rows below it are passed on as their own rows.
 bool ge_watch_dot_input(PPCRegister& r4) {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
@@ -2692,7 +2843,7 @@ bool ge_lan_skip_create_highlight(PPCRegister& /*r11*/) {
 // sub_820FE9E8, update sub_82106358), which shows the name in large letters
 // above Character, Control Style, Look Up/Down and Autoaim. Pointing at the
 // name highlights it like a row; selecting it types a new one there (Enter
-// keeps it, Esc cancels), the same Player Name the Online Settings page edits.
+// keeps it, Esc cancels), the same Player Name the LAN Play page edits.
 // Arrows either side of the name (or left / right while on it) step through
 // the names the launcher picks a first name from (packaging/player-names.txt),
 // so a controller can change it too. Saving goes through ge_username, so the

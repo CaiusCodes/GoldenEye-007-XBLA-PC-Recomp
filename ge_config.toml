@@ -206,7 +206,7 @@ name = "ge_view_turn_end"
 registers = []
 after_instruction = false
 
-# Watch Options tab: Show Crosshair added above Show Aim Crosshair (rows below
+# Watch Options tab: Centre Dot added above Show Aim Crosshair (rows below
 # shifted), Screen Letterbox and Screen Ratio hidden (ge_native_menu.cpp)
 [[midasm_hook]]
 address = 0x820C63C4
@@ -236,10 +236,10 @@ registers = ["r11"]
 after_instruction = false
 
 # Other Settings: the rows below the volume bars are drawn by ge_other_rows_draw
-# (Screen Ratio hidden, it is set from the window shape; Show Crosshair, Camera Bob
+# (Screen Ratio hidden, it is set from the window shape; Centre Dot, Camera Bob
 # and Weapon Sway added) and a chosen row is remapped by ge_other_row_select
-# (ge_native_menu.cpp). On Audio Settings (the same page) the volume bars show, and
-# Speakers, Bass in Stereo and Mute When Unfocused below them (drawn and chosen here too).
+# (ge_native_menu.cpp). On Audio (the same page) the volume bars show, and
+# Speakers, Bass in Stereo and Mute in Background below them (drawn and chosen here too).
 [[midasm_hook]]
 address = 0x820FE53C
 name = "ge_other_rows_draw"
@@ -343,6 +343,13 @@ address = 0x820F1370
 name = "ge_help_route"
 registers = ["r9"]
 after_instruction = false
+# Back out of Help & Options' Controls list goes to its main list, not the main menu.
+[[midasm_hook]]
+address = 0x820F1484
+name = "ge_help_back"
+registers = []
+after_instruction = false
+jump_address_on_true = 0x820F14C4
 [[midasm_hook]]
 address = 0x820FE1D4
 name = "ge_other_draw"

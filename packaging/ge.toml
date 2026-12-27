@@ -3,7 +3,7 @@
 # Help & Options menu, which saves them here. Edit it while the game is closed.
 fullscreen = false
 gpu_plugin = "xenos"
-# Sound (also in Help & Options > Audio Settings, and changed while you play).
+# Sound (also in Help & Options > Audio, and changed while you play).
 # Speakers: 0 = Surround (5.1, folded to stereo on stereo speakers or headphones),
 # 1 = Stereo (always a stereo stream; on Linux through PulseAudio, so a PipeWire
 # crossover or upmix applies), 2 = Mono.
@@ -15,7 +15,7 @@ audio_mute_unfocused = false
 # Full game, not the Xbox LIVE Arcade trial.
 license_mask = 1
 # Online play needs a GoldenEye Recomp server; set it up in Help & Options >
-# Online Settings.
+# LAN Play.
 ge_online_enable = false
 # For bug reports (see the README): set to true, play, then send the newest
 # ge_NNN.log from resources\runtime\logs. Detailed timing for slowdowns:

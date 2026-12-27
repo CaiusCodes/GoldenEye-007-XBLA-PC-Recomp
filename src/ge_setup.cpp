@@ -86,7 +86,7 @@ struct Bind {
   const char* label;
   const char* cvar;
 };
-// The same actions as the PC settings' Key Bindings pages.
+// The same actions as the PC settings' Keys pages.
 constexpr Bind kBinds[] = {
     {"Move Forward", "ge_key_mv_up"},   {"Move Back", "ge_key_mv_down"},
     {"Move Left", "ge_key_mv_left"},    {"Move Right", "ge_key_mv_right"},
@@ -272,7 +272,7 @@ void GeSetupDialog::DrawGraphics(float /*width*/) {
     ImGui::EndCombo();
   }
   ImGui::EndDisabled();
-  Hint("More filter controls: Help & Options > Video Settings in the game.");
+  Hint("More filter controls: Help & Options > Video > Brightness & Colour in the game.");
 }
 
 void GeSetupDialog::DrawControls(float width) {

@@ -76,60 +76,67 @@ same time:
 
 In the menus the mouse moves the game's crosshair anywhere in the window,
 E selects (the A button) and Esc or right click goes back. Keys can be
-changed in Help & Options > Keyboard & Mouse, or on the watch's Keyboard
-Controls page during a mission.
+changed in Help & Options > Controls > Keyboard & Mouse, or on the watch's
+Keyboard Controls page during a mission.
 
 SETTINGS
 --------
 
 Help & Options on the main menu holds the PC settings:
-  Keyboard & Mouse   mouse look, sensitivity, precise aim sensitivity,
-                     invert look, key bindings.
-  Gamepad Settings   the game's own controller options, and Vibration
-                     (controller rumble on or off, for every controller).
-  Gamepad Look       Modern Stick Look (off by default): the look stick
-                     turns the camera directly and evenly, as the mouse
-                     does, with no speed-up, no spring back when aiming or
-                     letting go, and a small deadzone of your choosing.
-                     Also response (linear, smooth, fine centre), look
-                     speed, up/down speed, precise aim speed, deadzone and
-                     outer deadzone. Works for every
-                     pad in split-screen; up/down inversion stays each
-                     player's Look Up/Down option. Control styles that
-                     look up/down with the move stick keep the original
-                     controls.
-  Video Settings    windowed or fullscreen, window size (up to 3840x2160),
+  Controls           three pages and Hold to Crouch (crouch only while the
+                     key or button is held; one setting for both):
+    Keyboard & Mouse   mouse look, sensitivity, precise aim sensitivity,
+                       invert look, and the keys
+    Gamepad Controls   the game's own controller options, and Vibration
+                       (controller rumble on or off, for every controller)
+    Gamepad Sticks     Modern Stick Look (off by default): the look stick
+                       turns the camera directly and evenly, as the mouse
+                       does, with no speed-up, no spring back when aiming
+                       or letting go, and a small deadzone of your
+                       choosing. The rows below it work while it is on:
+                       response (linear, smooth, fine centre), look speed,
+                       up/down speed, precise aim speed, deadzone and outer
+                       deadzone. Works for every pad in split-screen;
+                       up/down inversion stays each player's Look Up/Down
+                       option. Control styles that look up/down with the
+                       move stick keep the original controls.
+  Video              windowed or fullscreen, window size (up to 3840x2160),
                      screen ratio (4:3, 16:9, 21:9 or 32:9; the window
-                     sizes offered follow it), V-Sync, render scale (1x =
-                     1280x720 by default; 1.5x (new renderer), 2x and 3x
-                     look sharper, need a stronger graphics card and
-                     restart the game), upscaling (FSR or off), texture
-                     filtering, anti-aliasing (4x by default with the new
-                     renderer), post-processing
-                     (colour filter), FPS counter, and Frame Rate
-                     (Experimental, new renderer, 60 by default): 90 to
-                     240, Unlimited or your screen's refresh rate. The
-                     game itself still runs at 60; above 60, Frame
-                     Smoothing draws the extra pictures between its
-                     frames. Unlimited or a rate above your screen's
+                     sizes offered follow it), Screen Letterbox, V-Sync,
+                     Frame Rate and the FPS counter.
+                     Frame Rate (Experimental, new renderer, 60 by
+                     default): 90 to 240, Unlimited or your screen's
+                     refresh rate. The game itself still runs at 60; above
+                     60, Frame Smoothing draws the extra pictures between
+                     its frames. Unlimited or a rate above your screen's
                      refresh rate turns V-Sync off so that rate runs
                      (the extra pictures can tear); turning V-Sync on
                      sets it to Display. Off in split-screen.
-  Audio Settings     music volume and sound effects volume, Speakers
+    Graphics Quality     render scale (1x = 1280x720 by default; 1.5x (new
+                         renderer), 2x and 3x look sharper, need a stronger
+                         graphics card and restart the game when you leave
+                         Video), upscaling (FSR or off), texture filtering
+                         and anti-aliasing (4x by default with the new
+                         renderer)
+    Brightness & Colour  brightness, contrast, gamma, saturation and more.
+                         Moving a slider turns Use These Settings on; turn
+                         it off for the original picture
+  Audio              music volume and sound effects volume, Speakers
                      (Surround, Stereo or Mono), Bass in Stereo (adds the
-                     bass channel to stereo and mono sound) and Mute When
-                     Unfocused (no sound while you are in another window)
-  Online Settings    LAN Address (which network LAN play uses), this PC's
-                     address and the player name (see MULTIPLAYER)
-  Other Settings     the game's own options, Show Crosshair (a small dot at
-                     the centre of the screen when not aiming), Camera Bob
-                     (turn off the head bob while walking), Weapon Sway and
-                     Run Setup Again.
+                     bass channel to stereo and mono sound) and Mute in
+                     Background (no sound while you are in another window)
+  Gameplay           Centre Dot (a small dot at the centre of the screen
+                     when not aiming), the game's aiming crosshair, ammo
+                     counter, aiming border and camera roll, Camera Bob
+                     (turn off the head bob while walking) and Weapon Sway.
                      Weapon Sway on (the original feel) lets the gun drift
                      as you turn, and shots go where it points, not always
                      to the centre of the screen; off keeps both centred
                      when not aiming. One setting for mouse and controller.
+  LAN Play           the player name, LAN Address (which network LAN play
+                     uses) and this PC's address (see MULTIPLAYER)
   Check for Updates  asks GitHub for a newer version (see UPDATING)
+  Run Setup Again    closes the game and opens setup; asks first
 
 MULTIPLAYER OVER LAN OR A VIRTUAL LAN
 -------------------------------------
@@ -169,7 +176,7 @@ player needs the same version. Please report what goes wrong, with the log
 from each PC.
 
 Still no matches?
-  - Check Help & Options > Online Settings > This PC's Address. On
+  - Check Help & Options > LAN Play > This PC's Address. On
     Automatic the game picks a Radmin VPN or Hamachi network itself. For
     other virtual LANs, or if it shows the wrong network, set LAN Address
     to your virtual LAN (the game restarts when you leave the page).
@@ -219,7 +226,7 @@ SETUP AGAIN, UPDATING AND OLDER RELEASES
 
 To change your extras or saves folder, or import your package again, open the setup window:
 hold Shift while opening GoldenEye 007.exe (or its shortcut), or choose
-Help & Options > Other Settings > Run Setup Again in the game. Starting
+Help & Options > Run Setup Again in the game. Starting
 GoldenEye 007.exe with --setup works too. Importing again replaces resources\assets only;
 saves and settings in resources\userdata are kept. If a needed file goes
 missing, opening GoldenEye 007.exe shows the setup window again by itself.

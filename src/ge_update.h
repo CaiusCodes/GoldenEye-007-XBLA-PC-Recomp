@@ -1,6 +1,6 @@
 // GoldenEye 007 XBLA PC Recomp - updates.
 //
-// Shared by the game (Help & Options > Online Settings > Check for Updates asks
+// Shared by the game (Help & Options > Check for Updates asks
 // whether a newer release exists) and the launcher (GoldenEye 007.exe --update
 // downloads it, checks its SHA-256 and replaces the program files).
 // Header-only, C++17, Windows: WinHTTP for HTTPS (link winhttp.lib), CNG for

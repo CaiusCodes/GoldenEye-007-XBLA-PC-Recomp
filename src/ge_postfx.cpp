@@ -217,7 +217,7 @@ uint32_t GuestPresentCount();  // ge_hooks.cpp: frames the game has presented
 void GuestFrameTimes(double window_ms, std::vector<double>& out);  // ge_hooks.cpp
 uint64_t NativePicturesShown();  // ge_native_gpu.cpp: new pictures sent to the screen so far (repeats left out)
 bool NativeFrameRateOn();        // ge_native_gpu.cpp: Frame Rate above 60 now
-int CenterDots(float (&at)[4][2]);  // ge_hooks.cpp: Show Crosshair is on and a player is in control
+int CenterDots(float (&at)[4][2]);  // ge_hooks.cpp: Centre Dot is on and a player is in control
 bool MenuCrosshairInWindow(float w, float h, float& x, float& y, float& unit_px);  // ge_hooks.cpp
 namespace coop {
 bool SpectateHint(std::string& title, std::string& line);  // ge_coop_spectate.cpp: who this PC watches
@@ -303,7 +303,7 @@ void DrawSpectate(float W, float H) {
               line.c_str());
 }
 
-// Show Crosshair: a small white dot at the centre of the picture, with a faint
+// Centre Dot: a small white dot at the centre of the picture, with a faint
 // dark edge so it shows on snow and sky. Shots go there when not aiming only
 // while the gun is not swaying: with Weapon Sway on (ge_gun_sway), turning
 // drifts the aim point off the centre (issue #26).

@@ -42,14 +42,14 @@ See [Multiplayer setup](multiplayer.md).
 
 ## Sound options
 
-Help & Options → Audio Settings has three rows under the volume bars. They take effect
+Help & Options → Audio has three rows under the volume bars. They take effect
 straight away, while the game runs, and are saved in `ge.toml`:
 
 | Row | `ge.toml` key | Values |
 |---|---|---|
 | Speakers | `audio_speakers` | `0` Surround (default), `1` Stereo, `2` Mono |
 | Bass in Stereo | `audio_stereo_bass` | `false` (default) / `true` |
-| Mute When Unfocused | `audio_mute_unfocused` | `false` (default) / `true` |
+| Mute in Background | `audio_mute_unfocused` | `false` (default) / `true` |
 
 - **Surround** is the game's own 5.1 mix on a surround device. On stereo speakers or
   headphones it is folded to stereo, as it always was.

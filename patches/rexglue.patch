@@ -9446,7 +9446,7 @@ index 58e36a4b..8f6d200d 100644
 +                uint16_t(native_name.sin_port), err,
 +                err == 10048 ? ": the port is already in use - is another copy of the game, or "
 +                               "another program, using it?"
-+                : err == 10049 ? ": that address is not on this PC - check Online Settings > "
++                : err == 10049 ? ": that address is not on this PC - check LAN Play > "
 +                                 "LAN Address"
 +                               : "");
      XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
@@ -9658,7 +9658,7 @@ index 58e36a4b..8f6d200d 100644
 +      REXLOG_WARN(
 +          "[lan] first packet to another PC: {}:{}, which is not on any of this PC's networks. "
 +          "That PC advertises an address this one can't reach directly: on that PC set Help & "
-+          "Options > Online Settings > LAN Address to the network both PCs share",
++          "Options > LAN Play > LAN Address to the network both PCs share",
 +          lan::FormatAddress(to), port);
 +    }
 +  }

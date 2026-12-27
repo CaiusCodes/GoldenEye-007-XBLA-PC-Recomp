@@ -1,4 +1,4 @@
-// ge - this PC's network adapters, for Online Settings' LAN Address row
+// ge - this PC's network adapters, for LAN Play's LAN Address row
 // (macOS and Linux; ge_lan_adapters.cpp is the Windows version). The same
 // filter and order as the SDK's LAN code (ge_lan.cpp's EnumerateAdapters).
 
