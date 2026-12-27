@@ -62,7 +62,7 @@ bool NativeRendererCanStart();  // false: no graphics API it needs starts here (
 // open its setup window and end the game.
 std::wstring LauncherPath();
 void RunSetupAgain();
-// The renderer this run uses (Video page: changing it restarts; ge_native_menu.cpp).
+// The renderer this run uses (changing it restarts; ge_native_menu.cpp).
 void SetActiveRenderer(bool native);
 bool NativeRendererActive();
 // Render Scale: sets resolution_scale from ge_render_scale (ge_native_menu.cpp).
@@ -74,7 +74,7 @@ void SetUpscalingChangedHandler(std::function<void()> handler);
 void ApplyDiagnostics();
 // Windowed mode: resize the game window's client area (call on the UI thread).
 void ResizeGameWindow(int w, int h);
-// Native Video page: resize the window for a chosen resolution.
+// Native Display page: resize the window for a chosen resolution.
 void SetWindowSizeHandler(std::function<void(int, int)> handler);
 // Start the raw-mouse + cursor-capture thread at startup. Implemented in
 // ge_hooks.cpp.
@@ -260,7 +260,7 @@ class GeApp : public rex::ReXApp {
       // Settings the Xenos plugin owns but the presenter and this game read by
       // name; this run doesn't load the plugin, so register them here (ge.toml
       // and command-line values waiting for them apply now). Without vsync the
-      // presenter tore every frame and the Video page's V-Sync row could not
+      // presenter tore every frame and the Display page's V-Sync row could not
       // change; without vblank_timing_log performance_diagnostics logged
       // nothing about presents.
       static bool native_vsync = true, native_timing_log = false;
@@ -342,7 +342,7 @@ class GeApp : public rex::ReXApp {
         if (!menu_) TogglePauseMenu();
       });
     });
-    // Upscaling changed on the Video page: the presenter re-reads its effect.
+    // Upscaling changed on the Graphics page: the presenter re-reads its effect.
     ge::SetUpscalingChangedHandler([this] {
       app_context().CallInUIThreadDeferred([this] {
         auto* gs = runtime() ? runtime()->graphics_system() : nullptr;
@@ -365,7 +365,7 @@ class GeApp : public rex::ReXApp {
           app_context().CallInUIThreadDeferred([this, fs] {
             if (window()) window()->SetFullscreen(fs);
             if (!fs) {
-              // Back to windowed: use the Resolution chosen on the Video page.
+              // Back to windowed: use the Resolution chosen on the Display page.
               const int w = std::atoi(rex::cvar::GetFlagByName("ge_window_width").c_str());
               const int h = std::atoi(rex::cvar::GetFlagByName("ge_window_height").c_str());
               app_context().CallInUIThreadDeferred([w, h] { ge::ResizeGameWindow(w, h); });
@@ -383,7 +383,7 @@ class GeApp : public rex::ReXApp {
     // stays hidden except while the PC menu is open.
     if (window()) window()->SetCursorVisibility(rex::ui::Window::CursorVisibility::kHidden);
     if (ge::MigrateKeymap()) PersistConfig();
-    // Windowed size chosen on the Video page. The SDK's own
+    // Windowed size chosen on the Display page. The SDK's own
     // window_width/height stay 1280x720: it also uses them as the guest video
     // mode, which must not change.
     {

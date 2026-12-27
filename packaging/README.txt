@@ -100,7 +100,7 @@ Help & Options on the main menu holds the PC settings:
                        up/down inversion stays each player's Look Up/Down
                        option. Control styles that look up/down with the
                        move stick keep the original controls.
-  Video              windowed or fullscreen, window size (up to 3840x2160),
+  Display            windowed or fullscreen, window size (up to 3840x2160),
                      screen ratio (4:3, 16:9, 21:9 or 32:9; the window
                      sizes offered follow it), Screen Letterbox, V-Sync,
                      Frame Rate and the FPS counter.
@@ -112,15 +112,14 @@ Help & Options on the main menu holds the PC settings:
                      refresh rate turns V-Sync off so that rate runs
                      (the extra pictures can tear); turning V-Sync on
                      sets it to Display. Off in split-screen.
-    Graphics Quality     render scale (1x = 1280x720 by default; 1.5x (new
-                         renderer), 2x and 3x look sharper, need a stronger
-                         graphics card and restart the game when you leave
-                         Video), upscaling (FSR or off), texture filtering
-                         and anti-aliasing (4x by default with the new
-                         renderer)
     Brightness & Colour  brightness, contrast, gamma, saturation and more.
                          Moving a slider turns Use These Settings on; turn
                          it off for the original picture
+  Graphics           render scale (1x = 1280x720 by default; 1.5x (new
+                     renderer), 2x and 3x look sharper, need a stronger
+                     graphics card and restart the game when you leave the
+                     page), upscaling (FSR or off), texture filtering and
+                     anti-aliasing (4x by default with the new renderer)
   Audio              music volume and sound effects volume, Speakers
                      (Surround, Stereo or Mono), Bass in Stereo (adds the
                      bass channel to stereo and mono sound) and Mute in

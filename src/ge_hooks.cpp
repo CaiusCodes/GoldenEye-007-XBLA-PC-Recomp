@@ -4977,7 +4977,7 @@ void ge_jungle_set_texture(PPCRegister& r5) {
 }
 
 // Screen Ratio (the game's Other Settings row is hidden): profile option 12 =
-// 16:9, 13 = 21:9, neither = 4:3. ge_screen_ratio (PC Settings > Video) picks
+// 16:9, 13 = 21:9, neither = 4:3. ge_screen_ratio (Help & Options > Display) picks
 // it; on Auto it follows the window's shape: a window close to 4:3 gets 4:3,
 // one about as wide as 21:9 (fullscreen on an ultrawide screen, or a window
 // stretched that far) gets 21:9, one about as wide as 32:9 (a super-ultrawide

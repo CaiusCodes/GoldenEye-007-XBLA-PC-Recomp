@@ -272,7 +272,7 @@ void GeSetupDialog::DrawGraphics(float /*width*/) {
     ImGui::EndCombo();
   }
   ImGui::EndDisabled();
-  Hint("More filter controls: Help & Options > Video > Brightness & Colour in the game.");
+  Hint("More filter controls: Help & Options > Display > Brightness & Colour in the game.");
 }
 
 void GeSetupDialog::DrawControls(float width) {

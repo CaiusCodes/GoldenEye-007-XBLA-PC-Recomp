@@ -56,7 +56,7 @@ FIRST-TIME SETUP
    game straight away.
 
    "Start in fullscreen" is ticked to begin with; untick it to play in a
-   window. You can switch at any time in Help & Options > Video.
+   window. You can switch at any time in Help & Options > Display.
 
 To open setup again (a new copy of the package, or a broken import):
 

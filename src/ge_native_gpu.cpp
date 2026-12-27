@@ -162,7 +162,7 @@ REXCVAR_DEFINE_BOOL(gpu_native_all_mips, false, "GPU",
                     "Native renderer test: build a full mip chain for every texture");
 REXCVAR_DEFINE_INT32(gpu_native_msaa, 4, "GPU",
                      "Native renderer: scene MSAA samples, 1 (off, the lightest), 2 or 4 (as the Xbox 360, the default); "
-                     "the Video page's Anti-Aliasing row, applied at once");
+                     "the Graphics page's Anti-Aliasing row, applied at once");
 REXCVAR_DEFINE_BOOL(gpu_native_log_creation, false, "GPU",
                     "Native renderer test: log every pipeline and texture created");
 REXCVAR_DEFINE_BOOL(gpu_native_bc_textures, true, "GPU",
@@ -186,7 +186,7 @@ REXCVAR_DEFINE_DOUBLE(gpu_native_lod_bias, 0.5, "GPU",
                       "Native renderer: added to every texture's mip LOD bias (0.5 = classic's sharpness; 0 = sharper)");
 REXCVAR_DEFINE_STRING(gpu_native_fxaa, "none", "GPU",
                       "Native renderer: FXAA on top of the MSAA, as the classic renderer's swap_post_effect: none, "
-                      "fxaa or fxaa_extreme (the Video page's FXAA row)");
+                      "fxaa or fxaa_extreme (the Graphics page's FXAA row)");
 REXCVAR_DEFINE_BOOL(gpu_native_warm_modes, true, "GPU",
                     "Native renderer: draw two hidden frames in the other graphics mode as a level starts, so the "
                     "first switch (F / RB) doesn't stutter");
@@ -219,7 +219,7 @@ REXCVAR_DEFINE_INT32(gpu_native_debug_clear, 0, "GPU",
 REXCVAR_DEFINE_STRING(gpu_native_screenshot, "", "GPU",
                       "Native renderer test: save the next picture the game shows to <exe>\\screenshots\\<name>.bmp "
                       "(then cleared). The test pipe sets it with CVAR=gpu_native_screenshot=<name>");
-// Frame Rate (HIGHFPS-NOTES.md): see "Frame interpolation" below. Help & Options > Video.
+// Frame Rate (HIGHFPS-NOTES.md): see "Frame interpolation" below. Help & Options > Display.
 // The game itself always runs at 60; above 60 the renderer draws extra pictures between its
 // frames with every moving thing (camera, characters, doors) placed in between (interpolated).
 REXCVAR_DEFINE_INT32(ge_frame_rate, 60, "Video",

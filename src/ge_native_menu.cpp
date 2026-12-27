@@ -1,8 +1,8 @@
 // ge - native PC settings pages inside the game's own Help & Options menu.
 //
 // Help & Options (menu 33) normally lists five rows from a table of text ids at
-// 0x8272C344. We give it ten:
-//   How to Play | Controls | Video | Audio | Gameplay | LAN Play |
+// 0x8272C344. We give it eleven:
+//   How to Play | Controls | Display | Graphics | Audio | Gameplay | LAN Play |
 //   Check for Updates | Run Setup Again | Credits | Done
 // (Run Setup Again only where there is a launcher to open), and Controls shows a
 // second list on the same menu:
@@ -146,7 +146,7 @@ bool EnsureGuestBlocks(uint8_t* base) {
   if (g_string_block) return true;
   auto* mem = rex::system::kernel_state()->memory();
   g_string_block = mem->SystemHeapAlloc(kCustomCount * kCustomChars * 2);
-  g_help_table = mem->SystemHeapAlloc(16 * 4);  // Help & Options rows (ten at most)
+  g_help_table = mem->SystemHeapAlloc(16 * 4);  // Help & Options rows (eleven at most)
   if (!g_string_block || !g_help_table) return false;
   std::memset(base + g_string_block, 0, kCustomCount * kCustomChars * 2);
   return true;
@@ -170,7 +170,7 @@ void SetCustomText(uint8_t* base, uint32_t id, const std::string& text) {
 enum : uint32_t {
   kTxtGamepad = kCustomBase,
   kTxtKeyboard,
-  kTxtVideo,
+  kTxtDisplay,
   kTxtOnline,
   kTxtRefresh,
   kTxtVersion,
@@ -182,7 +182,8 @@ enum : uint32_t {
   kTxtGameplay,
   kTxtSetup,
   kTxtHoldCrouch,
-  kTxtFirstDynamic = kCustomBase + 16,  // page labels and values, rewritten per frame
+  kTxtGraphics,
+  kTxtFirstDynamic = kCustomBase + 17,  // page labels and values, rewritten per frame
 };
 
 // ------------------------------------------------------------ callbacks ---
@@ -192,7 +193,7 @@ std::function<void()> g_restart;
 std::function<void(int, int)> g_window_size;
 
 // ---------------------------------------------------------------- pages ---
-enum class Page { None, Keyboard, Video, PostFx, Online, Bindings1, Bindings2, Update, Gamepad, Quality, Setup };
+enum class Page { None, Keyboard, Display, PostFx, Online, Bindings1, Bindings2, Update, Gamepad, Graphics, Setup };
 Page g_page = Page::None;
 bool g_leave_page = false;  // a Done row asked to go back to Help & Options
 
@@ -271,7 +272,7 @@ constexpr WindowSize kWindowSizes[] = {
     {3840, 1080, "32:9"}, {5120, 1440, "32:9"}};
 // The Screen Ratio in use: the chosen one, or for "auto" (the default, and
 // older ge.toml files) the shape of the window, or of the screen in
-// fullscreen, by the same rule as ge_screen_ratio_tick. The Video page offers
+// fullscreen, by the same rule as ge_screen_ratio_tick. The Display page offers
 // only 4:3, 16:9, 21:9 and 32:9, starting from this one.
 std::string EffectiveScreenRatio() {
   const std::string chosen = GetS("ge_screen_ratio");
@@ -316,7 +317,7 @@ std::vector<WindowSize> OfferedWindowSizes(const std::string& ratio) {
 }
 // The renderer this run started with: -1 not known yet, 0 classic, 1 native.
 int g_renderer_active = -1;
-// Leaving the Video pages with a different Render Scale: save and restart now
+// Leaving the Graphics page with a different Render Scale: save and restart now
 // (the emulated GPU reads the scale only when it starts).
 void RestartIfRenderScaleChanged() {
   if (g_render_scale_active && DesiredRenderScale() != g_render_scale_active && g_restart) {
@@ -389,7 +390,7 @@ void RestartIfNetAddressChanged() {
 }
 
 std::vector<Row> BuildPage(Page page);
-// Video's Screen Letterbox row: the game's own option, read and changed by its own
+// Display's Screen Letterbox row: the game's own option, read and changed by its own
 // functions in UpdatePage / DrawPage, where the guest registers are at hand.
 bool g_cycle_letterbox = false;
 std::string g_letterbox_text;
@@ -789,8 +790,8 @@ std::vector<Row> BuildPage(Page page) {
                          {"Toggle Graphics:", "ge_key_rb"}});
       AddAction(rows, "Done", [] { g_page = Page::Keyboard; });
       break;
-    case Page::Video: {
-      // The screen and the frame rate; picture quality and colours have their own pages.
+    case Page::Display: {
+      // The screen and the frame rate; picture quality is on Graphics, colours have their own page.
       AddAction(
           rows, "Display Mode:",
           [] {
@@ -909,17 +910,13 @@ std::vector<Row> BuildPage(Page page) {
         };
       }
       rows.push_back(Row{RowKind::Toggle, "Show FPS:", "ge_show_fps"});
-      AddAction(rows, "Graphics Quality", [] { g_page = Page::Quality; });
       AddAction(rows, "Brightness & Colour", [] { g_page = Page::PostFx; });
-      AddAction(rows, "Done", [] {
-        RestartIfRenderScaleChanged();
-        g_leave_page = true;
-      });
+      AddAction(rows, "Done", [] { g_leave_page = true; });
       break;
     }
-    case Page::Quality:
+    case Page::Graphics:
       // (As on LAN Play: Render Scale's value is long, so it starts below the crest picture.)
-      rows.push_back(Row{RowKind::Label, "GRAPHICS QUALITY"});
+      rows.push_back(Row{RowKind::Label, "GRAPHICS"});
       rows.push_back(Row{RowKind::Label, ""});
       // No Graphics API row: Auto picks it (NVIDIA -> Direct3D 12, other GPUs
       // -> Vulkan); gpu = "d3d12" / "vulkan" in ge.toml still overrides it.
@@ -962,7 +959,10 @@ std::vector<Row> BuildPage(Page page) {
       } else
         AddChoice(rows, "Anti-Aliasing:", "swap_post_effect",
                   {{"OFF", "none"}, {"FXAA", "fxaa"}, {"FXAA Extreme", "fxaa_extreme"}});
-      AddAction(rows, "Done", [] { g_page = Page::Video; });
+      AddAction(rows, "Done", [] {
+        RestartIfRenderScaleChanged();
+        g_leave_page = true;
+      });
       break;
     case Page::PostFx:
       // (The heading keeps Brightness's number clear of the crest picture.)
@@ -982,7 +982,7 @@ std::vector<Row> BuildPage(Page page) {
           r.action = [] {
             if (!GetB("postfx_enabled")) SetS("postfx_enabled", "true");
           };
-      AddAction(rows, "Done", [] { g_page = Page::Video; });
+      AddAction(rows, "Done", [] { g_page = Page::Display; });
       break;
     case Page::Online: {
       // No Online Server Play / Server Address / Server Port rows (#22): they
@@ -1316,7 +1316,7 @@ void CycleLetterbox(PPCContext& ctx, uint8_t* base) {
 void DrawPage(PPCContext& ctx, uint8_t* base) {
   if (!EnsureGuestBlocks(base)) return;
   GuestFrame frame(ctx);
-  if (g_page == Page::Video) ReadLetterbox(ctx, base);
+  if (g_page == Page::Display) ReadLetterbox(ctx, base);
   const std::vector<Row> rows = BuildPage(g_page);
   SetRowCount(rows.size());
   const uint32_t sp = frame.sp;
@@ -1415,7 +1415,7 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
   }
 
   if (ButtonPressed(ctx, base, kBackMask)) {
-    const Page parent = (g_page == Page::PostFx || g_page == Page::Quality)        ? Page::Video
+    const Page parent = g_page == Page::PostFx                                     ? Page::Display
                         : (g_page >= Page::Bindings1 && g_page <= Page::Bindings2) ? Page::Keyboard
                                                                                    : Page::None;
     PlaySelectSound(ctx, base);
@@ -1428,7 +1428,7 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
       g_page = parent;
       return false;
     }
-    if (g_page == Page::Video) RestartIfRenderScaleChanged();
+    if (g_page == Page::Graphics) RestartIfRenderScaleChanged();
     if (g_page == Page::Online) RestartIfNetAddressChanged();
     return true;
   }
@@ -1533,13 +1533,13 @@ bool ge_str_lookup(PPCRegister& r3) {
 // Controls come back to this menu, and so to Controls; its Done, B or PREVIOUS
 // goes to the main list, and only from there does back leave Help & Options.
 namespace {
-enum class HelpRow { HowTo, Controls, Video, Audio, Gameplay, Lan, Update, Setup, Credits, Done,
+enum class HelpRow { HowTo, Controls, Display, Graphics, Audio, Gameplay, Lan, Update, Setup, Credits, Done,
                      Keyboard, GamepadControls, GamepadSticks, HoldCrouch };
 bool g_help_controls = false;  // the Controls list is up
 const std::vector<HelpRow>& HelpList() {
   static const std::vector<HelpRow> main = [] {
-    std::vector<HelpRow> rows{HelpRow::HowTo, HelpRow::Controls, HelpRow::Video, HelpRow::Audio,
-                              HelpRow::Gameplay, HelpRow::Lan, HelpRow::Update};
+    std::vector<HelpRow> rows{HelpRow::HowTo, HelpRow::Controls, HelpRow::Display, HelpRow::Graphics,
+                              HelpRow::Audio, HelpRow::Gameplay, HelpRow::Lan, HelpRow::Update};
     if (!ge::LauncherPath().empty()) rows.push_back(HelpRow::Setup);  // no launcher: nothing to run
     rows.push_back(HelpRow::Credits);
     rows.push_back(HelpRow::Done);
@@ -1554,7 +1554,8 @@ uint32_t HelpText(HelpRow row) {
   switch (row) {
     case HelpRow::HowTo: return 0x9D55;
     case HelpRow::Controls: return kTxtControls;
-    case HelpRow::Video: return kTxtVideo;
+    case HelpRow::Display: return kTxtDisplay;
+    case HelpRow::Graphics: return kTxtGraphics;
     case HelpRow::Audio: return kTxtAudio;
     case HelpRow::Gameplay: return kTxtGameplay;
     case HelpRow::Lan: return kTxtOnline;
@@ -1581,7 +1582,8 @@ void PrepareHelpTable(uint8_t* base) {
   SetCustomText(base, kTxtGamepad, "Gamepad Controls");
   SetCustomText(base, kTxtGamepadLook, "Gamepad Sticks");
   SetCustomText(base, kTxtHoldCrouch, "Hold to Crouch:");
-  SetCustomText(base, kTxtVideo, "Video");
+  SetCustomText(base, kTxtDisplay, "Display");
+  SetCustomText(base, kTxtGraphics, "Graphics");
   SetCustomText(base, kTxtAudio, "Audio");
   SetCustomText(base, kTxtGameplay, "Gameplay");
   SetCustomText(base, kTxtOnline, "LAN Play");
@@ -1590,9 +1592,9 @@ void PrepareHelpTable(uint8_t* base) {
   const std::vector<HelpRow>& rows = HelpList();
   for (size_t i = 0; i < rows.size(); ++i) ST32(base, g_help_table + static_cast<uint32_t>(i) * 4, HelpText(rows[i]));
   // The main list needs a tighter, higher column than the original five rows
-  // (98 + 9 * 21 = 287); Controls has five rows, as the original.
+  // (98 + 10 * 20 = 298); Controls has five rows, as the original.
   STF32(base, kHelpY0, g_help_controls ? 112.0f : 98.0f);
-  STF32(base, kHelpSpacing, g_help_controls ? 24.0f : 21.0f);
+  STF32(base, kHelpSpacing, g_help_controls ? 24.0f : 20.0f);
   // Gamepad Controls (only opened from here) has a sixth row, Vibration: its
   // rows go 18 apart instead of 20, so the last stays clear of the screen's
   // bottom edge (205 + 5 * 18 = 295). Its draw and hover both read this.
@@ -1659,7 +1661,8 @@ void ge_help_route(PPCRegister& r9) {
     case HelpRow::Done: r9.u64 = 4; break;                      // (ge_help_back)
     case HelpRow::Keyboard: g_page = Page::Keyboard; r9.u64 = kPage; break;
     case HelpRow::GamepadSticks: g_page = Page::Gamepad; r9.u64 = kPage; break;
-    case HelpRow::Video: g_page = Page::Video; r9.u64 = kPage; break;
+    case HelpRow::Display: g_page = Page::Display; r9.u64 = kPage; break;
+    case HelpRow::Graphics: g_page = Page::Graphics; r9.u64 = kPage; break;
     case HelpRow::Lan: g_page = Page::Online; r9.u64 = kPage; break;
     case HelpRow::Setup: g_page = Page::Setup; r9.u64 = kPage; break;
     case HelpRow::Update:
@@ -1741,7 +1744,7 @@ bool ge_other_update(PPCRegister& r25) {
 //     (ge_center_dot, a white dot at the centre of the screen when not aiming),
 //     the game's rows 2-5 (some under shorter names), Camera Bob (ge_view_bob,
 //     ge_hooks.cpp) and Weapon Sway (ge_gun_sway, ge_hooks.cpp: one setting for
-//     mouse and controller). The game's row 6 (Screen Letterbox) is on Video, and
+//     mouse and controller). The game's row 6 (Screen Letterbox) is on Display, and
 //     its row 7 (Screen Ratio, set from the window shape) is gone.
 //     The rows are hovered by our own cursor test (ge_other_hover keeps the
 //     game's hover off the volume bars), and ge_other_row_select maps a chosen
@@ -2246,7 +2249,7 @@ std::string ReadVersionText() {
 // --- Render Scale -------------------------------------------------------------
 // The SDK's resolution_scale multiplies the game's 1280x720 render targets
 // (2x = 2560x1440). It is read once when the emulated GPU starts, so a change
-// applies by restarting the game (done for the player on leaving the Video
+// applies by restarting the game (done for the player on leaving the Graphics
 // page). 1x by default; 1.5x, 2x and 3x are the player's choice. The native
 // renderer sizes its own targets by the scale (1.5x = 1920x1080).
 // Upscaling (see ge::ApplyUpscaling).

@@ -41,7 +41,7 @@ FIRST-TIME SETUP
    GoldenEye 007 in your desktop's application menu, 100% game completion)
    and press Play. From then on the script starts the game straight away.
    "Start in fullscreen" is ticked to begin with; untick it to play in a
-   window. You can switch at any time in Help & Options > Video.
+   window. You can switch at any time in Help & Options > Display.
 
 To open setup again (your extras, a new copy of the package, or a broken
 import):
@@ -69,7 +69,7 @@ Proton version for it: it is a Linux program.
 The game runs at 60 frames per second. On a Steam Deck OLED (90 Hz screen),
 set the refresh rate to 60 Hz in the Quick Access menu (Performance) while
 playing for the smoothest motion. Frame Rate (Experimental) in Help &
-Options > Video is meant for desktop PCs above 60: in busy levels
+Options > Display is meant for desktop PCs above 60: in busy levels
 the Steam Deck's processor has room for only some of the extra pictures, so
 keep it at 60 there.
 

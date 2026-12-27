@@ -412,7 +412,7 @@ void GeMenuDialog::DrawContent(ImGuiIO& /*io*/) {
       //     scene is actually rendered at, independent of the window size: the
       //     game's native 1280x720 surfaces are scaled by an integer factor and
       //     downsampled to the window. The same setting as Render Scale on the
-      //     game's Video page (ge_render_scale, which sets the engine's
+      //     game's Graphics page (ge_render_scale, which sets the engine's
       //     resolution_scale at start-up), so the two menus always agree; it is
       //     read once at start, so the choice applies on the next launch.
       //     1080p is intentionally absent: 720p x 1.5 is not an integer scale,
