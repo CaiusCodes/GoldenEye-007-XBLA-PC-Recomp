@@ -17,6 +17,17 @@
 #endif
 #include <windows.h>
 
+namespace ge { bool TestKeyDown(int vk); }  // ge_hooks.cpp: keys held by the test pipe (KEY=)
+
+// GetAsyncKeyState by the button's meaning: it reports the physical buttons, so
+// with Windows' "switch primary and secondary buttons" on (a left-handed mouse)
+// the main button is VK_RBUTTON there.
+inline SHORT GeKeyState(int vk) {
+  if (ge::TestKeyDown(vk)) return SHORT(0x8000);
+  if ((vk == VK_LBUTTON || vk == VK_RBUTTON) && GetSystemMetrics(SM_SWAPBUTTON)) vk = VK_LBUTTON + VK_RBUTTON - vk;
+  return GetAsyncKeyState(vk);
+}
+
 #else  // !_WIN32
 
 #include <SDL3/SDL.h>
@@ -304,4 +315,6 @@ inline void PreciseSleepMicroseconds(uint64_t us) {
 #endif
 }
 
+namespace ge { bool TestKeyDown(int vk); }  // ge_hooks.cpp
+inline short GeKeyState(int vk) { return ge::TestKeyDown(vk) ? short(0x8000) : GetAsyncKeyState(vk); }  // SDL reports the buttons by meaning
 #endif  // _WIN32

@@ -41,9 +41,9 @@ REXCVAR_DECLARE(bool, gpu_native_presenter);
 REXCVAR_DECLARE(std::string, gpu_native_api);
 
 namespace ge {
-void LaunchSelfDetached();
+void LaunchSelfDetached(const char* arg = nullptr);
 // Start a fresh copy of the game and end this one at once (settings saved first).
-[[noreturn]] void RestartSelf();
+[[noreturn]] void RestartSelf(const char* arg = nullptr);
 // End the game at once (its own Exit Game, the pause menu's Quit), logging `why`; skips the
 // emulator teardown as the window's close button does (ge_hooks.cpp).
 [[noreturn]] void ExitGame(const char* why);
@@ -207,6 +207,12 @@ class GeApp : public rex::ReXApp {
   // OnCreateDialogs hands it to the GPU plugin before the emulated GPU starts.
   void OnPreSetup(rex::RuntimeConfig& config) override {
     ge::InstallCrashLog();
+    // ge.toml could not be read in full (a hand edit gone wrong, a damaged
+    // file): say so, and save what was read so the next start is clean.
+    if (const std::string problem = rex::cvar::ConfigProblem(); !problem.empty()) {
+      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Warning, problem);
+      PersistConfig();
+    }
     ge::StartLanDiagnostics();  // [lan-check] lines: networks + firewall rules
     // Online Server Play is gone (#22): its relay server was never published,
     // and with it on LAN matches could not be found. Forced off here, after
@@ -220,29 +226,32 @@ class GeApp : public rex::ReXApp {
     // its frames, so the ImGui overlays, PC menu and FSR work as with Xenos.
     // Without Microsoft's shader compiler (dxcompiler.dll beside the exe) the
     // native renderer could not translate the game's shaders: classic this run.
+    // Set like a command line option: SaveConfig keeps the player's own setting, so
+    // the next start tries the native renderer again.
+    const auto classic_this_run = [] { rex::cvar::SetFlagFromCommandLine("gpu_native", "false"); };
     if (REXCVAR_GET(gpu_native)) {
 #if defined(_WIN32)
       if (HMODULE dxc = LoadLibraryW(L"dxcompiler.dll")) {
         FreeLibrary(dxc);
       } else {
         REXLOG_WARN("dxcompiler.dll not found: using the classic renderer this run");
-        rex::cvar::SetFlagByName("gpu_native", "false");
+        classic_this_run();
       }
       // Neither Direct3D 12 nor Vulkan can start (ge_native_gpu.cpp
       // chosen_native_api): classic this run, before the presenter is made.
       if (REXCVAR_GET(gpu_native) && !ge::NativeRendererCanStart())
-        rex::cvar::SetFlagByName("gpu_native", "false");
+        classic_this_run();
 #elif defined(__linux__)
       // Linux: the native renderer on Vulkan, with libdxcompiler.so beside the
       // game (SPIR-V needs no dxil). Without it: classic this run.
       std::error_code dxc_ec;
       if (!std::filesystem::exists(rex::filesystem::GetExecutableFolder() / "libdxcompiler.so", dxc_ec)) {
         REXLOG_WARN("libdxcompiler.so not found beside the game: using the classic renderer this run");
-        rex::cvar::SetFlagByName("gpu_native", "false");
+        classic_this_run();
       }
 #else
       // No native renderer on macOS yet: the classic Xenos renderer (Vulkan on MoltenVK).
-      rex::cvar::SetFlagByName("gpu_native", "false");
+      classic_this_run();
 #endif
     }
     ge::SetActiveRenderer(REXCVAR_GET(gpu_native));
@@ -380,14 +389,10 @@ class GeApp : public rex::ReXApp {
     {
       const int w = std::atoi(rex::cvar::GetFlagByName("ge_window_width").c_str());
       const int h = std::atoi(rex::cvar::GetFlagByName("ge_window_height").c_str());
-#if defined(__linux__)
-      // Linux: at 1280x720 too. The SDK opens the window in desktop units, more
-      // pixels than that on a scaled display; ResizeGameWindow makes it pixels
-      // and leaves a window of the right size alone.
+      // At 1280x720 too: the SDK opens the window in desktop units, more pixels
+      // than that on a scaled display (150%: 1920x1080). ResizeGameWindow makes it
+      // pixels and leaves a window of the right size alone.
       if (window() && !window()->IsFullscreen())
-#else
-      if ((w != 1280 || h != 720) && window() && !window()->IsFullscreen())
-#endif
         app_context().CallInUIThreadDeferred([w, h] { ge::ResizeGameWindow(w, h); });
     }  // older saved action keys -> new layout
     ge::InitMouseLook();  // start raw-mouse capture/look thread

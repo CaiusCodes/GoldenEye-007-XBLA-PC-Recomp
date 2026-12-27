@@ -82,6 +82,7 @@ void ApplyUpscaling();                          // below
 std::wstring LauncherPath();                    // ge_hooks.cpp
 void RunSetupAgain();                           // ge_hooks.cpp
 void PersistSettings();                         // below
+uint32_t CapturePadButtons();                   // ge_hooks.cpp
 }
 
 namespace {
@@ -207,6 +208,7 @@ std::string GetS(const char* cvar) { return rex::cvar::GetFlagByName(cvar); }
 bool GetB(const char* cvar) { return GetS(cvar) == "true"; }
 // Frame Rate asks for more pictures than the screen refreshes: Unlimited, or a rate over the refresh
 // rate (a 144 on a 143.9 Hz screen is not: within 3%).
+bool g_vsync_off_for_rate = false;  // the Frame Rate row turned V-Sync off
 bool FrameRateAboveScreen() {
   const int v = std::atoi(GetS("ge_frame_rate").c_str());
   return v == 0 || (v > 60 && v > ge::NativeDisplayRefreshHz() * 1.03);
@@ -823,6 +825,7 @@ std::vector<Row> BuildPage(Page page) {
       // never disagree about what runs.
       if (g_renderer_active == 1)
         rows.back().action = [] {
+          g_vsync_off_for_rate = false;  // the player's own choice from here on
           if (GetB("vsync") && FrameRateAboveScreen()) SetS("ge_frame_rate", "1");
         };
       // No Graphics API row: Auto picks it (NVIDIA -> Direct3D 12, other GPUs
@@ -891,7 +894,17 @@ std::vector<Row> BuildPage(Page page) {
           return v == 0 ? std::string("Unlimited") : v <= 60 ? std::string("60 (Default)") : std::to_string(v);
         };
         rows.back().action = [] {
-          if (FrameRateAboveScreen() && GetB("vsync")) SetS("vsync", "false");
+          // Stepping past Unlimited to another choice puts V-Sync back on, if it
+          // was this row that turned it off.
+          if (FrameRateAboveScreen()) {
+            if (GetB("vsync")) {
+              SetS("vsync", "false");
+              g_vsync_off_for_rate = true;
+            }
+          } else if (g_vsync_off_for_rate) {
+            g_vsync_off_for_rate = false;
+            SetS("vsync", "true");
+          }
         };
       }
       AddAction(rows, "Post-Processing", [] { g_page = Page::PostFx; });
@@ -1110,7 +1123,7 @@ std::string CaptureKey() {
   if (!wheel.empty()) return wheel;
   // Shift/Ctrl/Alt come back as the generic keys; their L/R forms have no names.
   for (int vk = 1; vk <= 0xFE; ++vk) {
-    if (GetAsyncKeyState(vk) & 0x8000) {
+    if (GeKeyState(vk) & 0x8000) {
       std::string name = rex::ui::VirtualKeyToString(static_cast<rex::ui::VirtualKey>(vk));
       if (!name.empty()) return name;
     }
@@ -1118,9 +1131,15 @@ std::string CaptureKey() {
   return {};
 }
 
+// Ends a capture with the controller: without a keyboard at hand there was no way
+// out of "Press a key..." or of typing a name. B leaves everything as it was;
+// Start (or A) keeps a typed name. Not the press that opened it: UpdateCapture
+// waits until every button is up first.
+constexpr uint32_t kPadStart = 0x0010, kPadBack = 0x0020, kPadA = 0x1000, kPadB = 0x2000;
+
 bool AnyKeyDown() {
   for (int vk = 1; vk <= 0xFE; ++vk)
-    if (GetAsyncKeyState(vk) & 0x8000) return true;
+    if (GeKeyState(vk) & 0x8000) return true;
   return false;
 }
 
@@ -1133,12 +1152,19 @@ void EndCapture() {
 void UpdateCapture() {
   if (!g_capture_cvar) return;
   if (!g_capture_armed) {
-    if (!AnyKeyDown()) g_capture_armed = true;
+    if (!AnyKeyDown() && ge::CapturePadButtons() == 0) g_capture_armed = true;
     if (!g_capture_text) ge::TakeWheelNotch();
     return;
   }
+  const uint32_t pad = ge::CapturePadButtons();
+  if (g_capture_text && (pad & (kPadStart | kPadA | kPadB | kPadBack))) {
+    if (!(pad & (kPadB | kPadBack))) SetS(g_capture_cvar, g_text_buffer);
+    EndCapture();
+    g_capture_armed = false;
+    return;
+  }
   if (!g_capture_text) {
-    if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {  // Esc cancels, bind unchanged
+    if ((GeKeyState(VK_ESCAPE) & 0x8000) || (pad & (kPadStart | kPadB | kPadBack))) {  // cancels, bind unchanged
       EndCapture();
       g_capture_armed = false;
       return;
@@ -1154,7 +1180,7 @@ void UpdateCapture() {
   // Text entry: letters, digits, . - _ and space; Backspace; Enter or Esc ends.
   static bool was_down[256] = {};
   for (int vk = 1; vk <= 0xFE; ++vk) {
-    const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    const bool down = (GeKeyState(vk) & 0x8000) != 0;
     const bool edge = down && !was_down[vk];
     was_down[vk] = down;
     if (!edge) continue;
@@ -1170,7 +1196,7 @@ void UpdateCapture() {
       continue;
     }
     char c = 0;
-    const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool shift = (GeKeyState(VK_SHIFT) & 0x8000) != 0;
     if (vk >= 'A' && vk <= 'Z') c = static_cast<char>(shift ? vk : vk + 32);
     else if (vk >= '0' && vk <= '9') c = static_cast<char>(vk);
     else if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) c = static_cast<char>('0' + vk - VK_NUMPAD0);
@@ -2237,7 +2263,8 @@ void ApplyRenderScaleToGpu() {
   // The classic renderer scales by whole numbers: 1.5x draws at 2x there.
   const float scale = g_render_scale_active > 0 ? g_render_scale_active : 2.0f;
   const std::string want = std::to_string(static_cast<int>(std::ceil(scale)));
-  const bool ok = rex::cvar::SetFlagByName("resolution_scale", want);
+  // Worked out at every start, so it is not saved (as a command line option isn't).
+  const bool ok = rex::cvar::SetFlagFromCommandLine("resolution_scale", want);
   const std::string now = rex::cvar::GetFlagByName("resolution_scale");
   if (ok && now == want) {
     REXLOG_INFO("Render scale: resolution_scale = {}", now);

@@ -122,7 +122,9 @@ if(WIN32)
         set(CMAKE_RC_COMPILER "llvm-rc")
     endif()
     enable_language(RC)
-    add_executable(ge WIN32 ${GE_SOURCES} GoldenEye.rc)
+    # GoldenEye.manifest: UTF-8 as the program's code page (Windows 10 1903 and
+    # later), so the game starts from a folder whatever its name.
+    add_executable(ge WIN32 ${GE_SOURCES} GoldenEye.rc GoldenEye.manifest)
 else()
     add_executable(ge ${GE_SOURCES})
 endif()

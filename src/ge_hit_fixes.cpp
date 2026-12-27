@@ -209,7 +209,9 @@ bool ge_obj_hit_part(PPCRegister& r1, PPCRegister& r9, PPCRegister& r10, PPCRegi
           const uint32_t view_to_world = player ? LD32(base, player + kPlayerViewToWorld) : 0;
           if (view_to_world && r9.u32 < 64u) {
             DoorWindow& w = g_windows[obj];
-            if (w.model != model) w = DoorWindow{};
+            // A restarted level can put the door back at the same address: this one
+            // is whole again (IsBroken above), so it can break again.
+            if (w.model != model || w.broken) w = DoorWindow{};
             w.model = model;
             w.world = Multiply(LoadMtx(base, r29.u32 + 64u * r9.u32), LoadMtx(base, view_to_world));
           }

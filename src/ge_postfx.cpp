@@ -217,7 +217,7 @@ uint32_t GuestPresentCount();  // ge_hooks.cpp: frames the game has presented
 void GuestFrameTimes(double window_ms, std::vector<double>& out);  // ge_hooks.cpp
 uint64_t NativePicturesShown();  // ge_native_gpu.cpp: new pictures sent to the screen so far (repeats left out)
 bool NativeFrameRateOn();        // ge_native_gpu.cpp: Frame Rate above 60 now
-bool CenterDotVisible();  // ge_hooks.cpp: Show Crosshair is on and Bond is in control
+int CenterDots(float (&at)[4][2]);  // ge_hooks.cpp: Show Crosshair is on and a player is in control
 bool MenuCrosshairInWindow(float w, float h, float& x, float& y, float& unit_px);  // ge_hooks.cpp
 namespace coop {
 bool SpectateHint(std::string& title, std::string& line);  // ge_coop_spectate.cpp: who this PC watches
@@ -308,12 +308,22 @@ void DrawSpectate(float W, float H) {
 // while the gun is not swaying: with Weapon Sway on (ge_gun_sway), turning
 // drifts the aim point off the centre (issue #26).
 void DrawCenterDot(float W, float H) {
-  if (!ge::CenterDotVisible()) return;
+  float at[4][2];
+  const int dots = ge::CenterDots(at);
+  if (dots == 0) return;
+  // The picture inside the window (bars where the shapes differ).
+  float ax = static_cast<float>(std::atoi(rex::cvar::GetFlagByName("present_aspect_x").c_str()));
+  float ay = static_cast<float>(std::atoi(rex::cvar::GetFlagByName("present_aspect_y").c_str()));
+  if (ax <= 0.0f || ay <= 0.0f) { ax = 16.0f; ay = 9.0f; }
+  const float pw = std::min(W, H * ax / ay), ph = std::min(H, W * ay / ax);
   ImDrawList* dl = ImGui::GetForegroundDrawList();
-  const ImVec2 c(std::floor(W * 0.5f) + 0.5f, std::floor(H * 0.5f) + 0.5f);
   const float r = std::max(2.0f, H * 0.0025f);
-  dl->AddCircleFilled(c, r + 1.0f, IM_COL32(0, 0, 0, 110), 16);
-  dl->AddCircleFilled(c, r, IM_COL32(255, 255, 255, 235), 16);
+  for (int i = 0; i < dots; ++i) {
+    const ImVec2 c(std::floor((W - pw) * 0.5f + pw * at[i][0]) + 0.5f,
+                   std::floor((H - ph) * 0.5f + ph * at[i][1]) + 0.5f);
+    dl->AddCircleFilled(c, r + 1.0f, IM_COL32(0, 0, 0, 110), 16);
+    dl->AddCircleFilled(c, r, IM_COL32(255, 255, 255, 235), 16);
+  }
 }
 }  // namespace
 

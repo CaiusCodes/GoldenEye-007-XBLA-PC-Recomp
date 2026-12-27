@@ -66,7 +66,7 @@ namespace ge {
 float ActiveRenderScale();  // ge_native_menu.cpp
 bool BackdropActiveNow();  // ge_native_menu.cpp: the desk goes behind this frame
 void PersistSettings();
-[[noreturn]] void RestartSelf();  // ge_hooks.cpp
+[[noreturn]] void RestartSelf(const char* arg = nullptr);  // ge_hooks.cpp
 // Texture Filtering (anisotropic_override): set by the setting, which the
 // native renderer registers itself (ge_app.h); sampler_slot reads it for every
 // new sampler, so a change applies at once.
@@ -644,6 +644,9 @@ struct Native {
   bool bound_scene = true;
   uint32_t last_resolve_dest = 0;
   bool draws_since_resolve = true;
+  bool resolve_clear_set = false;  // the last resolve asked for a clear to this
+  float resolve_clear[4] = {0, 0, 0, 1};
+  float resolve_clear_z = 1.0f;
   // Scene depth since its last clear: the clear value, and whether a draw has
   // written depth since (then a depth resolve would need the real contents).
   float depth_clear = 1.0f;
@@ -2448,9 +2451,9 @@ bool ensure_device() {
     g.failed = true;
     REXKRNL_ERROR("GENATIVE could not create a {} device: switching to the classic renderer and restarting",
                   g_vulkan ? "Vulkan" : "D3D12");
-    rex::cvar::SetFlagByName("gpu_native", "false");
-    ge::PersistSettings();
-    ge::RestartSelf();
+    // For that start only (a command line option is never saved): a driver that
+    // was busy or being updated must not leave the classic renderer on for good.
+    ge::RestartSelf("--gpu_native=false");
   }
   g.queue = g.device->createCommandQueue(RenderCommandListType::DIRECT);
   // Present wait on (never waited on here): Plume then presents with sync
@@ -7674,15 +7677,7 @@ void depth_will_change() {
 // separately, so repeats with no draws in between are skipped. Flags (XDK):
 // 0x4 depth/stencil, 0x8 all fragments, 0x10.. one fragment, 0x100 / 0x200
 // clear colour / depth afterwards (the game clears explicitly as well).
-void native_resolve(uint32_t dest, uint32_t flags) {
-  if (!dest || !ensure_device() || REXCVAR_GET(gpu_native_skip_resolves)) return;
-  if (flags & 0x4) {
-    begin_frame();
-    native_depth_resolve(dest);
-    return;
-  }
-  begin_frame();
-  bind_target();
+void native_resolve_copy(uint32_t dest) {
   if (dest == g.last_resolve_dest && !g.draws_since_resolve) return;
   g.last_resolve_dest = dest;
   g.draws_since_resolve = false;
@@ -7709,6 +7704,29 @@ void native_resolve(uint32_t dest, uint32_t flags) {
     if (!known) g_interp.written.push_back({r.texture.get(), g_scene_w, g_scene_h});
   }
   prof_mark(fmt::format("resolve {:08X}", dest));
+}
+
+// clear_color: four floats, read in full by this call.
+void native_resolve(uint32_t dest, uint32_t flags, uint32_t clear_color, float clear_z) {
+  if (!dest || !ensure_device() || REXCVAR_GET(gpu_native_skip_resolves)) return;
+  begin_frame();
+  if (flags & 0x4) {
+    native_depth_resolve(dest);
+    return;
+  }
+  bind_target();
+  native_resolve_copy(dest);
+  // The resolve's own clear (flags 0x100 colour, 0x200 depth) waits until the next
+  // picture starts with a clear of its own that leaves part of the screen alone
+  // (sub_821974B8): the game still reads the last picture at the start of a frame.
+  if (g.bound_scene && (flags & 0x100) && clear_color) {
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t u = g32(clear_color + i * 4);
+      std::memcpy(&g.resolve_clear[i], &u, 4);
+    }
+    g.resolve_clear_z = clear_z;
+    g.resolve_clear_set = true;
+  }
 }
 
 }  // namespace
@@ -7941,35 +7959,94 @@ extern "C" REX_FUNC(sub_8219A260) {
   __imp__sub_8219A260(ctx, base);
 }
 
+// What D3DDevice_Clear covers, in scene pixels: the rects given (4 ints each),
+// or with none the viewport, always kept inside the viewport. False when that is
+// the whole picture. Letterbox gives the scene a smaller viewport; clearing the
+// whole picture with its sky colour made the bars blue.
+bool clear_rects(uint32_t dev, uint32_t count, uint32_t rects_at, std::vector<RenderRect>& out) {
+  if (!g.bound_scene) return false;  // small targets: always cleared whole
+  float f[4];
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t u = g32(dev + kDevViewport + i * 4);
+    std::memcpy(&f[i], &u, 4);
+  }
+  if (!(f[2] > 0) || !(f[3] > 0)) f[0] = f[1] = 0, f[2] = float(kGuestW), f[3] = float(kGuestH);
+  const float x0 = std::max(f[0], 0.0f), y0 = std::max(f[1], 0.0f);
+  const float x1 = std::min(f[0] + f[2], float(kGuestW)), y1 = std::min(f[1] + f[3], float(kGuestH));
+  auto add = [&](float l, float t, float r, float b) {
+    l = std::max(l, x0); t = std::max(t, y0); r = std::min(r, x1); b = std::min(b, y1);
+    if (r <= l || b <= t) return;
+    out.emplace_back(int32_t(std::lround(l * g_scene_scale)), int32_t(std::lround(t * g_scene_scale)),
+                     std::min(int32_t(std::lround(r * g_scene_scale)), int32_t(g_scene_w)),
+                     std::min(int32_t(std::lround(b * g_scene_scale)), int32_t(g_scene_h)));
+  };
+  if (count == 0 || rects_at == 0) {
+    if (x0 <= 0 && y0 <= 0 && x1 >= float(kGuestW) && y1 >= float(kGuestH)) return false;
+    add(x0, y0, x1, y1);
+    return true;
+  }
+  for (uint32_t i = 0; i < std::min(count, 64u); ++i) {
+    const uint32_t at = rects_at + i * 16;
+    add(float(int32_t(g32(at))), float(int32_t(g32(at + 4))), float(int32_t(g32(at + 8))), float(int32_t(g32(at + 12))));
+  }
+  return !(out.size() == 1 && out[0] == RenderRect(0, 0, g_scene_w, g_scene_h));
+}
+
 // D3DDevice_Clear(pDevice, Count, pRects, Flags, Color, Z, Stencil).
 extern "C" REX_FUNC(sub_821974B8) {
   if (NATIVE_ON() && ensure_device()) {
     begin_frame();
     bind_target();
+    const bool starts_picture = !g.draws_since_resolve;
     g.draws_since_resolve = true;
     const uint32_t flags = ctx.r6.u32, c = ctx.r7.u32;
-    if (flags & 1) {
-      g_clear_color.store(c);
-      g.cmd->clearColor(0, RenderColor(((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f,
-                                       (c & 0xFF) / 255.0f, ((c >> 24) & 0xFF) / 255.0f));
-    }
-    if ((flags & 0x30) && g.bound_scene) {
+    std::vector<RenderRect> rects;  // empty: the whole target
+    const bool whole = !clear_rects(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, rects);
+    const RenderRect* rp = whole ? nullptr : rects.data();
+    const uint32_t rn = whole ? 0 : uint32_t(rects.size());
+    // A new picture that covers part of the screen: the rest is what the last
+    // resolve cleared it to (Letterbox's bars), not the old picture.
+    if (starts_picture && !whole && g.bound_scene && g.resolve_clear_set) {
+      const float* k = g.resolve_clear;
+      g.cmd->clearColor(0, RenderColor(k[0], k[1], k[2], k[3]));
       depth_will_change();
-      g.cmd->clearDepthStencil(true, true, float(ctx.f1.f64), ctx.r9.u32 & 0xFF);
-      g.depth_clear = float(ctx.f1.f64);
-      g.stencil_clear = ctx.r9.u32 & 0xFF;
-      g.depth_written = false;
+      g.cmd->clearDepthStencil(true, true, g.resolve_clear_z, 0);
+      g.depth_written = true;
+      ++g.depth_gen;
+    }
+    g.resolve_clear_set = false;
+    if ((flags & 1) && (whole || rn != 0)) {
+      if (whole) g_clear_color.store(c);
+      g.cmd->clearColor(0, RenderColor(((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f,
+                                       (c & 0xFF) / 255.0f, ((c >> 24) & 0xFF) / 255.0f), rp, rn);
+    }
+    if ((flags & 0x30) && g.bound_scene && (whole || rn != 0)) {
+      depth_will_change();
+      g.cmd->clearDepthStencil(true, true, float(ctx.f1.f64), ctx.r9.u32 & 0xFF, rp, rn);
+      if (whole) {
+        g.depth_clear = float(ctx.f1.f64);
+        g.stencil_clear = ctx.r9.u32 & 0xFF;
+        g.depth_written = false;
+      } else {
+        g.depth_written = true;  // not one value everywhere any more
+      }
       ++g.depth_gen;
     }
     prof_mark(fmt::format("clear {:X}", flags));
-    NTRACE("clear flags {:X} color {:08X} z {}", flags, c, ctx.f1.f64);
+    NTRACE("clear flags {:X} color {:08X} z {} rects given {}: {}", flags, c, ctx.f1.f64, ctx.r4.u32,
+           whole ? std::string("whole")
+           : rn == 0 ? std::string("nothing")
+                     : fmt::format("{} from {},{} to {},{}", rn, rects[0].left, rects[0].top, rects[0].right, rects[0].bottom));
   }
   __imp__sub_821974B8(ctx, base);
 }
 
 // D3DDevice_Resolve(pDevice, Flags, pSourceRect, pDestTexture, ...): copy the scene.
 extern "C" REX_FUNC(sub_82197C48) {
-  if (NATIVE_ON()) { NTRACE("resolve flags {:X} dest {:08X}", ctx.r4.u32, ctx.r6.u32); native_resolve(ctx.r6.u32, ctx.r4.u32); }
+  if (NATIVE_ON()) {
+    NTRACE("resolve flags {:X} dest {:08X} clear colour at {:08X} z {}", ctx.r4.u32, ctx.r6.u32, ctx.r10.u32, ctx.f1.f64);
+    native_resolve(ctx.r6.u32, ctx.r4.u32, ctx.r10.u32, float(ctx.f1.f64));
+  }
   __imp__sub_82197C48(ctx, base);
 }
 

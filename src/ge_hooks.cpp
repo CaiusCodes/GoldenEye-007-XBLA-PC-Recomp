@@ -145,13 +145,13 @@ namespace ge {
 // the current process down. Launching a second instance of a running exe is fine
 // on Windows -- the image file is opened share-read.
 #if !defined(_WIN32)
-void LaunchSelfDetached() {
+void LaunchSelfDetached(const char* arg) {
   const std::string exe = rex::filesystem::GetExecutablePath().string();
   const std::string dir = rex::filesystem::GetExecutableFolder().string();
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
   posix_spawn_file_actions_addchdir_np(&actions, dir.c_str());
-  char* argv[] = {const_cast<char*>(exe.c_str()), nullptr};
+  char* argv[] = {const_cast<char*>(exe.c_str()), const_cast<char*>(arg), nullptr};
   pid_t pid = 0;
   posix_spawn(&pid, exe.c_str(), &actions, nullptr, argv, environ);
   posix_spawn_file_actions_destroy(&actions);
@@ -194,8 +194,8 @@ void ResizeGameWindow(int w, int h) {
                         std::clamp(cy - h / 2, wa.y, std::max(wa.y, wa.y + wa.h - h)));
 }
 
-void RestartSelf() {
-  LaunchSelfDetached();
+void RestartSelf(const char* arg) {
+  LaunchSelfDetached(arg);
   _exit(0);
 }
 
@@ -244,7 +244,7 @@ std::wstring LauncherPath() { return {}; }
 void RunSetupAgain() {}
 #endif
 #else
-void LaunchSelfDetached() {
+void LaunchSelfDetached(const char* arg) {
   wchar_t exe_path[MAX_PATH];
   DWORD n = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
   if (n == 0 || n >= MAX_PATH) {
@@ -254,7 +254,8 @@ void LaunchSelfDetached() {
   std::wstring full(exe_path, exe_path + n);
   size_t slash = full.find_last_of(L"\\/");
   std::wstring workdir = (slash == std::wstring::npos) ? std::wstring() : full.substr(0, slash);
-  ShellExecuteW(nullptr, L"open", exe_path, nullptr,
+  const std::wstring args = arg ? std::wstring(arg, arg + std::strlen(arg)) : std::wstring();
+  ShellExecuteW(nullptr, L"open", exe_path, args.empty() ? nullptr : args.c_str(),
                 workdir.empty() ? nullptr : workdir.c_str(), SW_SHOWNORMAL);
 }
 
@@ -272,6 +273,8 @@ void ResizeGameWindow(int w, int h) {
   const DWORD exstyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
   if (!(style & WS_CAPTION)) return;  // fullscreen: the display size applies
   if (IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+  RECT client;
+  if (GetClientRect(hwnd, &client) && client.right == w && client.bottom == h) return;
   RECT want{0, 0, w, h};
   AdjustWindowRectEx(&want, style, FALSE, exstyle);
   int ww = want.right - want.left, wh = want.bottom - want.top;
@@ -292,7 +295,7 @@ void ResizeGameWindow(int w, int h) {
 // close ends with the SDK's own lines), or (for a crash, which otherwise just cut the log off) the exception
 // and where it happened. The SDK's own vectored handler sees faults first and
 // handles the expected ones; this filter only runs for a real crash.
-void RestartSelf();
+[[noreturn]] void RestartSelf(const char* arg = nullptr);
 void NativeReportDeviceLost();  // ge_native_gpu.cpp
 bool NativeDeviceLost();
 void NativeEnableDred();
@@ -447,8 +450,8 @@ void InstallCrashLog() {
   _set_purecall_handler(ge_purecall);
 }
 
-void RestartSelf() {
-  LaunchSelfDetached();
+void RestartSelf(const char* arg) {
+  LaunchSelfDetached(arg);
   log_closing("restarting (settings change)");
   TerminateProcess(GetCurrentProcess(), 0);
   for (;;) {
@@ -556,6 +559,19 @@ inline void STF32(uint8_t* b, uint32_t ga, float f) {
 inline float LDF32(uint8_t* b, uint32_t ga) {
   uint32_t v; std::memcpy(&v, b + ga, 4); v = __builtin_bswap32(v);
   float f; std::memcpy(&f, &v, 4); return f;
+}
+// The view a player has on this console: 0, 1, ... in split screen, -1 for
+// another console's player (set by sub_820CAB70). Not the view's position
+// (+0x904): that is 0 only for a view in the top left corner, so with Letterbox
+// on nobody was the local player (both turned with one mouse in split screen).
+inline int32_t ge_player_view(uint8_t* b, uint32_t player) { return static_cast<int32_t>(LD32(b, player + 0x2150u)); }
+// The player of this console's first view (the mouse and keyboard's player), or 0.
+inline uint32_t ge_first_view_player(uint8_t* b) {
+  for (uint32_t i = 0; i < 4; ++i) {
+    const uint32_t p = LD32(b, 0x82F1FA98u + i * 4u);
+    if (p && ge_player_view(b, p) == 0) return p;
+  }
+  return 0;
 }
 inline uint16_t LD16(uint8_t* b, uint32_t ga) {
   uint16_t v; std::memcpy(&v, b + ga, 2); return __builtin_bswap16(v);
@@ -2104,7 +2120,7 @@ bool ge_debug_gate(PPCRegister& r30, PPCRegister& r31) {
     const rex::ui::VirtualKey vk =
         rex::ui::ParseVirtualKey(rex::cvar::GetFlagByName("ge_debug_menu_key"));
     down = pid == GetCurrentProcessId() && vk != rex::ui::VirtualKey::kNone &&
-           (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
+           (GeKeyState(static_cast<int>(vk)) & 0x8000) != 0;
   }
   const bool pressed = down && !was_down;
   was_down = down;
@@ -2260,6 +2276,8 @@ REXCVAR_DEFINE_BOOL(ge_debug_sway, false, "Debug",
 // easing (and each weapon's weight) moves the gun and brings it back.
 static float g_mouse_turn_yaw = 0.f, g_mouse_turn_pitch = 0.f;
 static uint32_t g_mouse_turn_player = 0;
+static bool g_pad_stick_used = false;  // a controller stick is pushed (not the movement keys)
+static bool g_mouse_steers = false;  // the mouse, not a stick, last looked around
 static int g_mouse_turn_age = 0;  // ge_mouse_camera frames since ge_gun_sway_target used the sums
 static void ge_mouse_turn_add(uint32_t player, float yaw_deg, float pitch_deg) {
   if (g_mouse_turn_age > 8 || player != g_mouse_turn_player) g_mouse_turn_yaw = g_mouse_turn_pitch = 0.f;
@@ -2318,6 +2336,14 @@ std::atomic<int> g_wheel_down_queue{0};
 // After the PC menu closes, keyboard input stays off until every key is up, so
 // the Esc that closed the menu is not also read as Start by the game.
 std::atomic<bool> g_wait_for_key_release{false};
+std::atomic<bool> g_wait_for_pad_release{false};  // same for the controller
+std::atomic<uint16_t> g_capture_pad{0};           // the first controller's buttons this poll
+// Test pipe: KEY=<hex vk> holds a key or mouse button for the game only,
+// KEYUP=<hex vk> lets it go, FOCUS=1 / 0 stands in for the window's focus where
+// keys and buttons are read (the real pointer is never touched).
+std::atomic<bool> g_test_keys[256];
+std::atomic<int> g_test_focus{-1};
+uint16_t g_test_capture_pad = 0;                  // test pipe: CAPPAD=<hex> holds these buttons
 // True while the rebind menu is waiting for a key. We must swallow ALL game input
 // (keyboard injection AND the real controller) so the key being bound doesn't also
 // act on the game/menu -- the menu only listens for the capture.
@@ -2424,6 +2450,11 @@ HWND g_game_hwnd_for_resize() {
 }
 namespace {
 
+bool ge_game_has_focus();
+bool ge_keys_have_focus() {
+  const int t = g_test_focus.load(std::memory_order_relaxed);
+  return t >= 0 ? t != 0 : ge_game_has_focus();
+}
 bool ge_game_has_focus() {
   HWND fg = GetForegroundWindow();
   if (!fg) return false;
@@ -2506,8 +2537,8 @@ bool ge_window_drag_active(HWND hwnd) {
   if (GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, nullptr), &gti) &&
       (gti.flags & GUI_INMOVESIZE))
     return true;
-  const bool button_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ||
-                           (GetAsyncKeyState(VK_RBUTTON) & 0x8000);
+  const bool button_down = (GeKeyState(VK_LBUTTON) & 0x8000) ||
+                           (GeKeyState(VK_RBUTTON) & 0x8000);
   if (!button_down) return false;
   POINT pt;
   RECT rc;
@@ -2638,7 +2669,7 @@ void ge_mouse_thread() {
 // A button held with the pointer outside the window: the click that starts a
 // title-bar drag. Moving the pointer onto the crosshair then would fight it.
 bool ge_window_drag_active(HWND hwnd) {
-  if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000) && !(GetAsyncKeyState(VK_RBUTTON) & 0x8000))
+  if (!(GeKeyState(VK_LBUTTON) & 0x8000) && !(GeKeyState(VK_RBUTTON) & 0x8000))
     return false;
   POINT pt;
   RECT rc;
@@ -2758,11 +2789,31 @@ void ge_mouse_buttons_tick() {
   }
   // Clicks on the open watch are menu clicks; don't keep them for afterwards.
   const bool drop = g_watch_open.load(std::memory_order_relaxed);
+  // A press that belongs to Windows is not a shot either: the click that brings
+  // the window back to the front, one made while another window was in front, and
+  // one on the title bar or border (which moves the window). Such a button does
+  // nothing until it is let go. The window gets the focus a moment before or
+  // after the press is seen, so presses right after it count as that click.
+  static uint64_t focus_since = 0;
+  static bool ignored[kMouseButtons] = {}, was_held[kMouseButtons] = {};
+  const bool testing = g_test_mouse_frames > 0 || g_test_mclicks > 0;
+  const uint64_t now_ms = GetTickCount64();
+  const bool focused = ge_keys_have_focus();
+  if (!focused) focus_since = 0;
+  else if (focus_since == 0) focus_since = now_ms;
+  const bool settled = testing || (focused && now_ms - focus_since > 150);
   for (int i = 0; i < kMouseButtons; ++i) {
     int& pending = g_mouse_btn_pending[i];
-    pending = drop ? 0 : std::min(pending + presses[i], 8);
-    if (drop) g_mouse_btn_hold[i] = 0;
-    const bool held = down[i] || (GetAsyncKeyState(kMouseButtonVk[i]) & 0x8000) != 0;
+    bool held = down[i] || (GeKeyState(kMouseButtonVk[i]) & 0x8000) != 0;
+    if (held && !was_held[i] && !testing &&
+        (!settled || (g_test_focus < 0 && g_game_hwnd && ge_window_drag_active(g_game_hwnd))))
+      ignored[i] = true;
+    was_held[i] = held;
+    const bool skip = drop || ignored[i] || !settled;
+    if (!held) ignored[i] = false;
+    pending = skip ? 0 : std::min(pending + presses[i], 8);
+    if (skip) g_mouse_btn_hold[i] = 0;
+    if (ignored[i]) held = false;
     if (g_mouse_btn_hold[i] > 0) {  // a short click, still shown down
       --g_mouse_btn_hold[i];
       g_mouse_btn_frame[i] = true;
@@ -2790,7 +2841,7 @@ void ge_mouse_buttons_tick() {
 bool ge_bind_key_held(int vk) {
   const int i = ge_mouse_button_index(vk);
   if (i >= 0) return g_mouse_btn_frame[i];
-  return (GetAsyncKeyState(vk) & 0x8000) != 0;
+  return (GeKeyState(vk) & 0x8000) != 0;
 }
 
 int ge_take_mouse_dx() { return g_mouse_dx.exchange(0, std::memory_order_relaxed); }
@@ -2871,8 +2922,15 @@ void SetMouselookSuppressed(bool v) {
 void SetRebindCapturing(bool v) {
   g_rebind_capturing.store(v, std::memory_order_relaxed);
   // The key just bound (or Esc / a click) must not also act once capture ends.
-  if (!v) g_wait_for_key_release.store(true, std::memory_order_relaxed);
+  if (!v) {
+    g_wait_for_key_release.store(true, std::memory_order_relaxed);
+    g_wait_for_pad_release = true;
+  }
 }
+// The first controller's buttons while a capture is on (they are kept from the
+// game then): B or Start ends it.
+bool TestKeyDown(int vk) { return vk >= 0 && vk < 256 && g_test_keys[vk].load(std::memory_order_relaxed); }
+uint32_t CapturePadButtons() { return g_capture_pad.load(std::memory_order_relaxed); }
 
 namespace {
 std::function<void()> g_pc_settings_opener;
@@ -3297,17 +3355,7 @@ bool ge_start_native_restored_music(PPCContext& source_ctx, uint8_t* base,
   return true;
 }
 
-uint32_t ge_find_active_viewport_player(uint8_t* base) {
-  uint32_t player = 0;
-  for (int i = 0; i < 4; ++i) {
-    uint32_t candidate = LD32(base, GE_PLAYER_PTR + i * 4u);
-    if (candidate && LD32(base, candidate + 0x904u) == 0u) {
-      player = candidate;
-      break;
-    }
-  }
-  return player;
-}
+uint32_t ge_find_active_viewport_player(uint8_t* base) { return ge_first_view_player(base); }
 
 uint32_t ge_find_active_player(uint8_t* base) {
   uint32_t player = ge_find_active_viewport_player(base);
@@ -3725,19 +3773,13 @@ void ge_mouse_camera(uint8_t* base) {
   // on the host -- using it made mouse-look host-only. GE_BONDVIEW_CUR points at
   // the view the local console is actually driving, so it resolves to this
   // console's player in online play and to players[0] in single-player/the host.
-  // Target the LOCAL player = the active-viewport player. player+0x904 (viewport
-  // size/offset) is 0 only for the view the local console actually renders -- the
-  // same signal GoldenEye's own code uses ("current player is the active
-  // viewport", per the CE 3D-SFX hack). This is stable every frame and resolves
-  // to players[0] on the host, players[1] on a joiner, etc., automatically.
+  // Target the LOCAL player = the one with this console's first view
+  // (ge_first_view_player). This is stable every frame and resolves to
+  // players[0] on the host, players[1] on a joiner, etc., automatically.
   // (The old GE_BONDVIEW_CUR target flipped between local/remote each frame
   // because the bondview CONTROL loop cycles it across all players -- that was
   // the online jitter.)
-  uint32_t player = 0;
-  for (int i = 0; i < 4; ++i) {
-    uint32_t p = LD32(base, 0x82F1FA98u + i * 4u);
-    if (p && LD32(base, p + 0x904u) == 0u) { player = p; break; }
-  }
+  uint32_t player = ge_first_view_player(base);
   if (!player) player = LD32(base, GE_BONDVIEW_CUR);  // fallback (menus/boot)
   if (!player) player = LD32(base, GE_PLAYER_PTR);
   if (!player) return;
@@ -3749,7 +3791,14 @@ void ge_mouse_camera(uint8_t* base) {
   if (game_control_disabled == 0)
     game_control_disabled = LD32(base, player + GE_OFF_WATCH);
 
-  // Disable look-ahead (and auto-aim only with ge_disable_autoaim), only when
+  // The mouse was the last thing used to look around: Look Ahead waits
+  // (ge_pad_look_hold_pitch) until the controller's sticks are used again. The
+  // option itself is left alone; it used to be cleared here, for good, also for
+  // a controller player who only had Mouse Look on.
+  if (mdx != 0.f || mdy != 0.f) g_mouse_steers = true;
+  else if (g_pad_stick_used) g_mouse_steers = false;
+
+  // Auto-aim is switched off (only with ge_disable_autoaim) when
   // the pause/control state changes -- xenia's exact behaviour. (Doing it
   // every frame oscillated against the game's per-frame auto-aim in
   // multiplayer and caused the camera jitter.) Auto-aim used to be cleared here
@@ -3760,7 +3809,6 @@ void ge_mouse_camera(uint8_t* base) {
     if (sp) {
       const uint32_t sva = sp + GE_SETTINGS_BITS;
       uint32_t settings = LD32(base, sva);
-      if (settings & GE_SET_LookAhead) settings &= ~(uint32_t)GE_SET_LookAhead;
       if (disable_autoaim && (settings & GE_SET_AutoAim))
         settings &= ~(uint32_t)GE_SET_AutoAim;
       ST32(base, sva, settings);
@@ -4019,7 +4067,7 @@ bool g_pad_look_on = false;  // modern look drives the current player's camera t
 // The game's look stick at full tilt, in the units the camera routine gets.
 constexpr float kPadStickMax = 80.0f;
 constexpr float kPadYawPerSec = 210.f;  // degrees a second at full tilt, sens 1 (the game's own top speed)
-constexpr float kPadFrameSec = 1.f / 60.f;  // the game's update rate
+constexpr float kPadTickSec = 1.f / 60.f;  // one tick of the game's clock
 }  // namespace
 
 void ge_pad_look_style(PPCRegister& r3) { g_pad_look_style = r3.s32; }
@@ -4084,7 +4132,11 @@ void ge_pad_look(PPCRegister& r1, PPCRegister& r18, PPCRegister& f0, PPCRegister
     t = std::pow(t, static_cast<float>(REXCVAR_GET(ge_pad_look_curve)));
     x = x / mag * t;
     y = y / mag * t;
-    float speed = kPadYawPerSec * kPadFrameSec * static_cast<float>(REXCVAR_GET(ge_pad_look_sens));
+    // The ticks this frame covers (2 at 30 fps), as the game's own look counts
+    // them; a fixed 1/60 s turned at half speed there.
+    const int32_t ticks = std::clamp(static_cast<int32_t>(LD32(base, 0x82F1E710u)), 0, 8);
+    float speed = kPadYawPerSec * kPadTickSec * static_cast<float>(ticks) *
+                  static_cast<float>(REXCVAR_GET(ge_pad_look_sens));
     if (aim_mode == 1) {
       // Precise aim: slower, and slower again the further the weapon zooms
       // (the same rule as the mouse, ge_aim_zoom_scaling).
@@ -4121,10 +4173,17 @@ void ge_pad_look(PPCRegister& r1, PPCRegister& r18, PPCRegister& f0, PPCRegister
 // the pitch back toward level; with modern look the game never sees the look
 // stick, so the view sprang back each time the stick was let go. Keep it off:
 // the pitch stays where the player put it.
+//
+// Same for the mouse: Look Ahead levels the view while walking, which would
+// pull against the mouse, so it waits while the mouse is what steers.
 void ge_pad_look_hold_pitch(PPCRegister& r11) {
-  if (!g_pad_look_on) return;
+  if (!g_pad_look_on && !(g_mouse_steers && REXCVAR_GET(ge_mouselook_enable))) return;
   PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
   const uint32_t player = LD32(base, GE_BONDVIEW_CUR);
+  if (!g_pad_look_on) {
+    const uint32_t sp = LD32(base, GE_SETTINGS_PTR);
+    if (!sp || !(LD32(base, sp + GE_SETTINGS_BITS) & GE_SET_LookAhead) || player != ge_first_view_player(base)) return;
+  }
   if (player && player == r11.u32) ST32(base, player + 524u, 0);
 }
 
@@ -5259,22 +5318,34 @@ bool MenuCrosshairInWindow(float w, float h, float& x, float& y, float& unit_px)
 // not on the front end, paused (watch), in a cutscene or aiming (the game draws
 // its own crosshair then).
 namespace ge {
-bool CenterDotVisible() {
-  if (rex::cvar::GetFlagByName("ge_center_dot") != "true") return false;
+// One dot for each view of this PC (split screen has several), at the middle of
+// that view, as fractions of the picture. Returns how many.
+int CenterDots(float (&at)[4][2]) {
+  if (rex::cvar::GetFlagByName("ge_center_dot") != "true") return 0;
   auto* ks = rex::system::kernel_state();
-  if (!ks || !ks->memory()) return false;
+  if (!ks || !ks->memory()) return 0;
   uint8_t* base = ks->memory()->virtual_membase();
   const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
-  if (stage == GE_TITLE_STAGE || stage >= 0x40u) return false;
-  if (LD32(base, GE_PAUSE_FLAG) != 0u) return false;
-  uint32_t player = 0;
-  for (int i = 0; i < 4; ++i) {
+  if (stage == GE_TITLE_STAGE || stage >= 0x40u) return 0;
+  if (LD32(base, GE_PAUSE_FLAG) != 0u) return 0;
+  const bool several = LD32(base, 0x82F1FA98u + 4u) != 0u;  // players[1]
+  int n = 0;
+  for (uint32_t i = 0; i < 4; ++i) {
     const uint32_t p = LD32(base, 0x82F1FA98u + i * 4u);
-    if (p && LD32(base, p + 0x904u) == 0u) { player = p; break; }
+    if (!p || ge_player_view(base, p) < 0) continue;
+    if (LD32(base, p + GE_OFF_DISABLED) != 0u || LD32(base, p + GE_OFF_WATCH) != 0u ||
+        LD32(base, p + GE_OFF_AIM_MODE) != 0u || (several && LD32(base, p + 0x2044u) != 0u))  // +0x2044: paused
+      continue;
+    // Size at +0x900, top left corner at +0x904, in 320 x 240 units.
+    const float w = LD16(base, p + 0x900u) / 320.f, h = LD16(base, p + 0x902u) / 240.f;
+    const float x = LD16(base, p + 0x904u) / 320.f, y = LD16(base, p + 0x906u) / 240.f;
+    const bool whole = !several || w <= 0.f || h <= 0.f || x + w > 1.01f || y + h > 1.02f ||
+                       (w > 0.9f && x < 0.05f && std::fabs(y + h * 0.5f - 0.5f) < 0.02f);
+    at[n][0] = whole ? 0.5f : x + w * 0.5f;
+    at[n][1] = whole ? 0.5f : y + h * 0.5f;
+    ++n;
   }
-  if (!player) return false;
-  return LD32(base, player + GE_OFF_DISABLED) == 0u && LD32(base, player + GE_OFF_WATCH) == 0u &&
-         LD32(base, player + GE_OFF_AIM_MODE) == 0u;
+  return n;
 }
 }  // namespace ge
 
@@ -5524,6 +5595,19 @@ void ge_script_read_new_lines() {
         if (word.rfind("POINTER=", 0) == 0) {
           if (std::sscanf(word.c_str() + 8, "%f,%f", &g_test_pointer_x, &g_test_pointer_y) == 2)
             g_test_pointer = true;
+          continue;
+        }
+        if (word.rfind("KEY=", 0) == 0 || word.rfind("KEYUP=", 0) == 0) {
+          const bool down = word[3] == '=';
+          g_test_keys[std::strtoul(word.c_str() + (down ? 4 : 6), nullptr, 16) & 0xFF] = down;
+          continue;
+        }
+        if (word.rfind("FOCUS=", 0) == 0) {
+          g_test_focus = std::atoi(word.c_str() + 6);
+          continue;
+        }
+        if (word.rfind("CAPPAD=", 0) == 0) {  // test: controller buttons a capture sees
+          g_test_capture_pad = static_cast<uint16_t>(std::strtoul(word.c_str() + 7, nullptr, 16));
           continue;
         }
         if (word.rfind("MCLICK=", 0) == 0) {  // test: n sub-frame left clicks (#31)
@@ -5850,11 +5934,8 @@ int g_sniper_zoom = 0;     // polls of zoom still to give: > 0 in, < 0 out
 bool g_sniper_aiming = false;
 
 uint32_t ge_local_player(uint8_t* base) {
-  for (int i = 0; i < 4; ++i) {
-    const uint32_t p = LD32(base, 0x82F1FA98u + i * 4u);
-    if (p && LD32(base, p + 0x904u) == 0u) return p;
-  }
-  return LD32(base, 0x82F1FA98u);
+  const uint32_t p = ge_first_view_player(base);
+  return p ? p : LD32(base, 0x82F1FA98u);
 }
 
 void ge_sniper_aim_tick(uint8_t* base) {
@@ -5883,13 +5964,13 @@ void ge_wheel_tick() {
 
 bool ge_any_key_down() {
   for (int vk = 0x01; vk <= 0xFE; ++vk) {
-    if (GetAsyncKeyState(vk) & 0x8000) return true;
+    if (GeKeyState(vk) & 0x8000) return true;
   }
   return false;
 }
 
 bool ge_input_active() {  // keyboard counts only when focused + not in the menu
-  if (g_mouselook_suppressed.load(std::memory_order_relaxed) || !ge_game_has_focus()) {
+  if (g_mouselook_suppressed.load(std::memory_order_relaxed) || !ge_keys_have_focus()) {
     return false;
   }
   if (g_wait_for_key_release.load(std::memory_order_relaxed)) {
@@ -6089,12 +6170,8 @@ void ge_mp_menu_hide_live_rows(uint8_t* base) {
 // local player: mouse presses go to controller slot 0.
 uint32_t ge_mp_paused_player(uint8_t* base) {
   if (LD32(base, 0x82F1FA98u + 4u) == 0u) return 0;  // single player: the watch
-  for (int i = 0; i < 4; ++i) {
-    const uint32_t p = LD32(base, 0x82F1FA98u + i * 4u);
-    if (!p || LD32(base, p + 0x904u) != 0u) continue;  // remote player
-    return LD32(base, p + GE_MP_OFF_PAUSED) != 0u ? p : 0u;
-  }
-  return 0;
+  const uint32_t p = ge_first_view_player(base);
+  return p && LD32(base, p + GE_MP_OFF_PAUSED) != 0u ? p : 0u;
 }
 
 // Row under (x, y) on the pause menu's current page (1280x720 layout), as an
@@ -6107,14 +6184,24 @@ int ge_mp_menu_row(uint8_t* base, uint32_t player, float x, float y) {
     const uint32_t e = GE_MP_MENU_TABLE + static_cast<uint32_t>(i) * 12u;
     if (static_cast<int32_t>(LD32(base, e)) == cur) page = static_cast<int32_t>(LD32(base, e + 4u));
   }
-  if (page < 0 || x < 440.f || x > 900.f) return -1;
+  // The menu is centred in the player's own view (half the screen in split
+  // screen): size at +0x900, top left corner at +0x904, in 320 x 240 units.
+  const float vw = LD16(base, player + 0x900u) * 4.f, vh = LD16(base, player + 0x902u) * 3.f;
+  const float vx = LD16(base, player + 0x904u) * 4.f, vy = LD16(base, player + 0x906u) * 3.f;
+  float mid_x = 640.f, mid_y = 360.f;
+  if (vw > 0.f && vh > 0.f && vx + vw <= 1290.f && vy + vh <= 730.f) {
+    if (x < vx || x > vx + vw || y < vy || y > vy + vh) return -1;
+    mid_x = vx + vw * 0.5f;
+    mid_y = vy + vh * 0.5f;
+  }
+  if (page < 0 || x < mid_x - 200.f || x > mid_x + 260.f) return -1;
   const float top = static_cast<float>(static_cast<int32_t>(LD32(base, 0x82DF0000u - 8900u)));
   const float pitch = static_cast<float>(static_cast<int32_t>(LD32(base, 0x82DF0000u - 8896u)));
   int k = 0;
   for (int32_t i = 0; i < count && i < 64; ++i) {
     const uint32_t e = GE_MP_MENU_TABLE + static_cast<uint32_t>(i) * 12u;
     if (static_cast<int32_t>(LD32(base, e + 4u)) != page) continue;
-    const float cy = 360.f + 3.f * (top + pitch * static_cast<float>(k)) + 13.f;
+    const float cy = mid_y + 3.f * (top + pitch * static_cast<float>(k)) + 13.f;
     if (std::fabs(y - cy) <= 18.f) return static_cast<int>(LD32(base, e));
     ++k;
   }
@@ -6154,8 +6241,8 @@ void ge_watch_mouse(uint8_t* base) {
     g_watch_slider = -1;
     g_watch_last = {-1, -1};
     // Ignore a button that was already down as the watch opened.
-    g_watch_lmb = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-    g_watch_rmb = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    g_watch_lmb = (GeKeyState(VK_LBUTTON) & 0x8000) != 0;
+    g_watch_rmb = (GeKeyState(VK_RBUTTON) & 0x8000) != 0;
   }
   g_watch_mouse_keys = open;
   ge_watch_keyboard_page_tick(tab);
@@ -6244,8 +6331,8 @@ void ge_watch_mouse(uint8_t* base) {
     y = 360.f + (y - 360.f) / fit;
     const bool moved = pt.x != g_watch_last.x || pt.y != g_watch_last.y;
     g_watch_last = pt;
-    const bool lmb = test || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-    const bool rmb = !test && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    const bool lmb = test || (GeKeyState(VK_LBUTTON) & 0x8000) != 0;
+    const bool rmb = !test && (GeKeyState(VK_RBUTTON) & 0x8000) != 0;
     const bool click = lmb && !g_watch_lmb;
     const bool rclick = rmb && !g_watch_rmb;
     g_watch_lmb = lmb;
@@ -6526,7 +6613,7 @@ void ge_charsel_tick(uint8_t* base) {
   g_charsel_active = true;
   const int idx = static_cast<int32_t>(LD32(base, kIndex));
   const bool confirmed = LD32(base, kConfirmed) != 0;
-  const bool lmb = ge_game_has_focus() && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+  const bool lmb = ge_game_has_focus() && (GeKeyState(VK_LBUTTON) & 0x8000) != 0;
   if (orig < 0) {
     orig = idx;
     b_was = true;
@@ -6541,8 +6628,8 @@ void ge_charsel_tick(uint8_t* base) {
   };
   uint16_t buttons = LD16(base, GE_PAD0);
   const bool b = (buttons & BTN_B) != 0 ||
-                 (ge_game_has_focus() && ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) ||
-                                          (GetAsyncKeyState(VK_RBUTTON) & 0x8000)));
+                 (ge_game_has_focus() && ((GeKeyState(VK_ESCAPE) & 0x8000) ||
+                                          (GeKeyState(VK_RBUTTON) & 0x8000)));
   if (!confirmed) {
     if (b) ST16(base, GE_PAD0, static_cast<uint16_t>(buttons & ~BTN_B));
     if (b && !b_was && goal < 0) {
@@ -6710,7 +6797,7 @@ static void ge_watch_kbd_input(uint8_t* base) {
     return;
   }
   uint16_t buttons = LD16(base, GE_PAD0);
-  if (ge_game_has_focus() && (GetAsyncKeyState(VK_RETURN) & 0x8000)) {
+  if (ge_game_has_focus() && (GeKeyState(VK_RETURN) & 0x8000)) {
     buttons = static_cast<uint16_t>((buttons & ~BTN_START) | BTN_A);
   }
   const int16_t ly = static_cast<int16_t>(LD16(base, GE_PAD0 + 6));
@@ -6727,7 +6814,7 @@ static void ge_watch_kbd_input(uint8_t* base) {
   // The page's own pad input is off (ge_watch_keyboard_page_input); Start from Enter too.
   ST16(base, GE_PAD0, static_cast<uint16_t>(LD16(base, GE_PAD0) &
                                             ~(BTN_A | BTN_DPAD_UP | BTN_DPAD_DOWN |
-                                              ((GetAsyncKeyState(VK_RETURN) & 0x8000) ? BTN_START : 0))));
+                                              ((GeKeyState(VK_RETURN) & 0x8000) ? BTN_START : 0))));
 }
 
 // Keyboard and mouse buttons -> the slot-0 pad (ge_inject_keyboard, focused only).
@@ -6735,7 +6822,7 @@ static void ge_keyboard_buttons(uint8_t* base) {
   g_menu_back_keys = LD32(base, GE_CURRENT_STAGE) == GE_TITLE_STAGE;
   uint16_t add = 0;
   if (g_menu_back_keys &&
-      ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) || (GetAsyncKeyState(VK_RBUTTON) & 0x8000)))
+      ((GeKeyState(VK_ESCAPE) & 0x8000) || (GeKeyState(VK_RBUTTON) & 0x8000)))
     add |= BTN_B;
   if (ge_key_down("ge_key_a")) add |= BTN_A;
   if (ge_key_down("ge_key_b")) add |= BTN_B;
@@ -6756,12 +6843,12 @@ static void ge_keyboard_buttons(uint8_t* base) {
   // like Escape, and the Up/Down arrows move like W/S (below).
   const bool debug_menu = base[0x82F0CB98u] != 0;
   if (debug_menu) {
-    if (GetAsyncKeyState(VK_RETURN) & 0x8000) {
+    if (GeKeyState(VK_RETURN) & 0x8000) {
       add |= BTN_A;
-      if (!(GetAsyncKeyState(VK_ESCAPE) & 0x8000)) add &= static_cast<uint16_t>(~BTN_START);
+      if (!(GeKeyState(VK_ESCAPE) & 0x8000)) add &= static_cast<uint16_t>(~BTN_START);
     }
     // Exactly what Escape does here: B on the front end, Start in a mission.
-    if (GetAsyncKeyState(VK_BACK) & 0x8000) add |= g_menu_back_keys ? BTN_B : BTN_START;
+    if (GeKeyState(VK_BACK) & 0x8000) add |= g_menu_back_keys ? BTN_B : BTN_START;
   }
   if (add) ST16(base, GE_PAD0 + 0, LD16(base, GE_PAD0 + 0) | add);
 
@@ -6773,8 +6860,8 @@ static void ge_keyboard_buttons(uint8_t* base) {
   if (ge_key_down("ge_key_mv_right")) lx = 32767;
   if (ge_key_down("ge_key_mv_up")) ly = 32767;
   if (ge_key_down("ge_key_mv_down")) ly = -32767;
-  if (debug_menu && (GetAsyncKeyState(VK_UP) & 0x8000)) ly = 32767;
-  if (debug_menu && (GetAsyncKeyState(VK_DOWN) & 0x8000)) ly = -32767;
+  if (debug_menu && (GeKeyState(VK_UP) & 0x8000)) ly = 32767;
+  if (debug_menu && (GeKeyState(VK_DOWN) & 0x8000)) ly = -32767;
   if (lx) ST16(base, GE_PAD0 + 4, static_cast<uint16_t>(lx));
   if (ly) ST16(base, GE_PAD0 + 6, static_cast<uint16_t>(ly));
 
@@ -7366,6 +7453,15 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   // Rebind capture: the menu is listening for a key to bind. Swallow ALL slot-0
   // controller input (buttons, triggers, both sticks) so the key/button being
   // bound doesn't also drive the game, and skip keyboard injection + mouse-look.
+  {  // the controller as it is, before anything is swallowed or added below
+    const uint16_t pad = static_cast<uint16_t>(LD16(base, GE_PAD0) | g_test_capture_pad);
+    g_capture_pad.store(pad, std::memory_order_relaxed);
+    if (g_wait_for_pad_release && !g_rebind_capturing.load(std::memory_order_relaxed)) {
+      // The button that ended a capture does nothing else until it is let go.
+      if (pad == 0) g_wait_for_pad_release = false;
+      else ST16(base, GE_PAD0, 0);
+    }
+  }
   ge::WatchKbdCaptureTick();  // pause menu Keyboard Controls: waiting for a key
   ge_start_mouse_once();
   ge_mouse_buttons_tick();  // this frame's mouse button state for the binds (#31)
@@ -7435,10 +7531,23 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
     was = rt;
   }
   ge_sniper_aim_tick(base);
-  const bool keyboard_active = REXCVAR_GET(ge_keyboard_enable) && ge_input_active();
+  // Keyboard Controls off is about playing: the menus always take the keyboard
+  // (without a controller there was no way back in to turn it on again), and in
+  // a mission the Start key still opens the pause menu.
+  {
+    const auto stick = [&](uint32_t at) { return std::abs(static_cast<int16_t>(LD16(base, GE_PAD0 + at))) > 12000; };
+    g_pad_stick_used = stick(4) || stick(6) || stick(8) || stick(10);
+  }
+  const bool input_active = ge_input_active();
+  const bool in_menu = LD32(base, GE_CURRENT_STAGE) == GE_TITLE_STAGE || LD32(base, GE_PAUSE_FLAG) != 0u ||
+                       g_watch_open.load(std::memory_order_relaxed) || ge_mp_paused_player(base) != 0u;
+  const bool keyboard_active = (REXCVAR_GET(ge_keyboard_enable) || in_menu) && input_active;
   if (keyboard_active) {
     ge_wheel_tick();
     ge_keyboard_buttons(base);
+  } else if (input_active) {
+    g_menu_back_keys = false;
+    if (ge_key_down("ge_key_start")) ST16(base, GE_PAD0, static_cast<uint16_t>(LD16(base, GE_PAD0) | BTN_START));
   }
   ge_weapon_back_tick(keyboard_active);
   if (g_sniper_zoom != 0) {  // sniper zoom from the wheel: the move stick, as W / S
@@ -7447,7 +7556,7 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   }
   ge_watch_kbd_input(base);
   // Character select: left click is not Fire there (see ge_charsel_tick).
-  if (g_charsel_active && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) base[GE_PAD0 + 3] = 0;
+  if (g_charsel_active && (GeKeyState(VK_LBUTTON) & 0x8000)) base[GE_PAD0 + 3] = 0;
 }
 
 // ===========================================================================
@@ -7873,7 +7982,7 @@ static void ge_ce_play_at_location(PPCContext* ctx, uint8_t* base) {
   if (LD32(base, 0x82F1FA9Cu) == 0 && LD64(base, 0x82F1FAA0u) == 0)
     return;                                    // single-player -> no positioning
   const uint32_t cur = LD32(base, 0x82F1FAACu);  // current player
-  if (LD32(base, cur + 0x904u) == 0) return;   // local active viewport -> centered
+  if (ge_player_view(base, cur) >= 0) return;  // a player of this console -> centered
   const uint32_t coord = LD32(base, cur + 0x1ACu);
   ctx->r3.u32 = buf;
   ctx->r4.u32 = coord + 0x0Cu;                 // -> player world location
@@ -7903,7 +8012,7 @@ void ge_ce_gasp() {
     const bool mp = (LD32(base, 0x82F1FA9Cu) != 0) || (LD64(base, 0x82F1FAA0u) != 0);
     if (mp) {
       const uint32_t cur = LD32(base, 0x82F1FAACu);
-      if (LD32(base, cur + 0x904u) != 0) {                   // not the local viewport
+      if (ge_player_view(base, cur) < 0) {                    // not the local viewport
         const uint32_t chr = LD32(base, cur + 0x1ACu);
         if (chr) model = LD32(base, chr + 0x08u);
       }
