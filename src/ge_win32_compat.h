@@ -19,6 +19,17 @@
 
 namespace ge { bool TestKeyDown(int vk); }  // ge_hooks.cpp: keys held by the test pipe (KEY=)
 
+// The character a held key types into a name (ge_native_menu.cpp), 0 = none. Windows
+// numbers the letter keys by the keyboard's own layout already.
+inline char GeKeyText(int vk, bool shift) {
+  if (vk >= 'A' && vk <= 'Z') return static_cast<char>(shift ? vk : vk + 32);
+  if (vk >= '0' && vk <= '9') return static_cast<char>(vk);
+  if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return static_cast<char>('0' + vk - VK_NUMPAD0);
+  if (vk == VK_OEM_PERIOD || vk == VK_DECIMAL) return '.';
+  if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) return shift ? '_' : '-';
+  return vk == VK_SPACE ? ' ' : 0;
+}
+
 // GetAsyncKeyState by the button's meaning: it reports the physical buttons, so
 // with Windows' "switch primary and secondary buttons" on (a left-handed mouse)
 // the main button is VK_RBUTTON there.
@@ -148,6 +159,26 @@ inline short GetAsyncKeyState(int vk) {
   return 0;
 }
 
+// The character a held key types into a name (ge_native_menu.cpp), 0 = none. The key
+// codes above go by the key's place on a US keyboard, which suits the controls;
+// text needs what the player's own layout has on that key (AZERTY's A is on Q).
+inline char GeKeyText(int vk, bool shift) {
+  if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return static_cast<char>('0' + vk - VK_NUMPAD0);
+  if (vk == VK_DECIMAL) return '.';
+  if (vk == VK_SUBTRACT) return '-';
+  if (vk == VK_SPACE) return ' ';
+  if (vk <= 0 || vk > 255) return 0;
+  const auto& keys = ge::compat::Keys();
+  for (int i = 0; i < keys.count[vk]; ++i) {
+    const SDL_Keycode key = SDL_GetKeyFromScancode(keys.codes[vk][i], shift ? SDL_KMOD_LSHIFT : SDL_KMOD_NONE, false);
+    if ((key >= 'a' && key <= 'z') || (key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') || key == '.' ||
+        key == '-' || key == '_')
+      return static_cast<char>(key);
+  }
+  // The digit row where digits need Shift (AZERTY): the digit without it too.
+  return vk >= '0' && vk <= '9' ? static_cast<char>(vk) : 0;
+}
+
 // The game window while it has keyboard focus, else none.
 inline HWND GetForegroundWindow() { return SDL_GetKeyboardFocus(); }
 inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(getpid()); }
@@ -165,6 +196,13 @@ inline BOOL GetClientRect(HWND hwnd, RECT* rc) {
 inline BOOL GetCursorPos(POINT* pt) {
   float x = 0.f, y = 0.f;
   SDL_GetGlobalMouseState(&x, &y);
+  // Wayland tells a program nothing of the pointer outside its windows: SDL then
+  // says 0,0, the window's corner. Report it as well outside instead.
+  static const bool wayland = [] {
+    const char* driver = SDL_GetCurrentVideoDriver();
+    return driver && std::string(driver) == "wayland";
+  }();
+  if (wayland && !SDL_GetMouseFocus()) x = y = -30000.f;
   *pt = {static_cast<LONG>(x), static_cast<LONG>(y)};
   return 1;
 }

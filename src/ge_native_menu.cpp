@@ -86,6 +86,7 @@ std::wstring LauncherPath();                    // ge_hooks.cpp
 void RunSetupAgain();                           // ge_hooks.cpp
 void PersistSettings();                         // below
 uint32_t CapturePadButtons();                   // ge_hooks.cpp
+bool GameKeysHaveFocus();                       // ge_hooks.cpp
 }
 
 namespace {
@@ -447,6 +448,21 @@ std::string KeyText(const char* cvar) {
   return out.empty() ? "(none)" : out;
 }
 
+// Every key on the Key Bindings pages (the watch's page shows the same ones).
+constexpr const char* kKeyCvars[] = {"ge_key_mv_up", "ge_key_mv_down", "ge_key_mv_left",     "ge_key_mv_right",
+                                     "ge_key_rt",    "ge_key_lt",      "ge_key_start",       "ge_key_back",
+                                     "ge_key_a",     "ge_key_b",       "ge_key_x",           "ge_key_y",
+                                     "ge_key_lb",    "ge_key_rb",      "ge_key_weapon_back", "ge_key_l3"};
+bool KeysAreDefault() {
+  for (const char* name : kKeyCvars)
+    if (rex::cvar::HasNonDefaultValue(name)) return false;
+  return true;
+}
+void ResetKeys() {
+  for (const char* name : kKeyCvars) rex::cvar::ResetToDefault(name);
+  if (g_persist) g_persist();
+}
+
 void BindingRows(std::vector<Row>& rows, std::initializer_list<std::pair<const char*, const char*>> list) {
   for (const auto& b : list) {
     Row r{RowKind::Key, b.first, b.second};
@@ -698,6 +714,11 @@ std::vector<Row> BuildPage(Page page) {
       rows.push_back(Row{RowKind::Toggle, "Keyboard Controls:", "ge_keyboard_enable"});
       AddAction(rows, "Key Bindings: Movement", [] { g_page = Page::Bindings1; });
       AddAction(rows, "Key Bindings: Buttons", [] { g_page = Page::Bindings2; });
+      // The way back to the keys a row can't take: the wheel pair, two keys on one
+      // action, and Esc for the pause menu (Esc cancels "Press a key...").
+      AddAction(
+          rows, "Reset Keys:", [] { ResetKeys(); },
+          [] { return std::string(KeysAreDefault() ? "Default Keys" : "Changed"); });
       AddAction(rows, "Done", [] { g_leave_page = true; });
       break;
     }
@@ -1140,6 +1161,8 @@ std::string CaptureKey() {
 // waits until every button is up first.
 constexpr uint32_t kPadStart = 0x0010, kPadBack = 0x0020, kPadA = 0x1000, kPadB = 0x2000;
 
+bool g_capture_focused = false;  // the game had the focus since the capture began
+
 bool AnyKeyDown() {
   for (int vk = 1; vk <= 0xFE; ++vk)
     if (GeKeyState(vk) & 0x8000) return true;
@@ -1154,6 +1177,15 @@ void EndCapture() {
 
 void UpdateCapture() {
   if (!g_capture_cvar) return;
+  // The key state is the whole PC's: once the player has gone to another program,
+  // what is typed there is not for this row. Ends it, everything as it was.
+  if (ge::GameKeysHaveFocus()) {
+    g_capture_focused = true;
+  } else if (g_capture_focused) {
+    EndCapture();
+    g_capture_armed = false;
+    return;
+  }
   if (!g_capture_armed) {
     if (!AnyKeyDown() && ge::CapturePadButtons() == 0) g_capture_armed = true;
     if (!g_capture_text) ge::TakeWheelNotch();
@@ -1198,14 +1230,7 @@ void UpdateCapture() {
       if (!g_text_buffer.empty()) g_text_buffer.pop_back();
       continue;
     }
-    char c = 0;
-    const bool shift = (GeKeyState(VK_SHIFT) & 0x8000) != 0;
-    if (vk >= 'A' && vk <= 'Z') c = static_cast<char>(shift ? vk : vk + 32);
-    else if (vk >= '0' && vk <= '9') c = static_cast<char>(vk);
-    else if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) c = static_cast<char>('0' + vk - VK_NUMPAD0);
-    else if (vk == VK_OEM_PERIOD || vk == VK_DECIMAL) c = '.';
-    else if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) c = shift ? '_' : '-';
-    else if (vk == VK_SPACE) c = ' ';
+    const char c = GeKeyText(vk, (GeKeyState(VK_SHIFT) & 0x8000) != 0);
     if (c && static_cast<int>(g_text_buffer.size()) < g_capture_max) g_text_buffer.push_back(c);
   }
 }
@@ -1215,6 +1240,7 @@ void BeginCapture(const Row& r) {
   g_capture_text = (r.kind == RowKind::Text);
   g_capture_max = r.max_len;
   g_capture_armed = false;
+  g_capture_focused = ge::GameKeysHaveFocus();
   ge::TakeWheelNotch();  // drop notches from before the capture
   if (g_capture_text) g_text_buffer = GetS(r.cvar);
   ge::SetRebindCapturing(true);
@@ -3293,6 +3319,8 @@ bool ge_session_start_gate() {
 // lobby, the track the host picked, so every machine plays the same one.
 // True returns r3 (0x82145468).
 bool ge_match_music(PPCRegister& r3, PPCRegister& r30, PPCRegister& r31) {
+  // A match quit midway leaves the host's track behind: not for a match on this PC.
+  if (!rex::kernel::xam::GeNetworkGameActive()) g_match_track = -1;
   if (g_match_track < 0 || static_cast<uint32_t>(g_match_track) >= r31.u32) return false;
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
   r3.s64 = static_cast<int16_t>(LD16(base, r30.u32 + static_cast<uint32_t>(g_match_track) * 2u));

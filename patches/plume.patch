@@ -117,7 +117,7 @@ index 2048557..52c191e 100644
          virtual void clearDepthStencil(bool clearDepth = true, bool clearStencil = true, float depthValue = 1.0f, uint32_t stencilValue = 0, const RenderRect *clearRects = nullptr, uint32_t clearRectsCount = 0) = 0;
          virtual void copyBufferRegion(RenderBufferReference dstBuffer, RenderBufferReference srcBuffer, uint64_t size) = 0;
 diff --git a/plume_vulkan.cpp b/plume_vulkan.cpp
-index 11abda8..d9a1758 100644
+index 11abda8..6cd02c9 100644
 --- a/plume_vulkan.cpp
 +++ b/plume_vulkan.cpp
 @@ -93,6 +93,15 @@ namespace plume {
@@ -192,11 +192,45 @@ index 11abda8..d9a1758 100644
      static void clearCommonRectVector(uint32_t width, uint32_t height, const RenderRect *clearRects, uint32_t clearRectsCount, std::vector<VkClearRect> &rectVector) {
          rectVector.clear();
  
+@@ -3648,6 +3674,7 @@ namespace plume {
+ 
+         if (res != VK_SUCCESS) {
+             fprintf(stderr, "vkQueueSubmit failed with error code 0x%X.\n", res);
++            if (res == VK_ERROR_DEVICE_LOST) VulkanDeviceLost = true;
+             return;
+         }
+     }
+@@ -3659,6 +3686,7 @@ namespace plume {
+         VkResult res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, UINT64_MAX);
+         if (res != VK_SUCCESS) {
+             fprintf(stderr, "vkWaitForFences failed with error code 0x%X.\n", res);
++            if (res == VK_ERROR_DEVICE_LOST) VulkanDeviceLost = true;
+             return;
+         }
+ 
 diff --git a/plume_vulkan.h b/plume_vulkan.h
-index 589d0f9..f2a466d 100644
+index 589d0f9..67212e9 100644
 --- a/plume_vulkan.h
 +++ b/plume_vulkan.h
-@@ -104,7 +104,8 @@ namespace plume {
+@@ -9,6 +9,7 @@
+ 
+ #include "plume_render_interface.h"
+ 
++#include <atomic>
+ #include <mutex>
+ #include <set>
+ #include <unordered_map>
+@@ -43,6 +44,9 @@
+ 
+ namespace plume {
+     struct VulkanCommandQueue;
++    // Set once a submit or a fence wait came back with VK_ERROR_DEVICE_LOST.
++    inline std::atomic<bool> VulkanDeviceLost{false};
++
+     struct VulkanDevice;
+     struct VulkanInterface;
+     struct VulkanPool;
+@@ -104,7 +108,8 @@ namespace plume {
          const VulkanTexture *texture = nullptr;
          RenderTextureViewDesc desc;
  
@@ -206,7 +240,7 @@ index 589d0f9..f2a466d 100644
          ~VulkanTextureView() override;
      };
  
-@@ -329,6 +330,7 @@ namespace plume {
+@@ -329,6 +334,7 @@ namespace plume {
          void setScissors(const RenderRect *scissorRects, uint32_t count) override;
          void setFramebuffer(const RenderFramebuffer *framebuffer) override;
          void setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) override;

@@ -157,7 +157,7 @@ index c2f70ba4..075bce01 100644
 +REXCVAR_DECLARE(bool, audio_mute_unfocused);
  REXCVAR_DECLARE(bool, ffmpeg_verbose);
 diff --git a/include/rex/audio/sdl/sdl_audio_driver.h b/include/rex/audio/sdl/sdl_audio_driver.h
-index f8949cae..15c532b2 100644
+index f8949cae..2ae6d481 100644
 --- a/include/rex/audio/sdl/sdl_audio_driver.h
 +++ b/include/rex/audio/sdl/sdl_audio_driver.h
 @@ -11,9 +11,12 @@
@@ -185,7 +185,7 @@ index f8949cae..15c532b2 100644
    void SubmitFrame(uint32_t frame_ptr) override;
    void Shutdown();
  
-@@ -35,11 +41,28 @@ class SDLAudioDriver : public AudioDriver {
+@@ -35,11 +41,31 @@ class SDLAudioDriver : public AudioDriver {
    static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
                            int total_amount);
  
@@ -195,6 +195,7 @@ index f8949cae..15c532b2 100644
 +  void CloseStream();
 +  void Reopen(int speakers);
 +  bool OpenAny(int speakers);
++  bool EndpointLayoutChanged();
 +  void StartSilent();
 +  void SilentMain();
 +
@@ -204,6 +205,8 @@ index f8949cae..15c532b2 100644
    bool sdl_initialized_ = false;
    uint8_t sdl_device_channels_ = 0;
 +  int speakers_ = -1;          // the Speakers setting the stream was opened for
++  uint32_t layout_check_frames_ = 0;  // EndpointLayoutChanged (audio worker only)
++  uint32_t layout_mismatches_ = 0;
 +  bool backend_pulse_ = false; // Linux: SDL's audio runs on its PulseAudio driver
 +  std::thread silent_thread_;
 +  std::atomic<bool> silent_{false};  // no output: silent_thread_ consumes the frames
@@ -1055,6 +1058,35 @@ index 947817fe..5be0750a 100644
    };
  
    const Extensions& extensions() const { return extensions_; }
+diff --git a/include/rex/ui/window_sdl.h b/include/rex/ui/window_sdl.h
+index 71e74732..bc6eb562 100644
+--- a/include/rex/ui/window_sdl.h
++++ b/include/rex/ui/window_sdl.h
+@@ -42,6 +42,9 @@ class WindowSDL final : public Window {
+   void HandleMouseEvent(SDL_Event& event);
+   void HandleDropEvent(SDL_Event& event);
+   void HandlePaintEvent();
++  // Windows: the message loop is inside the system's move/size loop, so queued
++  // events wait. Takes on the window's current size and paints.
++  void PaintInModalLoop();
+ 
+  protected:
+   uint32_t GetLatestDpiImpl() const override;
+diff --git a/include/rex/ui/windowed_app_context_sdl.h b/include/rex/ui/windowed_app_context_sdl.h
+index 23737b36..1e78245b 100644
+--- a/include/rex/ui/windowed_app_context_sdl.h
++++ b/include/rex/ui/windowed_app_context_sdl.h
+@@ -53,6 +53,10 @@ class SDLWindowedAppContext final : public WindowedAppContext {
+   void ProcessEvent(SDL_Event& event);
+   void ProcessQuitRequest();
+   static bool SDLCALL WatchEvent(void* userdata, SDL_Event* event);
++#if REX_PLATFORM_WIN32
++  void InstallModalLoopPainting();
++  void PaintInModalLoop();
++#endif
+ 
+   std::unordered_map<SDL_WindowID, WindowSDL*> windows_;
+   uint32_t wakeup_event_type_ = 0;
 diff --git a/resources/templates/codegen/init_cpp.inja b/resources/templates/codegen/init_cpp.inja
 index 1be4759f..0d3e207a 100644
 --- a/resources/templates/codegen/init_cpp.inja
@@ -1110,7 +1142,7 @@ index 6d88b680..9ed648c8 100644
 +
  }  // namespace rex::audio
 diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
-index 20a2cd84..f955a7b4 100644
+index 20a2cd84..2adede50 100644
 --- a/src/audio/sdl/sdl_audio_driver.cpp
 +++ b/src/audio/sdl/sdl_audio_driver.cpp
 @@ -11,6 +11,7 @@
@@ -1203,14 +1235,14 @@ index 20a2cd84..f955a7b4 100644
    sdl_initialized_ = true;
 +  return true;
 +}
- 
++
 +void SDLAudioDriver::CloseStream() {
 +  if (sdl_stream_) {
 +    SDL_DestroyAudioStream(sdl_stream_);
 +    sdl_stream_ = nullptr;
 +  }
 +}
-+
+ 
 +// Opens the device stream for a Speakers setting. Surround is the original
 +// behaviour exactly: a 6ch stream, reopened as stereo (the stereo fold) when
 +// the endpoint has two channels or fewer.
@@ -1254,7 +1286,7 @@ index 20a2cd84..f955a7b4 100644
        return false;
      }
    }
-@@ -97,18 +162,148 @@ bool SDLAudioDriver::Initialize() {
+@@ -97,15 +162,169 @@ bool SDLAudioDriver::Initialize() {
    // first thing worth knowing when a report says the balance is wrong on one
    // speaker setup and right on another.
    const char* device_name = SDL_GetAudioDeviceName(sdl_device);
@@ -1270,10 +1302,9 @@ index 20a2cd84..f955a7b4 100644
 +    CloseStream();
      return false;
    }
--
 +  speakers_ = speakers;
-   return true;
- }
++  return true;
++}
  
 +void SDLAudioDriver::Initialize() {
 +  // Set audio category for proper OS audio handling
@@ -1401,21 +1432,42 @@ index 20a2cd84..f955a7b4 100644
 +  StartSilent();
 +}
 +
- void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
-   const auto input_frame = memory_->TranslateVirtual<float*>(frame_ptr);
-   float* output_frame;
-@@ -124,6 +319,10 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
++// Surround picks between 6 and 2 channels from the endpoint, and that can change
++// while the game runs: another default device, or the speaker setup of this one
++// (SDL follows both, but keeps converting to the stream it was given). About once
++// a second (from SubmitFrame): true when the stream no longer suits the endpoint,
++// twice in a row, as a device that is just switching can report either.
++bool SDLAudioDriver::EndpointLayoutChanged() {
++  constexpr uint32_t kFramesPerCheck = frame_frequency_ / channel_samples_;
++  if (speakers_ != 0 || !sdl_stream_ || ++layout_check_frames_ < kFramesPerCheck) return false;
++  layout_check_frames_ = 0;
++  SDL_AudioSpec spec = {};
++  const SDL_AudioDeviceID device = SDL_GetAudioStreamDevice(sdl_stream_);
++  if (!device || !SDL_GetAudioDeviceFormat(device, &spec, nullptr) || spec.channels <= 0) return false;
++  const uint32_t wanted = spec.channels <= 2 ? 2 : frame_channels_;
++  if (wanted == sdl_device_channels_) {
++    layout_mismatches_ = 0;
++    return false;
++  }
++  if (++layout_mismatches_ < 2) return false;
++  layout_mismatches_ = 0;
++  REXAPU_INFO("audio: the sound device has {} channels now (the game was sending {})", spec.channels,
++              static_cast<int>(sdl_device_channels_));
+   return true;
+ }
+ 
+@@ -124,6 +343,10 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
  
    std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
  
 +  const int speakers = SpeakersSetting();
 +  // A silent driver opens with the current setting once there is a device.
-+  if (!silent_ && speakers != speakers_ && sdl_initialized_) Reopen(speakers);
++  if (!silent_ && sdl_initialized_ && (speakers != speakers_ || EndpointLayoutChanged())) Reopen(speakers);
 +
    static uint32_t sdl_submit_count = 0;
    if (sdl_submit_count < 10) {
      REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
-@@ -139,6 +338,15 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+@@ -139,6 +362,15 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
  }
  
  void SDLAudioDriver::Shutdown() {
@@ -1431,7 +1483,7 @@ index 20a2cd84..f955a7b4 100644
    if (sdl_stream_) {
      SDL_DestroyAudioStream(sdl_stream_);
      sdl_stream_ = nullptr;
-@@ -169,13 +377,24 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -169,13 +401,24 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
    const int sample_count =
        static_cast<int>(channel_samples_ * std::max<uint8_t>(driver->sdl_device_channels_, 1));
    const int len = static_cast<int>(sizeof(float) * sample_count);
@@ -1458,7 +1510,7 @@ index 20a2cd84..f955a7b4 100644
    const SurroundMix mix = GetSurroundMix();
    const float gain = GetOutputGain();
    while (additional_amount > 0) {
-@@ -195,10 +414,17 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -195,10 +438,17 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
      } else {
        auto buffer = driver->frames_queued_.front();
        driver->frames_queued_.pop();
@@ -1477,7 +1529,7 @@ index 20a2cd84..f955a7b4 100644
            case 2:
              conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_, fold,
                                                              gain);
-@@ -211,6 +437,15 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -211,6 +461,15 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
              assert_unhandled_case(driver->sdl_device_channels_);
              break;
          }
@@ -2187,6 +2239,96 @@ index 228728de..657b719f 100644
  }
  
  namespace testing {
+diff --git a/src/core/exception_handler_posix.cpp b/src/core/exception_handler_posix.cpp
+index 8b1c76a3..4af1b7d3 100644
+--- a/src/core/exception_handler_posix.cpp
++++ b/src/core/exception_handler_posix.cpp
+@@ -19,9 +19,13 @@
+ 
+ #if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+ 
++#include <dlfcn.h>
+ #include <signal.h>
++#include <unistd.h>
+ 
++#include <atomic>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstring>
+ 
+ #include <rex/assert.h>
+@@ -49,6 +53,56 @@ constexpr size_t kMaxHandlerCount = 8;
+ // Executed in order.
+ std::pair<ExceptionHandler::Handler, void*> handlers_[kMaxHandlerCount];
+ 
++// Nobody handled the fault: a crash. Returning alone would run the faulting
++// instruction again and come straight back here, for ever. Writes what happened
++// to stderr and the log, and puts the original handling back, so that the
++// repeated fault ends the process (with a core dump where those are on).
++static void ReportCrashAndRestoreHandlers(int signal_number, const siginfo_t* signal_info, uint64_t pc,
++                                          uint64_t address) {
++  static std::atomic<bool> crashing{false};
++  if (crashing.exchange(true)) {
++    // Another thread crashed first and is about to end the process.
++    for (;;) pause();
++  }
++  // Logging is not async-signal-safe: the crash may have interrupted the logger
++  // itself. The alarm ends the process should it hang.
++  signal(SIGALRM, SIG_DFL);
++  sigset_t alarm_set;
++  sigemptyset(&alarm_set);
++  sigaddset(&alarm_set, SIGALRM);
++  pthread_sigmask(SIG_UNBLOCK, &alarm_set, nullptr);
++  alarm(5);
++
++  const char* module = "?";
++  uint64_t offset = pc;
++  Dl_info info = {};
++  if (dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fname) {
++    const char* slash = std::strrchr(info.dli_fname, '/');
++    module = slash ? slash + 1 : info.dli_fname;
++    offset = pc - reinterpret_cast<uint64_t>(info.dli_fbase);
++  }
++  char line[512];
++  const int length = std::snprintf(line, sizeof(line),
++                                   "Game crashed: signal %d (code %d), address %llX, at %s+0x%llX\n", signal_number,
++                                   signal_info->si_code, static_cast<unsigned long long>(address), module,
++                                   static_cast<unsigned long long>(offset));
++  if (length > 0) {
++    line[sizeof(line) - 1] = '\0';
++    [[maybe_unused]] const ssize_t written = write(STDERR_FILENO, line, std::strlen(line));
++    line[std::strlen(line) - 1] = '\0';  // the log ends its own lines
++    REXLOG_ERROR("{}", line);
++    rex::FlushLogging();
++  }
++
++  sigaction(SIGILL, &original_sigill_handler_, nullptr);
++  sigaction(SIGSEGV, &original_sigsegv_handler_, nullptr);
++#if REX_PLATFORM_MAC
++  sigaction(SIGBUS, &original_sigbus_handler_, nullptr);
++#endif
++  // Sent by kill() or raise(), not by an instruction: nothing repeats it.
++  if (signal_info->si_code <= 0) raise(signal_number);
++}
++
+ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+                                      void* signal_context) {
+ #if REX_PLATFORM_MAC
+@@ -417,6 +471,14 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
+       return;
+     }
+   }
++
++#if REX_ARCH_AMD64
++  const uint64_t crash_pc = thread_context.rip;
++#else
++  const uint64_t crash_pc = thread_context.pc;
++#endif
++  ReportCrashAndRestoreHandlers(signal_number, signal_info, crash_pc,
++                                reinterpret_cast<uint64_t>(signal_info->si_addr));
+ }
+ 
+ void ExceptionHandler::Install(Handler fn, void* data) {
 diff --git a/src/core/logging.cpp b/src/core/logging.cpp
 index 1645848c..3b23bcaa 100644
 --- a/src/core/logging.cpp
@@ -10858,7 +11000,7 @@ index 9822f3b6..33495f9d 100644
  
  VirtualKey ParseVirtualKey(std::string_view name) {
 diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
-index 7360ed98..913e8bed 100644
+index 7360ed98..9af3df13 100644
 --- a/src/ui/presenter.cpp
 +++ b/src/ui/presenter.cpp
 @@ -12,12 +12,16 @@
@@ -11236,6 +11378,15 @@ index 7360ed98..913e8bed 100644
    }
  #endif  // XE_PLATFORM
  }
+@@ -1648,7 +1886,7 @@ void Presenter::DXGIUITickThread() {
+     {
+       Microsoft::WRL::ComPtr<IDXGIOutput> dxgi_output = dxgi_ui_tick_output_;
+       dxgi_ui_tick_lock.unlock();
+-      wait_succeeded = SUCCEEDED(dxgi_ui_tick_output_->WaitForVBlank());
++      wait_succeeded = SUCCEEDED(dxgi_output->WaitForVBlank());
+     }
+     dxgi_ui_tick_lock.lock();
+     if (wait_succeeded) {
 diff --git a/src/ui/presenter_graphics_system.cpp b/src/ui/presenter_graphics_system.cpp
 new file mode 100644
 index 00000000..3c5b82ec
@@ -11814,3 +11965,116 @@ index b4e045f3..0e61501d 100644
    PropagateEventThroughInputListeners(
        [&e](auto listener) {
          listener->OnKeyDown(e);
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+index 2251429b..ae1c835d 100644
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -439,6 +439,25 @@ void WindowSDL::HandlePaintEvent() {
+   OnPaint();
+ }
+ 
++void WindowSDL::PaintInModalLoop() {
++  if (!sdl_window_) {
++    return;
++  }
++  int pixel_width = 0;
++  int pixel_height = 0;
++  if (!SDL_GetWindowSizeInPixels(sdl_window_, &pixel_width, &pixel_height) || pixel_width <= 0 ||
++      pixel_height <= 0) {
++    return;
++  }
++  WindowDestructionReceiver destruction_receiver(this);
++  OnActualSizeUpdate(uint32_t(pixel_width), uint32_t(pixel_height), destruction_receiver);
++  if (destruction_receiver.IsWindowDestroyed()) {
++    return;
++  }
++  paint_pending_.store(false, std::memory_order_release);
++  OnPaint(true);
++}
++
+ void WindowSDL::HandleWindowEvent(SDL_Event& event) {
+   WindowDestructionReceiver destruction_receiver(this);
+   switch (event.type) {
+diff --git a/src/ui/windowed_app_context_sdl.cpp b/src/ui/windowed_app_context_sdl.cpp
+index dc0b4c2e..3faee44f 100644
+--- a/src/ui/windowed_app_context_sdl.cpp
++++ b/src/ui/windowed_app_context_sdl.cpp
+@@ -23,9 +23,68 @@
+ #include <rex/ui/flags.h>
+ #include <rex/ui/window_sdl.h>
+ 
++#if REX_PLATFORM_WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
+ namespace rex::ui {
+ 
++#if REX_PLATFORM_WIN32
++// While the title bar or an edge of the window is held (or its system menu is
++// open), Windows runs a message loop of its own inside our SDL_WaitEvent: the
++// paint requests of the guest pile up in SDL's queue and the picture freezes. A
++// Win32 timer is served by that loop too, so one paints until it ends. SDL's own
++// answer, an exposed event for the event watches, comes with SDL's watch lock
++// held, and the guest's paint requests need that lock while they hold the
++// presenter's: painting there could deadlock.
++namespace {
++SDLWindowedAppContext* modal_loop_context = nullptr;
++}  // namespace
++
++void SDLWindowedAppContext::PaintInModalLoop() {
++  for (const auto& [id, window] : windows_) {
++    (void)id;
++    window->PaintInModalLoop();
++    return;  // painting may close the window; there is one
++  }
++}
++
++void SDLWindowedAppContext::InstallModalLoopPainting() {
++  modal_loop_context = this;
++  SDL_SetWindowsMessageHook(
++      [](void*, MSG* msg) -> bool {
++        if ((msg->message == WM_ENTERSIZEMOVE || msg->message == WM_ENTERMENULOOP) && modal_loop_context) {
++          SetTimer(nullptr, 0, USER_TIMER_MINIMUM, [](HWND, UINT, UINT_PTR timer, DWORD) {
++            static bool painting = false;
++            GUITHREADINFO info = {};
++            info.cbSize = sizeof(info);
++            if (!modal_loop_context || !GetGUIThreadInfo(GetCurrentThreadId(), &info) ||
++                !(info.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_SYSTEMMENUMODE))) {
++              KillTimer(nullptr, timer);
++              return;
++            }
++            if (painting) return;
++            painting = true;
++            modal_loop_context->PaintInModalLoop();
++            painting = false;
++          });
++        }
++        return true;
++      },
++      nullptr);
++}
++#endif
++
+ SDLWindowedAppContext::~SDLWindowedAppContext() {
++#if REX_PLATFORM_WIN32
++  if (modal_loop_context == this) {
++    SDL_SetWindowsMessageHook(nullptr, nullptr);
++    modal_loop_context = nullptr;
++  }
++#endif
+   if (event_watch_registered_) {
+     SDL_RemoveEventWatch(WatchEvent, this);
+   }
+@@ -68,6 +127,9 @@ bool SDLWindowedAppContext::Initialize() {
+     return false;
+   }
+   event_watch_registered_ = true;
++#if REX_PLATFORM_WIN32
++  InstallModalLoopPainting();
++#endif
+   return true;
+ }
+ 

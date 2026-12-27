@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include "imgui.h"
 #include "imgui_internal.h"  // ShadeVertsLinearColorGradientKeepAlpha
@@ -174,6 +175,7 @@ class SetupWindow {
   std::unique_ptr<ImportResult> pending_done_;
   std::string pending_path_;
   bool pending_path_ready_ = false;
+  bool pending_no_picker_ = false;
 };
 
 // -------------------------------------------------------------- window --
@@ -669,7 +671,11 @@ void SetupWindow::Start() {
 // and the window's loop is woken to pick it up.
 void SDLCALL SetupWindow::OnFileChosen(void* userdata, const char* const* files, int) {
   SetupWindow* self = static_cast<SetupWindow*>(userdata);
-  if (files && files[0]) {
+  if (!files) {  // an error, where Cancel gives an empty list
+    Log(std::string("Browse Package: no file picker (") + SDL_GetError() + ")");
+    std::lock_guard<std::mutex> lock(self->mutex_);
+    self->pending_no_picker_ = true;
+  } else if (files[0]) {
     std::lock_guard<std::mutex> lock(self->mutex_);
     self->pending_path_ = files[0];
     self->pending_path_ready_ = true;
@@ -768,7 +774,7 @@ void SetupWindow::StartImport(Source source) {
 void SetupWindow::Poll() {
   wake_pending_ = false;
   std::string chosen;
-  bool have_path = false;
+  bool have_path = false, no_picker = false;
   std::unique_ptr<ImportResult> done;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -784,9 +790,15 @@ void SetupWindow::Poll() {
       pending_path_ready_ = false;
       chosen = pending_path_;
     }
+    no_picker = std::exchange(pending_no_picker_, false);
   }
   if (done) OnDone(*done);
   if (have_path) SelectPath(chosen);
+  if (no_picker) {
+    status_ = "This system has no file picker. Drop the package onto this window, or put it beside "
+              "GoldenEye 007.sh and open setup again.";
+    status_color_ = ink::Red;
+  }
 }
 
 void SetupWindow::OnDone(const ImportResult& result) {

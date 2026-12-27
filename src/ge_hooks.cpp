@@ -54,7 +54,6 @@
 #include <winevt.h>    // EvtQuery: Windows' crash records, copied into the log
 #pragma comment(lib, "wevtapi.lib")
 #else
-#include <spawn.h>
 #include <sys/mman.h>  // mincore (level-data searches)
 #include <unistd.h>    // sysconf
 #include <rex/filesystem.h>  // GetExecutablePath (relaunch)
@@ -150,13 +149,16 @@ namespace ge {
 void LaunchSelfDetached(const char* arg) {
   const std::string exe = rex::filesystem::GetExecutablePath().string();
   const std::string dir = rex::filesystem::GetExecutableFolder().string();
-  posix_spawn_file_actions_t actions;
-  posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_addchdir_np(&actions, dir.c_str());
   char* argv[] = {const_cast<char*>(exe.c_str()), const_cast<char*>(arg), nullptr};
-  pid_t pid = 0;
-  posix_spawn(&pid, exe.c_str(), &actions, nullptr, argv, environ);
-  posix_spawn_file_actions_destroy(&actions);
+  // Without this game's open files and sockets: the new copy would hold the LAN
+  // and co-op ports it is about to open itself, and fail to.
+  const pid_t pid = fork();
+  if (pid == 0) {
+    ge::update_posix::ChildReset();
+    if (chdir(dir.c_str()) != 0) _exit(127);
+    execv(argv[0], argv);
+    _exit(127);
+  }
 }
 
 // Windowed mode: make the game window's content w x h, keeping it centred where
@@ -199,6 +201,16 @@ void ResizeGameWindow(int w, int h) {
 void RestartSelf(const char* arg) {
   LaunchSelfDetached(arg);
   _exit(0);
+}
+
+void RestartAfterDeviceLoss(const char* how) {
+  static std::atomic<bool> restarting{false};
+  if (restarting.exchange(true)) {
+    for (;;) pause();  // the other thread is restarting the game
+  }
+  REXLOG_ERROR("Graphics device lost ({}): restarting the game", how);
+  rex::FlushLogging();
+  RestartSelf();
 }
 
 // The game's own Exit Game (and the pause menu's Quit): end the process here, as the window's
@@ -314,6 +326,9 @@ void restart_after_device_loss(const char* how) {
   NativeReportDeviceLost();
   RestartSelf();
 }
+}  // namespace
+void RestartAfterDeviceLoss(const char* how) { restart_after_device_loss(how); }  // ge_native_gpu.cpp's watchdog
+namespace {
 LONG WINAPI ge_crash_filter(EXCEPTION_POINTERS* ep) {
   const EXCEPTION_RECORD* r = ep->ExceptionRecord;
   HMODULE mod = nullptr;
@@ -2440,14 +2455,17 @@ HWND g_game_hwnd_for_resize() {
   SDL_free(windows);
   return found;
 #else
-  // Not focused yet: take this process's visible captioned top-level window.
+  // Not focused yet: take this process's visible top-level game window. By its
+  // class, as in fullscreen it has no caption (started behind another program,
+  // the picture stayed black until the game was clicked).
   HWND found = nullptr;
   EnumWindows(
       [](HWND h, LPARAM out) -> BOOL {
         DWORD pid = 0;
         GetWindowThreadProcessId(h, &pid);
-        if (pid == GetCurrentProcessId() && IsWindowVisible(h) &&
-            (GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION)) {
+        wchar_t name[16] = {};
+        if (pid == GetCurrentProcessId() && IsWindowVisible(h) && !GetWindow(h, GW_OWNER) &&
+            GetClassNameW(h, name, int(std::size(name))) && std::wcscmp(name, L"SDL_app") == 0) {
           *reinterpret_cast<HWND*>(out) = h;
           return FALSE;
         }
@@ -2940,6 +2958,7 @@ void SetRebindCapturing(bool v) {
 // game then): B or Start ends it.
 bool TestKeyDown(int vk) { return vk >= 0 && vk < 256 && g_test_keys[vk].load(std::memory_order_relaxed); }
 uint32_t CapturePadButtons() { return g_capture_pad.load(std::memory_order_relaxed); }
+bool GameKeysHaveFocus() { return ge_keys_have_focus(); }
 
 namespace {
 std::function<void()> g_pc_settings_opener;
@@ -3014,7 +3033,7 @@ void ge_view_bob_hold(PPCRegister& r1) {
   if (REXCVAR_GET(ge_view_bob)) return;
   PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
   const uint32_t player = LD32(base, 0x82F1FAACu);
-  if (!player) return;
+  if (!player || LD32(base, player + 0x1E0u) != 0) return;  // (dying: the view falls and tilts with Bond)
   const uint32_t sp = r1.u32;
   // Only the height: the walk code (sub_820BC030, sub_820BDAC8) moves Bond by
   // the offset's x and z, so zeroing those stopped him walking.

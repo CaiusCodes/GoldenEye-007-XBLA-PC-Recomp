@@ -68,6 +68,7 @@ float ActiveRenderScale();  // ge_native_menu.cpp
 bool BackdropActiveNow();  // ge_native_menu.cpp: the desk goes behind this frame
 void PersistSettings();
 [[noreturn]] void RestartSelf(const char* arg = nullptr);  // ge_hooks.cpp
+void RestartAfterDeviceLoss(const char* how);
 // Texture Filtering (anisotropic_override): set by the setting, which the
 // native renderer registers itself (ge_app.h); sampler_slot reads it for every
 // new sampler, so a change applies at once.
@@ -694,6 +695,7 @@ struct Native {
   uint32_t textures_stage = 0;  // the stage textures_by_fetch was filled in (begin_frame)
   std::vector<std::unique_ptr<RenderSampler>> sampler_objects;
   std::unordered_map<uint64_t, uint32_t> sampler_slots;        // filter/clamp/mip key -> sampler slot
+  bool samplers_full = false;                                  // (begin_frame empties the table)
   // Decoded vertex data kept on the GPU between frames (see cached_vertices).
   struct VertexCacheEntry {
     GpuAlloc buffer;
@@ -2352,7 +2354,13 @@ void start_watchdog() {
 #endif
   g_watch_dev = dev;
   g_watch_adapter = adapter;
-  std::thread([dev, adapter] {
+  VkDevice vk_dev = g_vulkan ? static_cast<VulkanDevice*>(g.device.get())->vk : VK_NULL_HANDLE;
+  VkFence vk_fence = VK_NULL_HANDLE;  // never submitted
+  if (vk_dev) {
+    VkFenceCreateInfo info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vkCreateFence(vk_dev, &info, nullptr, &vk_fence) != VK_SUCCESS) vk_fence = VK_NULL_HANDLE;
+  }
+  std::thread([dev, adapter, vk_dev, vk_fence] {
     double stall_logged = 0;
     double last_mem = 0;
     for (;;) {
@@ -2372,9 +2380,24 @@ void start_watchdog() {
       }
       if (dev && dev->GetDeviceRemovedReason() != S_OK) {
         report_device_lost();
+        // The presenter restarts the game when it next draws. It doesn't draw while
+        // minimised or stuck in a resize: the game stood still for good then.
+        Sleep(2000);
+        ge::RestartAfterDeviceLoss("the presenter did not notice");
         return;
       }
 #endif
+      // Vulkan has no reason to ask for. The renderer's calls note a lost device
+      // (Plume), and a fence's state tells too while they are waiting.
+      if (vk_dev && (plume::VulkanDeviceLost.load(std::memory_order_relaxed) ||
+                     (vk_fence && vkGetFenceStatus(vk_dev, vk_fence) == VK_ERROR_DEVICE_LOST))) {
+        REXKRNL_ERROR("GENATIVE graphics device lost (Vulkan) after {} frames, stage {}; {}", g_present_count.load(),
+                      g32(0x82423E00u), memory_line(adapter));
+        rex::FlushLogging();
+        Sleep(2000);
+        ge::RestartAfterDeviceLoss("Vulkan");
+        return;
+      }
       if (last > 0 && now - last > 1500 && stall_logged != last) {
         stall_logged = last;
         REXKRNL_WARN("GENATIVE no frame for {:.0f} ms (after {} frames, stage {}); {}", now - last,
@@ -2417,9 +2440,9 @@ bool ensure_device() {
       if (pgs && pgs->api() != rex::ui::PresenterGraphicsSystem::Api::kVulkan) {
         g.failed = true;
         REXKRNL_ERROR("GENATIVE could not create a D3D12 device: switching to Vulkan and restarting");
-        rex::cvar::SetFlagByName("gpu_native_api", "vulkan");
-        ge::PersistSettings();
-        ge::RestartSelf();
+        // For that start only (as the classic renderer below): the next one tries
+        // Direct3D 12 again, which a driver update may only have held up.
+        ge::RestartSelf("--gpu_native_api=vulkan");
       }
       REXKRNL_WARN("GENATIVE could not create a D3D12 device: trying Vulkan");
       g.api.reset();
@@ -4020,7 +4043,10 @@ uint32_t sampler_slot(uint32_t dev, uint32_t sampler, uint32_t tex) {
                        mip_max << 19 | uint64_t(uint32_t(bias) & 0x3FF) << 23;
   const auto it = g.sampler_slots.find(key);
   if (it != g.sampler_slots.end()) return it->second;
-  if (g.sampler_objects.size() >= kSamplerSlots - 1) return 0;
+  if (g.sampler_objects.size() >= kSamplerSlots - 1) {
+    g.samplers_full = true;  // the default one for now; the next frame starts the table afresh
+    return 0;
+  }
   auto addr = [](uint32_t c) {
     switch (c) {
       case 0: return RenderTextureAddressMode::WRAP;
@@ -4371,6 +4397,24 @@ void refresh_patched_textures() {
   REXKRNL_INFO("GENATIVE {} cached texture(s) over rewritten memory {:08X}-{:08X} upload again", n, lo, hi);
 }
 
+// Waits until the GPU is done with every frame handed to it.
+void wait_frames_in_flight() {
+  for (uint32_t i = 0; i < kFrames; ++i) {
+    if (!g.pending[i]) continue;
+    if (g.out.vk) ge::native_vk::WaitPresent(g.out.vk_handoff[i]);  // (the worker is done with the fence)
+    g.queue->waitForCommandFence(g.fences[i].get());
+    g.pending[i] = false;
+  }
+  // (Frame Smoothing's in-between pictures replay the scene targets after their frame's fence.)
+  for (uint32_t i = 0; i < kFrames; ++i)
+    for (uint32_t s = 0; s < Interp::kSubMax; ++s)
+      if (g_interp.pending[i][s]) {
+        g.queue->waitForCommandFence(g_interp.fences[i][s].get());
+        g_interp.pending[i][s] = false;
+      }
+  g_interp.prev_ok = false;  // (the last frame's draws used what is about to be replaced)
+}
+
 void begin_frame() {
   if (g.recording) return;
   prebuild_check_stage();
@@ -4380,20 +4424,7 @@ void begin_frame() {
   // scene targets with the new sample count (pipelines are keyed by it, and
   // the depth resolve pass is rebuilt for it).
   if (const RenderSampleCounts want = pick_msaa(); g.scene && want != g.msaa.sampleCount) {
-    for (uint32_t i = 0; i < kFrames; ++i) {
-      if (!g.pending[i]) continue;
-      if (g.out.vk) ge::native_vk::WaitPresent(g.out.vk_handoff[i]);  // (the worker is done with the fence)
-      g.queue->waitForCommandFence(g.fences[i].get());
-      g.pending[i] = false;
-    }
-    // (Frame Smoothing's in-between pictures replay the scene targets after their frame's fence.)
-    for (uint32_t i = 0; i < kFrames; ++i)
-      for (uint32_t s = 0; s < Interp::kSubMax; ++s)
-        if (g_interp.pending[i][s]) {
-          g.queue->waitForCommandFence(g_interp.fences[i][s].get());
-          g_interp.pending[i][s] = false;
-        }
-    g_interp.prev_ok = false;  // (the last frame's draws used the old targets)
+    wait_frames_in_flight();
     g.msaa.sampleCount = want;
     g.bound_fb = nullptr;
     g.bound_color = nullptr;
@@ -4452,6 +4483,15 @@ void begin_frame() {
     g.vertex_cache.clear();
     g.index_cache.clear();
     if (geometry) REXKRNL_INFO("GENATIVE stage {}: {} cached geometry buffers released", stage, geometry);
+  }
+  // Every Texture Filtering value makes its own samplers, and they were kept for
+  // the run: once the table was full, new ones drew with the default sampler.
+  if (g.samplers_full) {
+    wait_frames_in_flight();
+    REXKRNL_INFO("GENATIVE sampler table full ({}): started afresh", g.sampler_objects.size());
+    g.sampler_slots.clear();
+    g.sampler_objects.clear();
+    g.samplers_full = false;
   }
   free_unused_textures();
   refresh_patched_textures();
@@ -7776,6 +7816,18 @@ void NativeRefreshTextures(uint32_t phys_lo, uint32_t phys_hi) {
 // (now - last) * 60 reaches `limit` (1000000: 1/60 s in microseconds). Sleep
 // through all but the last ~1.5 ms of that on a high-resolution timer; the
 // game's own loop then waits out the rest, so its timing is unchanged.
+// The frame's length in 60ths of a second (sub_821898D0 at 0x82189E60: r29 = the
+// length, r10 = the last frame's time, r11 = this one's; the game keeps r10 + r29
+// for the next frame). It has no upper limit: after the PC slept in a mission, the
+// game caught up with the whole night. More than five seconds is taken as a quarter
+// of one. Not in a network game, whose clocks run together.
+void ge_long_frame(PPCRegister& r10, PPCRegister& r11, PPCRegister& r29) {
+  if (r29.s32 <= 300 || rex::kernel::xam::GeNetworkGameActive()) return;
+  REXKRNL_INFO("GECLOCK {:.1f} s without a frame: left out of the game's time", r29.s32 / 60.0);
+  r29.s64 = 15;
+  r10.u64 = r11.u32 - 15u;
+}
+
 void ge_native_frame_wait(PPCRegister& r3, PPCRegister& r31, PPCRegister& r23) {
   if (!NATIVE_ON()) return;
   const uint64_t elapsed = r3.u64 - r31.u64;

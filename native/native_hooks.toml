@@ -10,3 +10,10 @@
 address = 0x82189DE0
 name = "ge_native_frame_wait"
 registers = ["r3", "r31", "r23"]
+
+# The same function, once the frame's length in ticks is known: a PC that was
+# asleep (src/ge_native_gpu.cpp).
+[[midasm_hook]]
+address = 0x82189E60
+name = "ge_long_frame"
+registers = ["r10", "r11", "r29"]
