@@ -83,8 +83,7 @@ SETTINGS
 --------
 
 Help & Options on the main menu holds the PC settings:
-  Controls           three pages and Hold to Crouch (crouch only while the
-                     key or button is held; one setting for both):
+  Controls           three pages:
     Keyboard & Mouse   mouse look, sensitivity, precise aim sensitivity,
                        invert look, and the keys
     Gamepad Controls   the game's own controller options, and Vibration
@@ -127,7 +126,9 @@ Help & Options on the main menu holds the PC settings:
   Gameplay           Centre Dot (a small dot at the centre of the screen
                      when not aiming), the game's aiming crosshair, ammo
                      counter, aiming border and camera roll, Camera Bob
-                     (turn off the head bob while walking) and Weapon Sway.
+                     (turn off the head bob while walking), Weapon Sway and
+                     Hold to Crouch (crouch only while the key or button is
+                     held; one setting for keyboard and controller).
                      Weapon Sway on (the original feel) lets the gun drift
                      as you turn, and shots go where it points, not always
                      to the centre of the screen; off keeps both centred

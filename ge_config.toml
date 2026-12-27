@@ -236,8 +236,8 @@ registers = ["r11"]
 after_instruction = false
 
 # Other Settings: the rows below the volume bars are drawn by ge_other_rows_draw
-# (Screen Ratio hidden, it is set from the window shape; Centre Dot, Camera Bob
-# and Weapon Sway added) and a chosen row is remapped by ge_other_row_select
+# (Screen Ratio hidden, it is set from the window shape; Centre Dot, Camera Bob,
+# Weapon Sway and Hold to Crouch added) and a chosen row is remapped by ge_other_row_select
 # (ge_native_menu.cpp). On Audio (the same page) the volume bars show, and
 # Speakers, Bass in Stereo and Mute in Background below them (drawn and chosen here too).
 [[midasm_hook]]

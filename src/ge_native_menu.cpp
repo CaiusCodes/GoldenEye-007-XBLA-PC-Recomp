@@ -6,7 +6,7 @@
 //   Check for Updates | Run Setup Again | Credits | Done
 // (Run Setup Again only where there is a launcher to open), and Controls shows a
 // second list on the same menu:
-//   Keyboard & Mouse | Gamepad Controls | Gamepad Sticks | Hold to Crouch | Done
+//   Keyboard & Mouse | Gamepad Controls | Gamepad Sticks | Done
 // The PC rows open the game's Other Settings page (menu 35) with a page
 // flag set; while the flag is set, the Other Settings draw and update
 // functions are skipped and our own rows are drawn with the game's own text,
@@ -726,8 +726,8 @@ std::vector<Row> BuildPage(Page page) {
       AddSlider(rows, "Precise Aim Sensitivity:", "ge_aim_sens", 0.1f, 1.5f, 0.05f);
       rows.push_back(Row{RowKind::Toggle, "Invert Look Up/Down:", "ge_invert_y"});
       rows.push_back(Row{RowKind::Toggle, "Invert Look Left/Right:", "ge_invert_x"});
-      // (Hold to Crouch, one setting for keyboard and controller, is on Controls;
-      // Weapon Sway, one for mouse and controller, on Gameplay.)
+      // (Hold to Crouch, one setting for keyboard and controller, and
+      // Weapon Sway, one for mouse and controller, are on Gameplay.)
       AddAction(rows, "Keys: Movement & Menus", [] { g_page = Page::Bindings1; });
       AddAction(rows, "Keys: Weapons", [] { g_page = Page::Bindings2; });
       // The way back to the keys a row can't take: the wheel pair, two keys on one
@@ -1534,7 +1534,7 @@ bool ge_str_lookup(PPCRegister& r3) {
 // goes to the main list, and only from there does back leave Help & Options.
 namespace {
 enum class HelpRow { HowTo, Controls, Display, Graphics, Audio, Gameplay, Lan, Update, Setup, Credits, Done,
-                     Keyboard, GamepadControls, GamepadSticks, HoldCrouch };
+                     Keyboard, GamepadControls, GamepadSticks };
 bool g_help_controls = false;  // the Controls list is up
 const std::vector<HelpRow>& HelpList() {
   static const std::vector<HelpRow> main = [] {
@@ -1546,7 +1546,7 @@ const std::vector<HelpRow>& HelpList() {
     return rows;
   }();
   static const std::vector<HelpRow> controls{HelpRow::Keyboard, HelpRow::GamepadControls, HelpRow::GamepadSticks,
-                                             HelpRow::HoldCrouch, HelpRow::Done};
+                                             HelpRow::Done};
   return g_help_controls ? controls : main;
 }
 int HelpRows() { return static_cast<int>(HelpList().size()); }
@@ -1565,7 +1565,6 @@ uint32_t HelpText(HelpRow row) {
     case HelpRow::Keyboard: return kTxtKeyboard;
     case HelpRow::GamepadControls: return kTxtGamepad;
     case HelpRow::GamepadSticks: return kTxtGamepadLook;
-    case HelpRow::HoldCrouch: return kTxtHoldCrouch;
     case HelpRow::Done: break;
   }
   return 0x9D66;
@@ -1581,7 +1580,6 @@ void PrepareHelpTable(uint8_t* base) {
   SetCustomText(base, kTxtKeyboard, "Keyboard & Mouse");
   SetCustomText(base, kTxtGamepad, "Gamepad Controls");
   SetCustomText(base, kTxtGamepadLook, "Gamepad Sticks");
-  SetCustomText(base, kTxtHoldCrouch, "Hold to Crouch:");
   SetCustomText(base, kTxtDisplay, "Display");
   SetCustomText(base, kTxtGraphics, "Graphics");
   SetCustomText(base, kTxtAudio, "Audio");
@@ -1592,7 +1590,7 @@ void PrepareHelpTable(uint8_t* base) {
   const std::vector<HelpRow>& rows = HelpList();
   for (size_t i = 0; i < rows.size(); ++i) ST32(base, g_help_table + static_cast<uint32_t>(i) * 4, HelpText(rows[i]));
   // The main list needs a tighter, higher column than the original five rows
-  // (98 + 10 * 20 = 298); Controls has five rows, as the original.
+  // (98 + 10 * 20 = 298); Controls keeps the original places.
   STF32(base, kHelpY0, g_help_controls ? 112.0f : 98.0f);
   STF32(base, kHelpSpacing, g_help_controls ? 24.0f : 20.0f);
   // Gamepad Controls (only opened from here) has a sixth row, Vibration: its
@@ -1619,20 +1617,6 @@ void ge_help_draw_table(PPCRegister& r26) {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   PrepareHelpTable(base);
   if (g_help_table) r26.u64 = g_help_table;
-  if (!g_help_controls) return;
-  // Hold to Crouch's value: the menu itself draws only the labels.
-  const PPCContext saved = *ctx;
-  {
-    GuestFrame frame(*ctx);
-    const std::vector<HelpRow>& rows = HelpList();
-    for (size_t i = 0; i < rows.size(); ++i) {
-      if (rows[i] != HelpRow::HoldCrouch) continue;
-      const float y = LDF32(base, kHelpY0) + LDF32(base, kHelpSpacing) * static_cast<float>(i);
-      SetCustomText(base, kTxtFirstDynamic + 1, GetB("ge_hold_crouch") ? "ON" : "OFF");
-      DrawText(*ctx, base, frame.sp, LookupText(*ctx, base, kTxtFirstDynamic + 1), kValueX, y, 255);
-    }
-  }
-  *ctx = saved;
 }
 // Draw loop end: after `addi r11,r26,20` make it our number of entries.
 void ge_help_draw_end(PPCRegister& r11, PPCRegister& r26) {
@@ -1678,11 +1662,6 @@ void ge_help_route(PPCRegister& r9) {
       break;
     case HelpRow::Controls:
       ShowHelpList(*ctx, base, true);
-      r9.u64 = kNothing;
-      break;
-    case HelpRow::HoldCrouch:
-      SetS("ge_hold_crouch", GetB("ge_hold_crouch") ? "false" : "true");
-      ShowHelpList(*ctx, base, true);  // (stays; the menu sound)
       r9.u64 = kNothing;
       break;
   }
@@ -1743,8 +1722,9 @@ bool ge_other_update(PPCRegister& r25) {
 //     them move up into their place, at the game's own row spacing: Centre Dot
 //     (ge_center_dot, a white dot at the centre of the screen when not aiming),
 //     the game's rows 2-5 (some under shorter names), Camera Bob (ge_view_bob,
-//     ge_hooks.cpp) and Weapon Sway (ge_gun_sway, ge_hooks.cpp: one setting for
-//     mouse and controller). The game's row 6 (Screen Letterbox) is on Display, and
+//     ge_hooks.cpp), Weapon Sway (ge_gun_sway, ge_hooks.cpp) and Hold to Crouch
+//     (ge_hold_crouch, ge_hooks.cpp), each one setting for mouse or keyboard and
+//     controller. The game's row 6 (Screen Letterbox) is on Display, and
 //     its row 7 (Screen Ratio, set from the window shape) is gone.
 //     The rows are hovered by our own cursor test (ge_other_hover keeps the
 //     game's hover off the volume bars), and ge_other_row_select maps a chosen
@@ -1758,7 +1738,8 @@ constexpr uint32_t kOtherHover = 0x8272C4FC;  // hovered row (the game's, or our
 constexpr int kCenterDotRow = 2;              // screen positions of our rows
 constexpr int kCameraBobRow = 7;
 constexpr int kWeaponSwayRow = 8;
-constexpr int kOtherLastRow = kWeaponSwayRow;
+constexpr int kHoldCrouchRow = 9;
+constexpr int kOtherLastRow = kHoldCrouchRow;
 constexpr uint32_t kPrevTab = 0x82F60FA8;     // the crosshair is on the PREVIOUS tab (this page's and Gamepad Controls')
 
 // The game's row shown at a screen position (-1: one of ours).
@@ -1772,7 +1753,7 @@ float OtherRowY(uint8_t* base, int pos) {
   const float step = LDF32(base, kOtherPos + 12);
   return y0 + step * static_cast<float>(pos - 2);
 }
-// The row of ours under the crosshair (2..8), or -1 (off the rows, or on the
+// The row of ours under the crosshair (2..9), or -1 (off the rows, or on the
 // PREVIOUS tab).
 int OtherHoverRow(uint8_t* base) {
   if (LD32(base, kPrevTab) != 0) return -1;
@@ -1876,6 +1857,7 @@ void ge_other_rows_draw() {
     SetCustomText(base, kTxtFirstDynamic + 118, "Camera Roll:");
     SetCustomText(base, kTxtFirstDynamic + 124, "Camera Bob:");
     SetCustomText(base, kTxtFirstDynamic + 125, "Weapon Sway:");
+    SetCustomText(base, kTxtHoldCrouch, "Hold to Crouch:");
     const int hover_now = OtherHoverRow(base);
     for (int pos = 2; pos <= kOtherLastRow; ++pos) {
       const float y = OtherRowY(base, pos);
@@ -1890,6 +1872,9 @@ void ge_other_rows_draw() {
       } else if (pos == kWeaponSwayRow) {
         label_id = kTxtFirstDynamic + 125;
         value_id = OnOffText(base, GetB("ge_gun_sway"));
+      } else if (pos == kHoldCrouchRow) {
+        label_id = kTxtHoldCrouch;
+        value_id = OnOffText(base, GetB("ge_hold_crouch"));
       } else {
         const uint32_t entry = kOtherText + static_cast<uint32_t>(row) * 16u;
         const uint32_t value = std::min<uint32_t>(OtherRowValue(*ctx, base, row), 2u);
@@ -1942,8 +1927,8 @@ void ge_other_hover() {
 }
 
 // A row was chosen (r11 = the hovered row): on Other Settings the row is the
-// one under the crosshair. Centre Dot, Camera Bob and Weapon Sway toggle
-// here; the game's rows are passed on as their own row numbers.
+// one under the crosshair. Centre Dot, Camera Bob, Weapon Sway and Hold to
+// Crouch toggle here; the game's rows are passed on as their own row numbers.
 void ge_other_row_select(PPCRegister& r11) {
   if (g_other_mode == OtherMode::Audio) {
     if (r11.s32 == 0 || r11.s32 == 1) return;  // the volume bars: the game's
@@ -1972,8 +1957,11 @@ void ge_other_row_select(PPCRegister& r11) {
     r11.u64 = 0xFFFFFFFFu;
     return;
   }
-  if (pos == kCenterDotRow || pos == kCameraBobRow || pos == kWeaponSwayRow) {
-    const char* cvar = pos == kCenterDotRow ? "ge_center_dot" : pos == kCameraBobRow ? "ge_view_bob" : "ge_gun_sway";
+  if (pos == kCenterDotRow || pos >= kCameraBobRow) {
+    const char* cvar = pos == kCenterDotRow    ? "ge_center_dot"
+                       : pos == kCameraBobRow  ? "ge_view_bob"
+                       : pos == kWeaponSwayRow ? "ge_gun_sway"
+                                               : "ge_hold_crouch";
     SetS(cvar, GetB(cvar) ? "false" : "true");
     const PPCContext saved = *ctx;
     {
