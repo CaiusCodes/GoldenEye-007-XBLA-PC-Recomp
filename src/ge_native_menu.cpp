@@ -31,6 +31,7 @@
 #include <thread>
 #include <vector>
 
+#include "ge_mp_players.h"
 #include "ge_coop.h"  // the co-op lobby choice (ReadLobbyChoice)
 #include "ge_gpu_detect.h"
 #include "ge_init.h"  // PPCRegister/PPCContext + generated function decls
@@ -2879,7 +2880,7 @@ int PlayersNotReady(PPCContext& ctx, uint8_t* base) {
   const bool host = IsHost(ctx, base);
   const uint32_t host_player = HostPlayer(ctx, base);
   int count = 0;
-  for (uint32_t slot = 0; slot < 4; ++slot) {
+  for (uint32_t slot = 0; slot < ge::mp::kMaxPlayers; ++slot) {
     const uint32_t p = SlotPlayer(ctx, base, slot);
     if (!p || p == host_player) continue;
     if (host && LocalPlayer(base, p)) continue;  // a second player on the host's machine
@@ -3011,8 +3012,10 @@ void ToggleClientReady(PPCContext& ctx, uint8_t* base) {
 namespace ge {
 // Each controller poll: outside the lobby nothing is pending.
 void MatchOptionsTableTick(uint8_t* base);  // below
+void MaxPlayersTick(uint8_t* base);         // below
 void LobbyPollTick(uint8_t* base, uint32_t menu) {
   MatchOptionsTableTick(base);
+  MaxPlayersTick(base);
   MultiplayerMenuSoundTick(base, menu);
   if (menu == 31u || menu == 37u) return;
   g_client_ready = false;
@@ -3171,7 +3174,7 @@ void ge_lobby_draw_extras() {
       // for long names.
       static const float kTabX[2] = {64.0f, 218.0f};
       static const float kTabY[2] = {47.5f, 69.5f};  // centred on the names
-      for (uint32_t slot = 0; slot < 4; ++slot) {
+      for (uint32_t slot = 0; slot < ge::mp::kMaxPlayers; ++slot) {
         const uint32_t p = SlotPlayer(*ctx, base, slot);
         if (!p) continue;
         uint32_t id = 0, color = 0;
@@ -3183,8 +3186,8 @@ void ge_lobby_draw_extras() {
           id = kTextNotReadyMark, color = 0xC83232FFu;  // the status line's red
         }
         if (!id) continue;
-        DrawSmallText(*ctx, base, frame.sp, LookupText(*ctx, base, id), kTabX[slot & 1], kTabY[slot >> 1], color,
-                      6.0f);
+        const float y = ge::mp::Large() ? kTabY[0] - ge::mp::kTabUp + ge::mp::kTabRow * (slot >> 1) : kTabY[(slot >> 1) & 1];
+        DrawSmallText(*ctx, base, frame.sp, LookupText(*ctx, base, id), kTabX[slot & 1], y, color, 6.0f);
       }
       // Under "Screen Layout:": the layouts only split the screen between
       // players at this PC; the other PCs' players are never shown here.
@@ -3384,11 +3387,14 @@ uint32_t ReadHostVar(PPCContext& ctx, uint8_t* base, bool& ok) {
   return hp ? LD32(base, hp + kTrackVar + 12u) : 0u;
 }
 
-std::vector<CoopRow> BuildCoopRows(bool editable, uint32_t v, uint32_t max_players) {
+// suggested: the player count the chosen level suits when the host's limit is
+// over it (0: nothing to say).
+std::vector<CoopRow> BuildCoopRows(bool editable, uint32_t v, uint32_t max_players, uint32_t suggested) {
   std::vector<CoopRow> rows;
   const bool on = CoopVarOn(v);
   if (editable && !on) {
     rows.push_back({"Co-op (Experimental):", "Off", kActToggle});
+    if (suggested != 0) rows.push_back({"Recommended Max:", fmt::format("{}", suggested), kActNone});
     return rows;
   }
   if (!on) return rows;
@@ -3451,11 +3457,12 @@ void DrawCoopRows(PPCContext& ctx, uint8_t* base, const std::vector<CoopRow>& ro
     const uint32_t label_id = kTxtCoopFirst + static_cast<uint32_t>(i) * 2;
     const uint32_t label = LookupText(ctx, base, rows[i].label.empty() ? kTxtMaxPlayers : label_id);
     const float y = CoopRowY(on, static_cast<int>(i));
-    if (static_cast<int>(i) == hover) {  // as the page highlights its rows (sub_8213E018 there)
+    if (static_cast<int>(i) == hover && rows[i].action != kActNone) {  // as the page highlights its rows (sub_8213E018 there)
       DrawBox(ctx, base, 50, 48.0f, y - 1.0f, 53.0f + widths[i], y + 14.0f);
     }
-    DrawText(ctx, base, frame.sp, label, kLobbyLabelX, y, alpha);
-    DrawText(ctx, base, frame.sp, LookupText(ctx, base, label_id + 1), value_x, y, alpha);
+    const uint32_t shade = rows[i].action == kActNone ? 112u : alpha;  // a note, not a setting
+    DrawText(ctx, base, frame.sp, label, kLobbyLabelX, y, shade);
+    DrawText(ctx, base, frame.sp, LookupText(ctx, base, label_id + 1), value_x, y, shade);
   }
 }
 
@@ -3487,11 +3494,15 @@ void KeepCoopMatchRules(PPCContext& ctx, uint8_t* base) {
     sub_820F6680(ctx, base);
   }
   if (LD32(base, kMatchLength) != 0) ST32(base, kMatchLength, 0);
+  if (LD32(base, kMatchMaxPlayers) > ge::mp::kClassicPlayers) ST32(base, kMatchMaxPlayers, ge::mp::kClassicPlayers);
 }
 }  // namespace
 
 // Rows of the System Link settings page and lobby (r3 = the hovered row,
 // r4 = editable). Outside a network session (split screen) they stay as they were.
+namespace ge {
+void MaxPlayersTick(uint8_t* base) { ge::mp::MenuTick(base, g_coop_on); }
+}  // namespace ge
 extern "C" REX_FUNC(sub_82100E00) {
   const PPCContext entry = ctx;
   const bool editable = (ctx.r4.u32 & 0xFFu) != 0;
@@ -3519,7 +3530,7 @@ extern "C" REX_FUNC(sub_82100E00) {
     __imp__sub_82100E00(ctx, base);
     return;
   }
-  const std::vector<CoopRow> rows = BuildCoopRows(editable && host, v, max_players);
+  const std::vector<CoopRow> rows = BuildCoopRows(editable && host, v, max_players, ge::mp::SuggestedPlayers(base));
   const bool on = CoopVarOn(v);
   if (!on) __imp__sub_82100E00(ctx, base);  // the game's rows, then the off row under them
   const int hover = editable ? CoopRowAtCursor(base, on, static_cast<int>(rows.size())) : -1;
@@ -3542,7 +3553,7 @@ extern "C" REX_FUNC(sub_82100738) {
   }
   if (g_coop_on) KeepCoopMatchRules(ctx, base);
   PublishCoopChoice(ctx, base);
-  const std::vector<CoopRow> rows = BuildCoopRows(true, CoopVarValue(), LD32(base, kMatchMaxPlayers));
+  const std::vector<CoopRow> rows = BuildCoopRows(true, CoopVarValue(), LD32(base, kMatchMaxPlayers), 0);
   const int row = CoopRowAtCursor(base, g_coop_on, static_cast<int>(rows.size()));
   const float x = LDF32(base, kCursorX), y = LDF32(base, kCursorY);
   const bool in_rows = g_coop_on ? (x <= kLobbyRowsRight && y >= kLobbyRowsTop) : row >= 0;
@@ -3563,6 +3574,8 @@ extern "C" REX_FUNC(sub_82100738) {
     const int dir = step != 0 ? step : 1;
     switch (rows[row].action) {
       case kActToggle:
+        // Not once others are in a match made for more than four.
+        if (!g_coop_on && ge::mp::Large() && LD32(base, 0x82F6107Cu) > 1) break;
         g_coop_on = !g_coop_on;
         if (g_coop_on) KeepCoopMatchRules(ctx, base);
         break;

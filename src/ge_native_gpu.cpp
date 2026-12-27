@@ -27,6 +27,7 @@
 #define GE_NATIVE_D3D12 0
 #endif
 
+#include "ge_mp_players.h"
 #include "ge_win32_compat.h"  // <windows.h> on Windows; the few calls used here elsewhere
 #include "ge_guarded_read.h"
 #include "ge_guest_memory.h"
@@ -6945,7 +6946,7 @@ bool interp_hold() {
   // (sub_820C9AF0 counts them); in a network match the other PCs' players are there too, drawn in
   // no view of this one (their views are hidden), so it counts only outside one.
   uint32_t players = 0;
-  for (uint32_t i = 0; i < 4; ++i) players += g32(0x82F1FA98u + i * 4) != 0 ? 1 : 0;
+  for (uint32_t i = 0; i < ge::mp::kMaxPlayers; ++i) players += g32(ge::mp::kPlayerTable + i * 4) != 0 ? 1 : 0;
   if (players > 1 && !rex::kernel::xam::GeNetworkGameActive()) {
     static bool logged = false;
     if (!logged) {

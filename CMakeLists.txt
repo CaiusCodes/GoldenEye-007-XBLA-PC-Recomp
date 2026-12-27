@@ -54,6 +54,8 @@ set(GE_SOURCES
     src/ge_coop_impair.cpp
     src/ge_coop_rules.cpp
     src/ge_coop_spectate.cpp
+    src/ge_mp_players.cpp
+    src/ge_mp_spawns.cpp
 )
 # The native renderer (Plume, XenosRecomp, Microsoft's shader compiler), the
 # GPU detection behind Render Scale "Auto" and the LAN adapter names / firewall

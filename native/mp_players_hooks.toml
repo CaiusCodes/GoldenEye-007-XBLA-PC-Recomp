@@ -1,0 +1,690 @@
+# More than four players in a network match (ge_mp_players.cpp).
+#
+# The game keeps its players in tables of four. These places work out the
+# address of one of those tables; the hook hands them the same table in a larger
+# area with room for eight. With up to four players nothing else changes.
+# (Found by following every lis/addi pair in the game's code.)
+[[midasm_hook]]
+address = 0x8209A11C
+name = "ge_mp_table"
+registers = ["r3"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8209F74C
+name = "ge_mp_table"
+registers = ["r26"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8209FA40
+name = "ge_mp_table"
+registers = ["r25"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8209FCD4
+name = "ge_mp_table"
+registers = ["r4"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820A5B54
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820AF920
+name = "ge_mp_table"
+registers = ["r17"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B3E6C
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B3EC0
+name = "ge_mp_table"
+registers = ["r31"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B404C
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B41A4
+name = "ge_mp_table"
+registers = ["r31"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B41DC
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B4210
+name = "ge_mp_table"
+registers = ["r30"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B4230
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B43CC
+name = "ge_mp_table"
+registers = ["r28"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B441C
+name = "ge_mp_table"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B4D98
+name = "ge_mp_table"
+registers = ["r31"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B7B8C
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B7E48
+name = "ge_mp_table"
+registers = ["r9"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B80E4
+name = "ge_mp_table"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820BEEEC
+name = "ge_mp_table"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820BEF10
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820BFC78
+name = "ge_mp_table"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820C9AC8
+name = "ge_mp_table"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820C9AF8
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820C9B48
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820C9B64
+name = "ge_mp_table"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820C9BB4
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820C9FDC
+name = "ge_mp_table"
+registers = ["r31"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CA068
+name = "ge_mp_table"
+registers = ["r9"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CA078
+name = "ge_mp_table"
+registers = ["r7"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CA0B8
+name = "ge_mp_table"
+registers = ["r9"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CA0C4
+name = "ge_mp_table"
+registers = ["r8"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CA88C
+name = "ge_mp_table"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CA988
+name = "ge_mp_table"
+registers = ["r24"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CA990
+name = "ge_mp_table"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CAAC0
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CAB28
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CABA4
+name = "ge_mp_table"
+registers = ["r30"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CAC2C
+name = "ge_mp_table"
+registers = ["r31"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CB85C
+name = "ge_mp_table_clear"
+registers = ["r31"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CB8C4
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CB8F8
+name = "ge_mp_table"
+registers = ["r9"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CBB28
+name = "ge_mp_table"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CBBA0
+name = "ge_mp_table"
+registers = ["r28"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CDEF8
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CE1B8
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CF5B4
+name = "ge_mp_table"
+registers = ["r20"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820D63A0
+name = "ge_mp_table"
+registers = ["r21"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820DD7A4
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820E3518
+name = "ge_mp_table"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EA78C
+name = "ge_mp_table"
+registers = ["r7"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EA7A0
+name = "ge_mp_table"
+registers = ["r6"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EA8B8
+name = "ge_mp_table"
+registers = ["r5"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EB8D4
+name = "ge_mp_table"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EB970
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EB9B0
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EB9F0
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EBA30
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EBA70
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EBAA8
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820ECC44
+name = "ge_mp_table"
+registers = ["r8"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820ECC50
+name = "ge_mp_table"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EF1A4
+name = "ge_mp_table"
+registers = ["r8"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EF25C
+name = "ge_mp_table"
+registers = ["r8"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EF264
+name = "ge_mp_table"
+registers = ["r7"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EF334
+name = "ge_mp_table"
+registers = ["r27"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820F2630
+name = "ge_mp_table"
+registers = ["r30"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820F5BE8
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820F5C18
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820F625C
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820FAEF4
+name = "ge_mp_table"
+registers = ["r18"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820FAF00
+name = "ge_mp_table"
+registers = ["r17"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820FBB00
+name = "ge_mp_table"
+registers = ["r24"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820FBDF8
+name = "ge_mp_table"
+registers = ["r22"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820FEA34
+name = "ge_mp_table"
+registers = ["r20"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820FEB20
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820FED2C
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820FFD24
+name = "ge_mp_table"
+registers = ["r28"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820FFD2C
+name = "ge_mp_table"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820FFD34
+name = "ge_mp_table"
+registers = ["r27"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82100350
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x821004B0
+name = "ge_mp_table"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82100EB0
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82101F64
+name = "ge_mp_table"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x821032C8
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8210595C
+name = "ge_mp_table"
+registers = ["r30"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x821065BC
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82106638
+name = "ge_mp_table"
+registers = ["r9"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82106644
+name = "ge_mp_table"
+registers = ["r8"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8210677C
+name = "ge_mp_table"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x821067B8
+name = "ge_mp_table"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82106C24
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x821183D4
+name = "ge_mp_table"
+registers = ["r31"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8211EA70
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82121F74
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82139B94
+name = "ge_mp_table"
+registers = ["r17"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213A14C
+name = "ge_mp_table"
+registers = ["r26"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213A734
+name = "ge_mp_table"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213AC30
+name = "ge_mp_table"
+registers = ["r31"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213AF60
+name = "ge_mp_table"
+registers = ["r27"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213B0E8
+name = "ge_mp_table"
+registers = ["r23"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213C44C
+name = "ge_mp_table"
+registers = ["r30"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213C4E4
+name = "ge_mp_table"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213CC58
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213CED8
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213D4D0
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213D5CC
+name = "ge_mp_table"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82144678
+name = "ge_mp_table"
+registers = ["r7"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8214BD18
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82159918
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82159A20
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8216DC6C
+name = "ge_mp_table"
+registers = ["r31"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8216E0B0
+name = "ge_mp_table"
+registers = ["r30"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8216E224
+name = "ge_mp_table"
+registers = ["r24"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8216FEC8
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217DB44
+name = "ge_mp_table"
+registers = ["r27"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217DF28
+name = "ge_mp_table"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217DF40
+name = "ge_mp_table"
+registers = ["r4"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217E0F8
+name = "ge_mp_table"
+registers = ["r25"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217E72C
+name = "ge_mp_table"
+registers = ["r30"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217EB74
+name = "ge_mp_table"
+registers = ["r26"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217ED50
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x821800A8
+name = "ge_mp_table"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x821824F4
+name = "ge_mp_table"
+registers = ["r25"]
+after_instruction = true
+
+# The one place that reads and writes the first entry without working out the
+# table's address first (sub_82103558, a new local match).
+[[midasm_hook]]
+address = 0x821035D4
+name = "ge_mp_first_character"
+registers = ["r11"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x821035EC
+name = "ge_mp_first_handicap"
+registers = ["r11"]
+after_instruction = false
+
+# Loops that run to the end of a table: 112 bytes per player's statistics, 4 per
+# player pointer or place in the order.
+[[midasm_hook]]
+address = 0x820C9AD8
+name = "ge_mp_stats_end"
+registers = ["r9"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8209F7B8
+name = "ge_mp_stats_end"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8209F7F0
+name = "ge_mp_stats_end"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820EB93C
+name = "ge_mp_stats_end"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x821059A0
+name = "ge_mp_stats_end"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82182620
+name = "ge_mp_words_end"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CA0A0
+name = "ge_mp_words_end"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820CA0EC
+name = "ge_mp_words_end"
+registers = ["r7"]
+after_instruction = true
+
+# A network player leaving: "is it one of the four" (sub_8214BCC8).
+[[midasm_hook]]
+address = 0x8214BD08
+name = "ge_mp_is_player_index"
+registers = ["r3"]
+jump_address_on_true = 0x8214BD10
+jump_address_on_false = 0x8214BD44

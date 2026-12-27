@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include "ge_mp_players.h"
 #include "ge_coop.h"
 #include "ge_init.h"  // PPCRegister/PPCContext + generated function decls
 #include <rex/cvar.h>
@@ -117,7 +118,7 @@ constexpr uint32_t kStageNum = 0x82423E00;       // current stage (90 = title / 
 constexpr uint32_t kSelectedDifficulty = 0x82F1E724;  // 0 Agent .. 3 007 (AI test getter sub_8209F598)
 constexpr uint32_t kGameMode = 0x8272B36C;       // 2 = multiplayer
 constexpr uint32_t kDebugPlayerCount = 0x82F1F104;  // read only by the stage start
-constexpr uint32_t kPlayerTable = 0x82F1FA98;    // player struct pointers [4]
+constexpr uint32_t kPlayerTable = ge::mp::kPlayerTable;    // player struct pointers [4]
 constexpr uint32_t kNetGameActive = 0x8307C894;  // sub_82160588: a network match is on
 
 // Call sites (the return address of the bl) that compare the count with 1.
@@ -165,7 +166,7 @@ uint32_t g_left_frame = 0;  // when the first PC's did (SceneStillPlaying)
 
 bool AllBondsDown(uint8_t* base) {
   for (int i = 0; i < 4; ++i) {
-    const uint32_t p = LD32(base, 0x82F1FA98 + 4 * i);
+    const uint32_t p = LD32(base, ge::mp::kPlayerTable + 4 * i);
     if (p != 0 && LD32(base, p + 480) == 0) return false;
   }
   return true;
@@ -305,7 +306,7 @@ extern "C" REX_FUNC(sub_8217FF98) {
 // one, and its player is still in the match (one who has left never will).
 static bool AnyBondCanReturn(uint8_t* base) {
   for (int i = 0; i < 4; ++i)
-    if (LD32(base, 0x82F1FA98 + 4 * i) != 0 && !ge::coop::OutOfRespawns(i) && ge::coop::NetPlayerPresent(base, i))
+    if (LD32(base, ge::mp::kPlayerTable + 4 * i) != 0 && !ge::coop::OutOfRespawns(i) && ge::coop::NetPlayerPresent(base, i))
       return true;
   return false;
 }
@@ -419,7 +420,7 @@ struct Debrief {
   uint32_t kills = 0;  // its kills: the match puts the host's back into word 7 every frame
 };
 Debrief g_debrief;
-constexpr uint32_t kPlayerData = 0x82F1FAB0u;  // the players' statistics, 112 bytes each (N64 player data)
+constexpr uint32_t kPlayerData = ge::mp::kPlayerStats;  // the players' statistics, 112 bytes each (N64 player data)
 
 int MissionRow(uint8_t* base, uint32_t stage) {
   for (int row = 0; row < 40; ++row)
@@ -851,7 +852,7 @@ extern "C" REX_FUNC(sub_820C1630) {
   if ((!g_obj_eval && !script) || ctx.r3.u32 != 0) return;
   bool held = ge::coop::NetRemoteHolds(prop);
   for (int i = 0; i < 4 && !held; ++i) {
-    const uint32_t player = LD32(base, 0x82F1FA98 + 4 * i);
+    const uint32_t player = LD32(base, ge::mp::kPlayerTable + 4 * i);
     if (player == 0) continue;
     const uint32_t head = LD32(base, player + 4744);
     uint32_t e = head;
@@ -874,7 +875,7 @@ extern "C" REX_FUNC(sub_820A4238) {
   if (!g_obj_eval || ctx.r3.u32 != 0) return;
   bool used = ge::coop::NetRemoteKeyAnalyzer();
   for (int i = 0; i < 4 && !used; ++i) {
-    const uint32_t player = LD32(base, 0x82F1FA98 + 4 * i);
+    const uint32_t player = LD32(base, ge::mp::kPlayerTable + 4 * i);
     used = player != 0 && LD32(base, player + 4376) != 0;
   }
   if (used) ctx.r3.u64 = 1;
@@ -1400,7 +1401,7 @@ std::map<uint32_t, uint32_t> g_hats;    // hat (its prop) -> how it flies
 // turns about the three axes (3 each), in the game's own ranges.
 uint32_t ChooseHatThrow(PPCContext& ctx, uint8_t* base, uint32_t guard) {
   ge::coop::GuestFrame call(ctx);
-  const uint32_t player = LD32(base, 0x82F1FA98u + 4 * (LD32(base, 0x82F1FC70u) & 3));
+  const uint32_t player = LD32(base, ge::mp::kPlayerTable + 4 * (LD32(base, 0x82F1FC70u) & 3));
   const uint32_t bond = player != 0 ? LD32(base, player + 428) : 0;
   const float dx = bond != 0 ? LDF(base, guard + 12) - LDF(base, bond + 12) : 0.0f;
   const float dz = bond != 0 ? LDF(base, guard + 20) - LDF(base, bond + 20) : 1.0f;
@@ -1742,7 +1743,7 @@ void ge_coop_ai_bond_dead(PPCRegister& r11) {
     return;
   }
   for (int i = 0; i < 4; ++i)  // who is still in the match only the host knows
-    if (LD32(base, 0x82F1FA98 + 4 * i) != 0 && !ge::coop::OutOfRespawns(i) &&
+    if (LD32(base, ge::mp::kPlayerTable + 4 * i) != 0 && !ge::coop::OutOfRespawns(i) &&
         (!ge::coop::NetIsHost() || ge::coop::NetPlayerPresent(base, i)))
       r11.u64 = 0;
 }
@@ -1867,6 +1868,10 @@ namespace ge::coop { int SpectateShownPlayer(uint8_t* base); }  // ge_coop_spect
 REXCVAR_DEFINE_BOOL(ge_coop_shown_first, true, "Debug",
                     "Online co-op: the player this PC shows comes first in the frame's player order");
 extern "C" REX_FUNC(sub_820C9FC8) {
+  if (ge::mp::Large()) {
+    ge::mp::ShuffleOrder(ctx, base);
+    return;
+  }
   __imp__sub_820C9FC8(ctx, base);
   if (!g_coop_active || !ge::coop::g_net || !REXCVAR_GET(ge_coop_shown_first)) return;
   int shown = ge::coop::SpectateShownPlayer(base);  // a teammate's view while spectating
@@ -1875,7 +1880,7 @@ extern "C" REX_FUNC(sub_820C9FC8) {
     if (p != 0 && static_cast<int32_t>(LD32(base, p + 8528u)) != -1) shown = i;  // this PC's own view
   }
   if (shown < 0) return;
-  constexpr uint32_t kOrder = 0x82F1FC78u;
+  constexpr uint32_t kOrder = ge::mp::kPlayerOrder;
   for (uint32_t k = 1; k < 4; ++k) {
     if (static_cast<int32_t>(LD32(base, kOrder + 4u * k)) != shown) continue;
     ST32(base, kOrder + 4u * k, LD32(base, kOrder));
@@ -1887,7 +1892,7 @@ extern "C" REX_FUNC(sub_820C9FC8) {
 // The game's player count. ctx.lr is the caller's return address.
 extern "C" REX_FUNC(sub_820C9AF0) {
   const uint32_t lr = static_cast<uint32_t>(ctx.lr);
-  __imp__sub_820C9AF0(ctx, base);
+  ctx.r3.u64 = ge::mp::PlayerCount(base);
   if (!g_coop_active) return;
   const int real = ctx.r3.s32;
   if (real <= 1) return;
@@ -1901,7 +1906,7 @@ extern "C" REX_FUNC(sub_820C9AF0) {
   // A player who picked Bond keeps the solo path: the mission's costume.
   if (ge::coop::g_net && (lr == 0x820B5AC4u || lr == 0x820B5C40u)) {
     const uint32_t player = LD32(base, 0x82F1FC70u);
-    int32_t character = player < 4 ? static_cast<int32_t>(LD32(base, 0x8272B3ECu + 4u * player)) : 0;
+    int32_t character = player < 4 ? static_cast<int32_t>(LD32(base, ge::mp::kCharacters + 4u * player)) : 0;
     if (character < 0) character = static_cast<int32_t>(player);
     const bool costume = !REXCVAR_GET(ge_coop_lobby_characters) || character == 0;
     solo = costume;
@@ -2497,7 +2502,7 @@ int PickTarget(uint8_t* base, uint32_t chr) {
   int best = -1;
   for (int i = 0; i < 4; ++i) {
     dist[i] = -1.f;
-    const uint32_t player = LD32(base, 0x82F1FA98 + 4 * i);
+    const uint32_t player = LD32(base, ge::mp::kPlayerTable + 4 * i);
     const uint32_t bond = player != 0 ? LD32(base, player + 428) : 0;
     if (bond == 0 || LD32(base, player + 480) != 0) continue;  // none, or dead
     const float dx = LDFc(base, bond + 12) - gx, dz = LDFc(base, bond + 20) - gz;
@@ -2528,7 +2533,7 @@ int PickTarget(uint8_t* base, uint32_t chr) {
 template <void (*Fn)(PPCContext&, uint8_t*)>
 void AsPlayer(PPCContext& ctx, uint8_t* base, int target) {
   const uint32_t cur = LD32(base, 0x82F1FC70);
-  if (target < 0 || target >= 4 || LD32(base, 0x82F1FA98 + 4 * target) == 0 || uint32_t(target) == cur) {
+  if (target < 0 || target >= 4 || LD32(base, ge::mp::kPlayerTable + 4 * target) == 0 || uint32_t(target) == cur) {
     Fn(ctx, base);
     return;
   }
@@ -2561,7 +2566,7 @@ namespace {
 constexpr uint32_t kAiTextBottomReturn = 0x82134D68, kAiTextTopReturn = 0x82134D88;
 int LocalBond(uint8_t* base) {
   for (int i = 0; i < 4; ++i) {
-    const uint32_t p = LD32(base, 0x82F1FA98 + 4 * i);
+    const uint32_t p = LD32(base, ge::mp::kPlayerTable + 4 * i);
     if (p != 0 && int32_t(LD32(base, p + 8528)) >= 0) return i;  // has a viewport on this PC
   }
   return -1;
@@ -2705,7 +2710,7 @@ extern "C" REX_FUNC(sub_8212B980) {
   constexpr uint32_t kLastStand = 0x82CF4570u, kLastStandEnd = 0x82CF4570u + 0x140;
   if (ge::coop::g_net && LD32(base, kStageNum) == kCradleStage) {
     const uint32_t list = LD32(base, ctx.r3.u32 + 260), prop = LD32(base, ctx.r3.u32 + 24);
-    const uint32_t player = LD32(base, 0x82F1FA98 + 4 * LD32(base, 0x82F1FC70u));
+    const uint32_t player = LD32(base, ge::mp::kPlayerTable + 4 * LD32(base, 0x82F1FC70u));
     const uint32_t bond = player != 0 ? LD32(base, player + 428) : 0;
     if (list >= kLastStand && list < kLastStandEnd && prop != 0 && bond != 0 &&
         std::fabs(LDFc(base, bond + 16) - LDFc(base, prop + 16)) > 300.f) {
@@ -2809,7 +2814,7 @@ extern "C" REX_FUNC(sub_820BED38) {
     // (Train's carriages, blown up by the mission) reads as player 3's, and in
     // a match of two the Bond it killed was dead on its own PC only, for good
     // (2026-12-23).
-    if (ctx.r6.s32 < 0 || ctx.r6.s32 > 3 || LD32(base, 0x82F1FA98 + 4 * ctx.r6.u32) == 0) ctx.r6.s64 = player;
+    if (ctx.r6.s32 < 0 || ctx.r6.s32 > 3 || LD32(base, ge::mp::kPlayerTable + 4 * ctx.r6.u32) == 0) ctx.r6.s64 = player;
     static int logged = 0;
     if (logged < 60) {
       ++logged;
@@ -3088,6 +3093,7 @@ uint32_t AddMadeUpStarts(PPCContext& ctx, uint8_t* base, uint32_t count, std::st
 
 extern "C" REX_FUNC(sub_820BFF40) {
   __imp__sub_820BFF40(ctx, base);
+  ge::mp::AddStartPoints(ctx, base);
   IntroKeepCameras(base);
   if (!ge::coop::g_net || !REXCVAR_GET(ge_coop_net_spawns)) return;
   constexpr uint32_t kSpawnList = 0x82F1F150, kSpawnCount = 0x82F1F89C, kPadTable = 0x82F303B8;
@@ -3142,11 +3148,12 @@ extern "C" REX_FUNC(sub_820BFF40) {
 // them, so it picked none and two Bonds stayed stuck in each other. Online
 // co-op gives player N start point N (of those sub_820BFF40 made).
 extern "C" REX_FUNC(sub_82182480) {
+  ge::mp::AddStartPoints(ctx, base);
   const uint32_t table = ctx.r3.u32, netplayer = ctx.r4.u32;
   constexpr uint32_t kSpawnCount = 0x82F1F89C;
   uint32_t count = LD32(base, kSpawnCount);
   if (ge::coop::g_net && table != 0 && netplayer != 0 && count == 1 && LD32(base, 0x82F1E71Cu) <= 300u &&
-      LD32(base, 0x82F1FA98 + 4) != 0) {
+      LD32(base, ge::mp::kPlayerTable + 4) != 0) {
     // Only one start point was found when the Bonds began (Frigate: the
     // level's floor was not ready for the made-up ones yet): try again now.
     std::string added;
@@ -3220,7 +3227,7 @@ static uint32_t SpotBeside(PPCContext& ctx, uint8_t* base, int who, uint32_t mat
       if (tile == 0) continue;
       bool clear_of_bonds = true;
       for (int i = 0; i < 4 && clear_of_bonds; ++i) {
-        const uint32_t p = LD32(base, 0x82F1FA98 + 4 * i);
+        const uint32_t p = LD32(base, ge::mp::kPlayerTable + 4 * i);
         const uint32_t prop = p != 0 ? LD32(base, p + 428) : 0;
         if (i == who || prop == 0) continue;
         clear_of_bonds = std::hypot(x - LDF(base, prop + 12), z - LDF(base, prop + 20)) > 80.f;
@@ -3242,6 +3249,7 @@ static uint32_t SpotBeside(PPCContext& ctx, uint8_t* base, int who, uint32_t mat
 extern "C" REX_FUNC(sub_820AF838) {
   const uint32_t lr = uint32_t(ctx.lr);
   const uint32_t netplayer = ctx.r30.u32;  // sub_82159660's player being respawned
+  ge::mp::AddStartPoints(ctx, base);
   __imp__sub_820AF838(ctx, base);
   if (!ge::coop::g_net || lr != 0x8215978Cu || ctx.r3.u32 == 0) return;
   int who;
@@ -3252,20 +3260,20 @@ extern "C" REX_FUNC(sub_820AF838) {
     who = ctx.r3.s32;
   }
   if (who < 0 || who >= 4) return;
-  const uint32_t me = LD32(base, 0x82F1FA98 + 4 * who);
+  const uint32_t me = LD32(base, ge::mp::kPlayerTable + 4 * who);
   const uint32_t me_prop = me != 0 ? LD32(base, me + 428) : 0;
   if (me_prop == 0) return;
   int mate = -1;
   float best = 1e30f;
   for (int i = 0; i < 4; ++i) {
-    const uint32_t p = LD32(base, 0x82F1FA98 + 4 * i);
+    const uint32_t p = LD32(base, ge::mp::kPlayerTable + 4 * i);
     const uint32_t prop = p != 0 ? LD32(base, p + 428) : 0;
     if (i == who || prop == 0 || LD32(base, p + 480) != 0) continue;  // not a living teammate
     const float dx = LDF(base, prop + 12) - LDF(base, me_prop + 12), dz = LDF(base, prop + 20) - LDF(base, me_prop + 20);
     if (dx * dx + dz * dz < best) best = dx * dx + dz * dz, mate = i;
   }
   if (mate < 0) return;
-  const uint32_t mate_prop = LD32(base, LD32(base, 0x82F1FA98 + 4 * mate) + 428);
+  const uint32_t mate_prop = LD32(base, LD32(base, ge::mp::kPlayerTable + 4 * mate) + 428);
   // A Bond's prop is at eye height (pads are on the floor): pads from 250
   // under it to 60 over it.
   const auto near = PadsNear(base, mate_prop + 12, 100.f, 600.f, 250.f, 60.f);
@@ -3277,7 +3285,7 @@ extern "C" REX_FUNC(sub_820AF838) {
     }
     bool clear_of_bonds = true;
     for (int i = 0; i < 4 && clear_of_bonds; ++i) {
-      const uint32_t p = LD32(base, 0x82F1FA98 + 4 * i);
+      const uint32_t p = LD32(base, ge::mp::kPlayerTable + 4 * i);
       const uint32_t prop = p != 0 ? LD32(base, p + 428) : 0;
       if (i == who || prop == 0) continue;
       const float dx = LDF(base, pad) - LDF(base, prop + 12), dz = LDF(base, pad + 8) - LDF(base, prop + 20);

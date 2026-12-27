@@ -30,6 +30,7 @@
 // removes a guard (a dead body that has faded), it tells the clients, which
 // let the game remove theirs the same way (chr hidden flag 0x20).
 
+#include "ge_mp_players.h"
 #include "ge_coop.h"
 #include "ge_init.h"  // PPCContext + generated function decls
 
@@ -123,7 +124,7 @@ inline uint32_t LD32(uint8_t* b, uint32_t ga) {
   return __builtin_bswap32(v);
 }
 
-constexpr uint32_t kPlayerDataBase = 0x82F1FAB0;  // the players' statistics, 112 bytes each
+constexpr uint32_t kPlayerDataBase = ge::mp::kPlayerStats;  // the players' statistics, 112 bytes each
 constexpr uint32_t kSessionHostIna = 0x8307D07C;  // XNADDR.ina of the first session's host (big-endian)
 // The current session (one of the game's session records, 0x7E0 bytes each from
 // 0x8307CF70) and its host XNADDR.ina. When the host leaves, the game moves
@@ -141,7 +142,7 @@ const uint8_t* SessionHostXnAddr(uint8_t* base) {
 constexpr uint32_t kPropList = 0x82F3038C;        // active prop list head (prop+40 = next)
 constexpr uint32_t kLevelFrame = 0x82F1E71C;
 constexpr uint32_t kStageNum = 0x82423E00;
-constexpr uint32_t kPlayerTable = 0x82F1FA98;
+constexpr uint32_t kPlayerTable = ge::mp::kPlayerTable;
 constexpr uint32_t kCurrentPlayerIndex = 0x82F1FC70;
 constexpr uint32_t kObjectivePtrs = 0x82F1FC94;   // the 10 objectives' setup records (START, criteria.., END)
 constexpr uint32_t kObjectiveMaxIndex = 0x82424BB8;
@@ -2079,7 +2080,7 @@ void NetGunAims(uint8_t* base, std::vector<GunAim>& out) {
 }
 
 bool NetPlayerPresent(uint8_t* base, int player) {
-  const uint32_t p = player >= 0 && player < 4 ? LD32(base, 0x82F1FA98u + 4u * uint32_t(player)) : 0;
+  const uint32_t p = player >= 0 && player < 4 ? LD32(base, ge::mp::kPlayerTable + 4u * uint32_t(player)) : 0;
   if (p == 0) return false;
   return player == LocalPlayerIndex(base) || g.clients.find(player) != g.clients.end();
 }

@@ -47,6 +47,7 @@
 #include <mutex>
 #include <string>
 
+#include "ge_mp_players.h"
 #include "ge_coop.h"
 #include "ge_init.h"
 #include <rex/cvar.h>
@@ -84,7 +85,7 @@ inline void STF(uint8_t* b, uint32_t ga, float f) {
   ST32(b, ga, v);
 }
 
-constexpr uint32_t kPlayerTable = 0x82F1FA98;
+constexpr uint32_t kPlayerTable = ge::mp::kPlayerTable;
 constexpr uint32_t kCurrentPlayer = 0x82F1FAAC;
 constexpr uint32_t kLevelFrame = 0x82F1E71C;
 constexpr uint32_t kCameraMode = 0x82F1F920;  // one camera mode for every player: 4 first person

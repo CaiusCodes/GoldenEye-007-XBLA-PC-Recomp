@@ -1,0 +1,413 @@
+# Large matches: up to eight players over System Link (ge_mp_players.cpp).
+# Places in the game's code that hold something per player in too few bits or
+# places. Outside a large match each of these leaves the game's own work as it is.
+[[midasm_hook]]
+address = 0x8209FCE8
+name = "ge_mp_deaths_out_a"
+registers = ["r6", "r3", "r5", "r8"]
+after_instruction = false
+jump_address_on_true = 0x8209FD28
+[[midasm_hook]]
+address = 0x820A1AB4
+name = "ge_mp_owner_set"
+registers = ["r10", "r11", "r3"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820A1CA8
+name = "ge_mp_owner_set"
+registers = ["r10", "r11", "r3"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820A1E50
+name = "ge_mp_owner_set"
+registers = ["r10", "r11", "r3"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820A1FB4
+name = "ge_mp_owner_set"
+registers = ["r10", "r11", "r3"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820A22F4
+name = "ge_mp_owner_set"
+registers = ["r10", "r11", "r27"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820A7D50
+name = "ge_mp_owner_set"
+registers = ["r10", "r11", "r3"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820A815C
+name = "ge_mp_owner_set"
+registers = ["r10", "r11", "r3"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820A8708
+name = "ge_mp_owner_set"
+registers = ["r10", "r11", "r3"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820A8A60
+name = "ge_mp_owner_set"
+registers = ["r10", "r11", "r3"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820A8F2C
+name = "ge_mp_owner_set"
+registers = ["r10", "r11", "r3"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820BF0D0
+name = "ge_mp_count_kill"
+registers = ["r27", "r30"]
+after_instruction = false
+jump_address_on_true = 0x820BF0EC
+[[midasm_hook]]
+address = 0x820BF194
+name = "ge_mp_send_kill"
+registers = ["r27", "r30", "r31", "r3", "r4"]
+after_instruction = false
+jump_address_on_true = 0x820BF1B4
+[[midasm_hook]]
+address = 0x820BFC68
+name = "ge_mp_deaths"
+registers = ["r3", "r31", "r30"]
+after_instruction = false
+jump_address_on_true = 0x820BFC9C
+[[midasm_hook]]
+address = 0x820CAB14
+name = "ge_mp_is_out"
+registers = ["r31", "r3"]
+after_instruction = false
+jump_address_on_true = 0x820CAAEC
+[[midasm_hook]]
+address = 0x820CAB1C
+name = "ge_mp_is_large"
+after_instruction = false
+jump_address_on_true = 0x820CAB54
+[[midasm_hook]]
+address = 0x820D2A84
+name = "ge_mp_mask_count"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820D776C
+name = "ge_mp_owner_get"
+registers = ["r27", "r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820E0778
+name = "ge_mp_owner_get_object"
+registers = ["r9", "r29"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820E0EBC
+name = "ge_mp_owner_set"
+registers = ["r10", "r11", "r4"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820E3514
+name = "ge_mp_item_player"
+registers = ["r11", "r30"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820E35CC
+name = "ge_mp_owner_set"
+registers = ["r10", "r11", "r28"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820E4A78
+name = "ge_mp_owner_get"
+registers = ["r7", "r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820E77C0
+name = "ge_mp_owner_get"
+registers = ["r7", "r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820E7EE4
+name = "ge_mp_owner_set"
+registers = ["r10", "r9", "r30"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820EAAA4
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820FA1A0
+name = "ge_mp_table"
+registers = ["r27"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820FFED4
+name = "ge_mp_lobby_players"
+after_instruction = false
+jump_address_on_true = 0x82100148
+[[midasm_hook]]
+address = 0x82100394
+name = "ge_mp_team_bits"
+registers = ["r10"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x821004A0
+name = "ge_mp_team_bits_read"
+registers = ["r3"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x82100B68
+name = "ge_mp_next_limit"
+registers = ["r11"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x82100B7C
+name = "ge_mp_next_limit"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82101F58
+name = "ge_mp_team_bits_read"
+registers = ["r3"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x82108EF8
+name = "ge_mp_table"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213D5B8
+name = "ge_mp_deaths"
+registers = ["r16", "r21", "r30"]
+after_instruction = false
+jump_address_on_true = 0x8213D5F4
+[[midasm_hook]]
+address = 0x82158278
+name = "ge_mp_slots_clear"
+after_instruction = true
+[[midasm_hook]]
+address = 0x821582AC
+name = "ge_mp_slots"
+registers = ["r10", "r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x821582F4
+name = "ge_mp_first_free"
+registers = ["r28"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x8216C6B0
+name = "ge_mp_three_bits"
+registers = ["r5"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8216C880
+name = "ge_mp_three_bits"
+registers = ["r4"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217DF44
+name = "ge_mp_deaths_out_b"
+registers = ["r5", "r3", "r6", "r8"]
+after_instruction = false
+jump_address_on_true = 0x8217DF88
+[[midasm_hook]]
+address = 0x8217E1B8
+name = "ge_mp_timer_times"
+registers = ["r27"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217E2F0
+name = "ge_mp_timers"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217E308
+name = "ge_mp_timers"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217E314
+name = "ge_mp_timers_sent"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217E378
+name = "ge_mp_timer_send"
+registers = ["r4", "r10", "r30"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217E3A4
+name = "ge_mp_timer_times"
+registers = ["r28"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217E3CC
+name = "ge_mp_timer_var"
+registers = ["r3", "r31"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217E3E0
+name = "ge_mp_timer_value"
+registers = ["r3", "r31"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x8217E3E4
+name = "ge_mp_timers"
+registers = ["r10"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217E3E8
+name = "ge_mp_timers_sent"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217E3EC
+name = "ge_mp_timer_end"
+registers = ["r9"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217EDA0
+name = "ge_mp_item_flags_b"
+registers = ["r29"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217EDCC
+name = "ge_mp_item_flags_a"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82180130
+name = "ge_mp_kills_of"
+registers = ["r11", "r30", "r3", "r1"]
+after_instruction = false
+jump_address_on_true = 0x82180148
+[[midasm_hook]]
+address = 0x82139BB8
+name = "ge_mp_results"
+registers = ["r31"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82139C64
+name = "ge_mp_result_kills"
+registers = ["r28", "r31", "r22"]
+after_instruction = false
+jump_address_on_true = 0x82139CC8
+[[midasm_hook]]
+address = 0x82139D84
+name = "ge_mp_medals"
+registers = ["r22"]
+after_instruction = false
+jump_address_on_true = 0x8213A0D4
+[[midasm_hook]]
+address = 0x8213A0DC
+name = "ge_mp_result_flags"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213A148
+name = "ge_mp_result_flags"
+registers = ["r27"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213CC60
+name = "ge_mp_own_suicides"
+registers = ["r10", "r21"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8213CEE0
+name = "ge_mp_own_suicides"
+registers = ["r10", "r21"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820F5B28
+name = "ge_mp_tab_other_page"
+registers = ["r31", "r3", "r1"]
+after_instruction = false
+jump_address_on_true = 0x820F5B84
+[[midasm_hook]]
+address = 0x820F5B2C
+name = "ge_mp_tab_number"
+registers = ["r3"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820F5B44
+name = "ge_mp_tab_number"
+registers = ["r3"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820F5B6C
+name = "ge_mp_tab_number"
+registers = ["r3"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820F5B88
+name = "ge_mp_tab_all"
+registers = ["r30"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820F5C88
+name = "ge_mp_tab_less"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820F5EC0
+name = "ge_mp_tab_less"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820F5D34
+name = "ge_mp_tab_stats"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820F5DB4
+name = "ge_mp_tab_more4"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820F5DC4
+name = "ge_mp_tab_more"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8214C7D0
+name = "ge_mp_send_order"
+registers = ["r1", "r21", "r31"]
+after_instruction = false
+jump_address_on_true = 0x8214C90C
+[[midasm_hook]]
+address = 0x8214CA44
+name = "ge_mp_send_list"
+registers = ["r23"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x8217D358
+name = "ge_mp_final_ranks"
+registers = ["r30"]
+after_instruction = false
+jump_address_on_true = 0x8217D444
+
+# sub_8209A090 clears every player's part of the screen: one 16-byte rectangle
+# per player in an array for four on its stack (every frame; with six or more
+# the caller's registers were overwritten).
+[[midasm_hook]]
+address = 0x8209A0E4
+name = "ge_mp_clear_areas"
+registers = ["r1", "r31"]
+after_instruction = false
+jump_address_on_true = 0x8209A558
+[[midasm_hook]]
+address = 0x8209A574
+name = "ge_mp_clear_areas_at"
+registers = ["r5"]
+after_instruction = true
+
+# The host's page, "Max Players: 8" just made into text (room for three
+# letters): "5/8" in a System Link lobby.
+[[midasm_hook]]
+address = 0x82100F8C
+name = "ge_mp_max_players_text"
+registers = ["r1"]
+after_instruction = true

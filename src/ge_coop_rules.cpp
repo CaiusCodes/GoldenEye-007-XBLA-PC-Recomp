@@ -57,6 +57,7 @@
 #include <string>
 #include <vector>
 
+#include "ge_mp_players.h"
 #include "ge_coop.h"
 #include "ge_init.h"
 #include <rex/cvar.h>
@@ -129,7 +130,7 @@ void STF(uint8_t* b, uint32_t ga, float f) {
   ST32(b, ga, v);
 }
 
-constexpr uint32_t kPlayerTable = 0x82F1FA98;
+constexpr uint32_t kPlayerTable = ge::mp::kPlayerTable;
 constexpr uint32_t kCurrentPlayerIndex = 0x82F1FC70;
 constexpr uint32_t kCurrentPlayer = 0x82F1FAAC;  // g_CurrentPlayer
 constexpr uint32_t kLevelFrame = 0x82F1E71C;
@@ -1391,7 +1392,7 @@ extern "C" REX_FUNC(sub_820A66A0) {
   }
   uint32_t all = 0;
   for (uint32_t i = 0; i < 4; ++i)
-    if (Player(base, int(i)) != 0) all += LD32(base, 0x82F1FAB0u + 112 * i + 108);
+    if (Player(base, int(i)) != 0) all += LD32(base, ge::mp::kPlayerStats + 112 * i + 108);
   // Not the ones killed while a scene plays: Silo's closing scene blows up the
   // last tank with the plastique on it, and the two scientists beside it failed
   // a mission that was already won (2026-12-24).

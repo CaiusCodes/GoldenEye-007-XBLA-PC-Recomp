@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "ge_mp_players.h"
 #include "ge_init.h"   // PPCRegister/PPCContext + generated function decls
 #include "ge_gpu_detect.h"  // DisplayRefreshHz
 #include <rex/cvar.h>  // REXCVAR_* (mouse-look settings)
@@ -567,11 +568,18 @@ inline float LDF32(uint8_t* b, uint32_t ga) {
 inline int32_t ge_player_view(uint8_t* b, uint32_t player) { return static_cast<int32_t>(LD32(b, player + 0x2150u)); }
 // The player of this console's first view (the mouse and keyboard's player), or 0.
 inline uint32_t ge_first_view_player(uint8_t* b) {
-  for (uint32_t i = 0; i < 4; ++i) {
-    const uint32_t p = LD32(b, 0x82F1FA98u + i * 4u);
+  for (uint32_t i = 0; i < ge::mp::kMaxPlayers; ++i) {
+    const uint32_t p = LD32(b, ge::mp::kPlayerTable + i * 4u);
     if (p && ge_player_view(b, p) == 0) return p;
   }
   return 0;
+}
+// More than one player in the level.
+inline bool ge_several_players(uint8_t* b) {
+  for (uint32_t i = 1; i < ge::mp::kMaxPlayers; ++i) {
+    if (LD32(b, ge::mp::kPlayerTable + i * 4u) != 0) return true;
+  }
+  return false;
 }
 inline uint16_t LD16(uint8_t* b, uint32_t ga) {
   uint16_t v; std::memcpy(&v, b + ga, 2); return __builtin_bswap16(v);
@@ -741,7 +749,7 @@ void ge_log_npc_paths(uint8_t* base) {
   }
   if (!table) return;
   if (++minute >= 60) { minute = 0; lines = 0; }
-  const uint32_t pl = LD32(base, 0x82F1FA98u);
+  const uint32_t pl = LD32(base, ge::mp::kPlayerTable);
   uint32_t prop = pl ? LD32(base, pl + 0x1ACu) : 0;
   // Props live in the game image's heap and characters in its 0x4xxxxxxx
   // heap; anything else (a list being changed under us) ends the walk.
@@ -3068,7 +3076,7 @@ constexpr uint32_t GE_MENU_XY       = 0x8272B37Cu;  // menu cursor X (Y at +4)
 constexpr uint32_t GE_PAUSE_FLAG    = 0x82F1E70Cu;  // non-zero ~= game paused
 constexpr uint32_t GE_SETTINGS_PTR  = 0x83088228u;  // -> settings struct pointer
 constexpr uint32_t GE_SETTINGS_BITS = 0x298u;       // bitflags offset in struct
-constexpr uint32_t GE_PLAYER_PTR    = 0x82F1FA98u;  // -> players[0] (host's Bond)
+constexpr uint32_t GE_PLAYER_PTR    = ge::mp::kPlayerTable;  // -> players[0] (host's Bond)
 constexpr uint32_t GE_BONDVIEW_CUR  = 0x82F1FAACu;  // -> currently-controlled view's player
 constexpr uint32_t GE_MUSIC_STATE   = 0x83066750u;  // XBLA mission-music state (0..6)
 constexpr uint32_t GE_STAGE_MUSIC_ID = 0x8306674Cu; // current stage music-table key
@@ -5185,7 +5193,7 @@ void ge_watch_fit_matrix(uint8_t* base, WatchFitMatrix& mat, float k) {
 // Runs every input poll: works out the page scale while the single-player watch
 // is open (1 otherwise) and applies it to the matrices above.
 void ge_watch_fit_tick(uint8_t* base) {
-  const bool single_player = LD32(base, 0x82F1FA98u + 4u) == 0u;
+  const bool single_player = LD32(base, ge::mp::kPlayerTable + 4u) == 0u;
   const uint32_t tab = LD32(base, 0x82F1F970u);
   const bool in_level = LD32(base, 0x82423E00u) != 90u;
   const uint32_t player = LD32(base, 0x82F1FAACu);
@@ -5328,10 +5336,10 @@ int CenterDots(float (&at)[4][2]) {
   const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
   if (stage == GE_TITLE_STAGE || stage >= 0x40u) return 0;
   if (LD32(base, GE_PAUSE_FLAG) != 0u) return 0;
-  const bool several = LD32(base, 0x82F1FA98u + 4u) != 0u;  // players[1]
+  const bool several = LD32(base, ge::mp::kPlayerTable + 4u) != 0u;  // players[1]
   int n = 0;
-  for (uint32_t i = 0; i < 4; ++i) {
-    const uint32_t p = LD32(base, 0x82F1FA98u + i * 4u);
+  for (uint32_t i = 0; i < ge::mp::kMaxPlayers && n < 4; ++i) {
+    const uint32_t p = LD32(base, ge::mp::kPlayerTable + i * 4u);
     if (!p || ge_player_view(base, p) < 0) continue;
     if (LD32(base, p + GE_OFF_DISABLED) != 0u || LD32(base, p + GE_OFF_WATCH) != 0u ||
         LD32(base, p + GE_OFF_AIM_MODE) != 0u || (several && LD32(base, p + 0x2044u) != 0u))  // +0x2044: paused
@@ -5421,6 +5429,7 @@ bool g_test_kill_other = false;
 bool g_test_die = false;  // test pipe: "DIE" kills this PC's player (ge_view_turn_begin)
 int g_test_hurt = 0;  // test pipe: "HURT=n" hits this PC's player for n/100 (ge_view_turn_begin)
 float g_test_harm = 0.f;  // test pipe: "HARM=x" damages this PC's player as a guard's shot would (online: told to all)
+int g_test_shoot = -1;  // test pipe: "SHOOT=n" this PC's player hits player n (0 = the first) with a deadly shot
 int g_test_fire = 0;  // test pipe: "FIRE=n" pulls the right trigger n times (12 polls each)
 int g_test_mouse_dx = 0, g_test_mouse_dy = 0, g_test_mouse_polls = 0;  // test pipe: "MOUSE=dx,dy,polls"
 
@@ -5565,6 +5574,14 @@ void ge_script_read_new_lines() {
         }
         if (word.rfind("HARM=", 0) == 0) {  // test: this PC's player takes damage (1 = full health)
           g_test_harm = static_cast<float>(std::atof(word.c_str() + 5));
+          continue;
+        }
+        if (word.rfind("SHOOT=", 0) == 0) {  // test: a deadly hit on player n by this PC's player
+          g_test_shoot = std::atoi(word.c_str() + 6);
+          continue;
+        }
+        if (word == "ENDMATCH") {  // test: the host's match ends now, as at the time limit (sub_8217FF98)
+          REX_KERNEL_MEMORY()->virtual_membase()[0x830878F4u] = 1;
           continue;
         }
         if (word == "KILLOTHER") {  // test: the other PC's player dies here (as a kill would)
@@ -5777,7 +5794,7 @@ void ge_frame_script_word(const std::string& word) {
 void ge_frame_script_snapshot(uint8_t* base, const std::string& tag, int64_t frame) {
   std::string s = fmt::format("[fstate] {} frame {} clock {} stage {}", tag, frame, LD32(base, 0x82F1E718u),
                               LD32(base, 0x82423E00u));
-  const uint32_t pl = LD32(base, 0x82F1FA98u);
+  const uint32_t pl = LD32(base, ge::mp::kPlayerTable);
   uint32_t prop = pl ? LD32(base, pl + 0x1ACu) : 0;
   auto prop_ok = [](uint32_t p) { return p >= 0x82000000u && p < 0x83200000u; };
   uint64_t hash = 1469598103934665603ull;
@@ -5935,7 +5952,7 @@ bool g_sniper_aiming = false;
 
 uint32_t ge_local_player(uint8_t* base) {
   const uint32_t p = ge_first_view_player(base);
-  return p ? p : LD32(base, 0x82F1FA98u);
+  return p ? p : LD32(base, ge::mp::kPlayerTable);
 }
 
 void ge_sniper_aim_tick(uint8_t* base) {
@@ -6169,7 +6186,7 @@ void ge_mp_menu_hide_live_rows(uint8_t* base) {
 // The local player with the multiplayer pause menu open, or 0. Only the first
 // local player: mouse presses go to controller slot 0.
 uint32_t ge_mp_paused_player(uint8_t* base) {
-  if (LD32(base, 0x82F1FA98u + 4u) == 0u) return 0;  // single player: the watch
+  if (LD32(base, ge::mp::kPlayerTable + 4u) == 0u) return 0;  // single player: the watch
   const uint32_t p = ge_first_view_player(base);
   return p && LD32(base, p + GE_MP_OFF_PAUSED) != 0u ? p : 0u;
 }
@@ -6225,7 +6242,7 @@ int ge_equip_count() {  // the game's own item count for the Equipment page
 void ge_watch_mouse(uint8_t* base) {
   ge_mp_menu_hide_live_rows(base);
   ge_watch_help_rows(base);
-  const bool single_player = LD32(base, 0x82F1FA98u + 4u) == 0u;  // no players[1]
+  const bool single_player = LD32(base, ge::mp::kPlayerTable + 4u) == 0u;  // no players[1]
   const uint32_t tab = LD32(base, GE_WATCH_TAB);
   const bool in_level = LD32(base, GE_CURRENT_STAGE) != GE_TITLE_STAGE;
   const uint32_t mp_player = in_level ? ge_mp_paused_player(base) : 0u;
@@ -7775,6 +7792,24 @@ void ge_view_turn_begin() {
     sub_820BED38(*ctx, base);
     *ctx = saved;
   }
+  if (g_test_shoot >= 0 && player != 0 && static_cast<int32_t>(LD32(base, player + 8528u)) == 0) {
+    // test only: as a bullet that reaches a player (0x821294DC): the one hit is
+    // made the current player for the damage call, the shooter is its r6.
+    const uint32_t me = LD32(base, 0x82F1FC70u), who = static_cast<uint32_t>(g_test_shoot);
+    g_test_shoot = -1;
+    const PPCContext saved = *ctx;
+    ctx->r3.u64 = who;
+    sub_820C9B40(*ctx, base);
+    ctx->f1.f64 = 100.0;
+    ctx->f2.f64 = 0.0;
+    ctx->f3.f64 = 0.0;
+    ctx->r6.u64 = me;
+    ctx->r7.s64 = 1;
+    sub_820BED38(*ctx, base);
+    ctx->r3.u64 = me;
+    sub_820C9B40(*ctx, base);
+    *ctx = saved;
+  }
   if (g_test_kill_other && ge::g_hidden_view && LD32(base, player + 480u) == 0) {
     g_test_kill_other = false;
     STF32(base, player + 484u, 0.f);
@@ -7806,21 +7841,21 @@ void ge_lan_effects_player() {
   if (base[GE_NET_FLAG] == 0) return;
   const uint32_t current = LD32(base, 0x82F1FAACu);
   if (const int shown = ge::coop::SpectateShownPlayer(base); shown >= 0) {  // a teammate's view is shown
-    const uint32_t p = LD32(base, 0x82F1FA98u + static_cast<uint32_t>(shown) * 4);
+    const uint32_t p = LD32(base, ge::mp::kPlayerTable + static_cast<uint32_t>(shown) * 4);
     if (p != 0 && p != current) {
       ST32(base, 0x82F1FAACu, p);
       ST32(base, 0x82F1FC70u, static_cast<uint32_t>(shown));
-      ST32(base, 0x82F1FC74u, 0x82F1FAB0u + static_cast<uint32_t>(shown) * 112);
+      ST32(base, 0x82F1FC74u, ge::mp::kPlayerStats + static_cast<uint32_t>(shown) * 112);
     }
     return;
   }
   if (current == 0 || static_cast<int32_t>(LD32(base, current + 8528u)) != -1) return;
-  for (uint32_t i = 0; i < 4; ++i) {
-    const uint32_t p = LD32(base, 0x82F1FA98u + i * 4);
+  for (uint32_t i = 0; i < ge::mp::kMaxPlayers; ++i) {
+    const uint32_t p = LD32(base, ge::mp::kPlayerTable + i * 4);
     if (p == 0 || static_cast<int32_t>(LD32(base, p + 8528u)) == -1) continue;
     ST32(base, 0x82F1FAACu, p);                  // current player
     ST32(base, 0x82F1FC70u, i);                  // its index
-    ST32(base, 0x82F1FC74u, 0x82F1FAB0u + i * 112);  // its slot record
+    ST32(base, 0x82F1FC74u, ge::mp::kPlayerStats + i * 112);  // its slot record
     return;
   }
 }
@@ -7881,8 +7916,8 @@ void ge_ce_armor_fix(PPCRegister& r30) {
   const float py = LDF32(base, prop + 0x5Cu);
   const float pz = LDF32(base, prop + 0x60u);
   int pick = -1;
-  for (int i = 0; i < 4; ++i) {
-    const uint32_t pl = LD32(base, 0x82F1FA98u + i * 4u);
+  for (int i = 0; i < static_cast<int>(ge::mp::kMaxPlayers); ++i) {
+    const uint32_t pl = LD32(base, ge::mp::kPlayerTable + i * 4u);
     if (!pl) continue;
     const uint32_t coords = LD32(base, pl + 0x1ACu);
     const float dx = LDF32(base, coords + 0x0Cu) - px;
@@ -7892,7 +7927,7 @@ void ge_ce_armor_fix(PPCRegister& r30) {
     if (test < nearest) { nearest = test; pick = i; }
   }
   if (pick < 0 || nearest > f1000) return;  // nearest player >10m away (or none)
-  const uint32_t winner = LD32(base, 0x82F1FA98u + pick * 4u);
+  const uint32_t winner = LD32(base, ge::mp::kPlayerTable + pick * 4u);
   STF32(base, winner + 0x1E8u, LDF32(base, prop + 0x84u));  // grant armorval
 }
 
@@ -7979,8 +8014,7 @@ static void ge_ce_play_at_location(PPCContext* ctx, uint8_t* base) {
   const uint32_t buf = ctx->r3.u32;            // sound buffer handle
   if (buf == 0) return;                        // null buffer -> done
   if (LD32(base, 0x8272B424u) != 3u) return;   // not solo full-screen view
-  if (LD32(base, 0x82F1FA9Cu) == 0 && LD64(base, 0x82F1FAA0u) == 0)
-    return;                                    // single-player -> no positioning
+  if (!ge_several_players(base)) return;       // single-player -> no positioning
   const uint32_t cur = LD32(base, 0x82F1FAACu);  // current player
   if (ge_player_view(base, cur) >= 0) return;  // a player of this console -> centered
   const uint32_t coord = LD32(base, cur + 0x1ACu);
@@ -8009,8 +8043,7 @@ void ge_ce_gasp() {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   uint32_t model = 0;
   if (LD32(base, 0x8272B424u) == 3u) {                       // solo full-screen
-    const bool mp = (LD32(base, 0x82F1FA9Cu) != 0) || (LD64(base, 0x82F1FAA0u) != 0);
-    if (mp) {
+    if (ge_several_players(base)) {
       const uint32_t cur = LD32(base, 0x82F1FAACu);
       if (ge_player_view(base, cur) < 0) {                    // not the local viewport
         const uint32_t chr = LD32(base, cur + 0x1ACu);
@@ -8501,7 +8534,7 @@ bool ge_guard_miss_spark(PPCRegister& r1, PPCRegister& r30) {
   constexpr float kNearBond = 60.0f;
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
   if (LD32(base, r30.u32 + 21268u) != 0) return false;
-  const uint32_t pl = LD32(base, 0x82F1FA98u);  // current player
+  const uint32_t pl = LD32(base, ge::mp::kPlayerTable);  // current player
   const uint32_t bp = pl ? LD32(base, pl + 0x1ACu) : 0;  // Bond's prop, position at +0xC
   if (!bp) return false;
   auto f = [&](uint32_t a) { const uint32_t v = LD32(base, a); float r; std::memcpy(&r, &v, 4); return r; };
