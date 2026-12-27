@@ -280,10 +280,13 @@ void MenuTick(uint8_t* base, bool coop) {
     if (g_joined) ST32(base, kMatchMax, kClassicPlayers);
     g_joined = false;
   }
-  // The scenarios' most players, as the settings pages read them. Split screen
-  // and co-op keep four, and so does a match somebody has joined as a small one.
+  // The scenarios' most players, as the settings pages and the lobby's "enough
+  // players" read them. Split screen and co-op keep four, and so does a match
+  // somebody has joined as a small one. In a large match it is eight on every PC:
+  // the guests' READY tab needs it, and one of them can become the host.
   const bool host = LD32(base, kSessionState) != 0 && !g_joined;
-  const uint8_t most = host && !coop && (Large() || LD32(base, 0x82F6107Cu) <= 1) ? kMaxPlayers : kClassicPlayers;
+  const bool large = Large() || (host && LD32(base, 0x82F6107Cu) <= 1);
+  const uint8_t most = large && !coop ? kMaxPlayers : kClassicPlayers;
   for (uint32_t s = 0; LargeScenario(s); ++s) base[kScenarioTable + 4 * s + 3] = most;
 }
 
@@ -330,7 +333,8 @@ void KeepLimit(uint8_t* base, uint32_t limit, uint32_t scenario) {
   const uint32_t now = LD32(base, kMatchMax), s = LD32(base, kMatchScenario);
   if (s == scenario || s >= 7) return;
   const uint32_t most = base[kScenarioTable + 4 * s + 3];
-  if (now > kClassicPlayers && limit <= kClassicPlayers) ST32(base, kMatchMax, kClassicPlayers);
+  // (The game leaves the limit alone for "All vs 1".)
+  if (now > kClassicPlayers && (limit <= kClassicPlayers || !LargeScenario(s))) ST32(base, kMatchMax, kClassicPlayers);
   if (LargeScenario(s) && limit > kClassicPlayers && limit <= most) ST32(base, kMatchMax, limit);
 }
 }  // namespace
@@ -640,7 +644,11 @@ uint32_t Pick(PPCContext& ctx, uint8_t* base, uint32_t count, bool most, Get get
 
 }  // namespace
 
-// A player's score. The two team scenarios never run in a large match.
+// The player's side in the two team scenarios (at most four play them, but the
+// match may have been made for more before one was chosen).
+inline uint32_t Side(uint8_t* base, uint32_t player) { return base[kPlayerStats + kStatsSize * player + 105]; }
+
+// A player's score.
 extern "C" REX_FUNC(sub_8213A720) {
   if (!Large()) return __imp__sub_8213A720(ctx, base);
   const uint32_t me = ctx.r3.u32, count = PlayerCount(base), scenario = LD32(base, kMatchScenario);
@@ -650,6 +658,14 @@ extern "C" REX_FUNC(sub_8213A720) {
     score = std::max<int32_t>(0, static_cast<int32_t>(count) - base[stats + 104]);
   } else if (scenario == 2) {
     score = static_cast<int32_t>(LD32(base, stats + 96));
+  } else if (scenario == 5 || scenario == 6) {  // the side's: others killed less its own
+    for (uint32_t k = 0; k < count; ++k) {
+      if (Side(base, k) != Side(base, me)) continue;
+      for (uint32_t v = 0; v < count; ++v) {
+        const int32_t n = static_cast<int32_t>(Kills(base, k, v));
+        score += Side(base, v) == Side(base, me) ? -n : n;
+      }
+    }
   } else {
     for (uint32_t v = 0; v < kMaxPlayers; ++v) {
       const int32_t n = static_cast<int32_t>(Kills(base, me, v));
@@ -671,6 +687,8 @@ extern "C" REX_FUNC(sub_8213A8A8) {
   // The game's own words, "Rank: 1st" to "Rank: 4th" in the player's language.
   // It has none after them: the fourth's with another number.
   constexpr uint32_t kPlaces[] = {40977, 40978, 40979, 40980};
+  const uint32_t scenario = LD32(base, kMatchScenario);
+  if (place > 1 && (scenario == 5 || scenario == 6)) place = 1;  // there are two sides
   ctx.r3.u64 = kPlaces[std::min(place, 3u)];
   sub_82136AD8(ctx, base);
   ctx.r5.u64 = ctx.r3.u32;
@@ -996,3 +1014,28 @@ bool ge_mp_clear_areas(PPCRegister& r1, PPCRegister& r31) {
 void ge_mp_clear_areas_at(PPCRegister& r5) {
   if (Large()) r5.u64 = kClearAreas;
 }
+
+// ================================================= the character page (37) ===
+// "Somebody has this character" (r3). The game reads a flag a player for it, in
+// an array for four; here they only leave out the player whose card it is.
+extern "C" REX_FUNC(sub_820EF228) {
+  if (!Large()) return __imp__sub_820EF228(ctx, base);
+  const uint32_t character = ctx.r3.u32, players = std::min(LD32(base, 0x82F6107Cu), kMaxPlayers);
+  bool taken = false;
+  {
+    ge::coop::GuestFrame frame(ctx);
+    ctx.r3.u64 = LD32(base, 0x82F610CCu);  // the card's player
+    sub_82159128(ctx, base);
+    const uint32_t me = ctx.r3.u32;
+    for (uint32_t i = 0; i < players; ++i)
+      taken |= i != me && LD32(base, kCharacters + 4 * i) == character && LD32(base, kWishedCharacters + 4 * i) == character;
+    sub_8209EA70(ctx, base);  // the game's own rule for the characters after the first four
+    taken |= (ctx.r3.u32 & 0xFF) != 0 && static_cast<int32_t>(character) >= 4;
+  }
+  ctx.r3.u64 = taken ? 1 : 0;
+}
+// The flag of a player after the fourth would land in other data (r9 = 4 x player).
+bool ge_mp_card_flag(PPCRegister& r9) { return r9.u32 >= 16; }
+// The page waits until the host has confirmed the choice: the end of its search
+// for the player with it (r11 = 4 x the next player); true goes on searching.
+bool ge_mp_card_search(PPCRegister& r11) { return r11.u32 < 4 * (Large() ? kMaxPlayers : 4u); }

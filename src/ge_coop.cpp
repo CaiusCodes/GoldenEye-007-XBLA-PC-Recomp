@@ -454,7 +454,7 @@ extern "C" REX_FUNC(sub_820C21D8) {
   if (g_debrief.state != 1 || g_debrief.me <= 0) return;
   const uint32_t p = LD32(base, kPlayerTable + 4u * uint32_t(g_debrief.me));
   if (p == 0) return;
-  constexpr uint32_t kHeldLongest = 0x82F60F70u;
+  constexpr uint32_t kHeldLongest = ge::mp::kFavourites;
   int32_t best = -1;
   for (uint32_t at = p + 4768; at < p + 4768 + 120; at += 12) {
     const int32_t time = int32_t(LD32(base, at + 8));
