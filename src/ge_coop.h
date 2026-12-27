@@ -286,6 +286,7 @@ bool MissionItemPickup(const ShareInfo& info);  // a weapon object that is a key
 bool NetPortTaken();     // the co-op channel's port was taken; trying again
 bool NetPortGivenUp();   // host: and given up on, the mission has to end
 bool NetPortInUse();  // why it could not be opened
+int NetNoChannel();   // 1: no answer from the host for a while, 2: another version of the game
 bool NetNoAnswer();   // client: the host never answered
 int NetPort();
 // Host: what another PC's Bond took and carries (a prop, or below 0x10000 an item

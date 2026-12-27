@@ -803,8 +803,20 @@ void RulesFrame(PPCContext& ctx, uint8_t* base) {
     static uint32_t shown = 0;
     if (const uint32_t now = LD32(base, kLevelFrame); shown > now || now - shown > 300 || shown == 0) {
       shown = now;
-      ShowLine(ctx, base, fmt::format("No co-op connection: UDP port {} {}", NetPort(),
+      ShowLine(ctx, base, fmt::format("No co-op: UDP port {} {}", NetPort(),
                                       NetPortInUse() ? "is in use" : "cannot be opened"));
+    }
+  }
+  // The others' guards, hits and objectives never arrive then: say so rather than
+  // leave the player in a mission that looks alive but can't be finished together.
+  // (Longer lines run into the ammunition count.)
+  if (const int why = NetNoChannel(); why != 0) {
+    static uint32_t shown = 0;
+    if (const uint32_t now = LD32(base, kLevelFrame); shown > now || now - shown > 600 || shown == 0) {
+      shown = now;
+      ShowLine(ctx, base, why == 1      ? "No answer from the host: no co-op"
+                          : NetIsHost() ? "A player has another game version"
+                                        : "The host has another game version");
     }
   }
   TellLimited(base, me);

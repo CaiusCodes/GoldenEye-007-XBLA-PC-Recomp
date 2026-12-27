@@ -382,6 +382,8 @@ struct State {
   bool host = false;
   uint32_t host_ip = 0;  // host byte order
   bool acked = false;
+  std::chrono::steady_clock::time_point asked{};  // client: its first HELLO
+  bool other_version = false;  // a PC of this match speaks another version of this channel
   std::map<int, sockaddr_in> clients;  // host: player index -> address
   std::vector<uint8_t> result_packet, stats_packet;  // host: the mission's end as last sent (NetMenuTick)
   std::map<uint32_t, GuardEntry> guards;  // client: latest state per prop
@@ -723,7 +725,23 @@ void Receive(uint8_t* base) {
     }
     Header h;
     std::memcpy(&h, buf.data(), sizeof(h));
-    if (std::memcmp(h.magic, kMagic, 4) != 0 || h.version != kVersion) continue;
+    if (std::memcmp(h.magic, kMagic, 4) != 0) continue;
+    if (h.version != kVersion) {
+      // Another release of the game: neither side takes anything from the other. The
+      // host's answer to a HELLO is all that says so (the header is the same in every
+      // version so far); each side then tells its player (NetNoChannel).
+      if (g.host ? h.type == kHello : ntohl(from.sin_addr.s_addr) == g.host_ip) {
+        if (!g.other_version)
+          REXKRNL_WARN("GECOOP net: {} speaks version {}, this game {}", g.host ? "a guest" : "the host", h.version,
+                       kVersion);
+        g.other_version = true;
+        if (g.host) {
+          const Header answer = MakeHeader(base, kAck, 0);
+          SendTo(from, &answer, sizeof(answer));
+        }
+      }
+      continue;
+    }
     if (h.stage != LD32(base, kStageNum)) continue;  // another stage (still loading, or old packets)
     // A client takes only the host's packets; the host takes a client's only
     // after its HELLO, and only about its own player.
@@ -2617,6 +2635,14 @@ bool NetPortInUse() {
 // Client: the host never answered on the channel (it could not open its own, or
 // a firewall is in between).
 bool NetNoAnswer() { return NetIsClient() && !g.acked; }
+// 0: nothing to say; 1: the host has not answered for 12 s (a slower PC takes a
+// few seconds longer to load the level); 2: another version of the game.
+int NetNoChannel() {
+  if (!g_net || g.sock == kNoSocket || !g.role_known) return 0;
+  if (g.other_version && (g.host || !g.acked)) return 2;
+  if (!NetNoAnswer() || g.asked == std::chrono::steady_clock::time_point{}) return 0;
+  return std::chrono::steady_clock::now() - g.asked >= std::chrono::seconds(12) ? 1 : 0;
+}
 int NetPort() { return REXCVAR_GET(ge_coop_net_port); }
 
 // This PC's Bond in Streets' tank (move mode 0x82F1F8D4 = 1, the tank under
@@ -2889,6 +2915,7 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
     to.sin_addr.s_addr = htonl(g.host_ip);
     const Header h = MakeHeader(base, kHello, uint16_t(LocalPlayerIndex(base)));
     SendTo(to, &h, sizeof(h));
+    if (g.asked == std::chrono::steady_clock::time_point{}) g.asked = std::chrono::steady_clock::now();
   }
   // The host sends to each PC of the match first (four bytes the guest ignores)
   // until it has joined: a firewall that has no rule for this port lets in the
