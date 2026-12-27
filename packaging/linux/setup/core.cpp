@@ -353,8 +353,37 @@ bool CopyOne(const fs::path& from, const fs::path& to, const std::atomic<bool>* 
   out.close();
   ok = ok && !in.bad() && out;
   std::error_code ec;
-  if (!ok) fs::remove(to, ec);
-  return ok;
+  if (!ok) {
+    fs::remove(to, ec);
+    return false;
+  }
+  // The copy keeps its date: saves are compared by when they were last written.
+  const auto modified = fs::last_write_time(from, ec);
+  if (!ec) fs::last_write_time(to, modified, ec);
+  return true;
+}
+
+// When the newest save in a saves folder was written (min(): it holds none).
+// The game keeps saves below a folder named after the 16-digit profile id.
+fs::file_time_type NewestSave(const fs::path& userdata) {
+  fs::file_time_type newest = fs::file_time_type::min();
+  std::error_code ec;
+  for (fs::directory_iterator top(userdata, kSkipDenied, ec), end; !ec && top != end; top.increment(ec)) {
+    const std::string name = top->path().filename().string();
+    std::error_code type_ec;
+    if (name.size() != 16 || name.find_first_not_of("0123456789ABCDEFabcdef") != std::string::npos ||
+        !top->is_directory(type_ec))
+      continue;
+    std::error_code walk_ec;
+    for (fs::recursive_directory_iterator it(top->path(), kSkipDenied, walk_ec), stop; !walk_ec && it != stop;
+         it.increment(walk_ec)) {
+      std::error_code item_ec;
+      if (!it->is_regular_file(item_ec)) continue;
+      const auto time = it->last_write_time(item_ec);
+      if (!item_ec) newest = std::max(newest, time);
+    }
+  }
+  return newest;
 }
 
 // A previous install's saves and settings, copied into the saves folder only
@@ -370,6 +399,11 @@ std::string MigrateUserData(const Paths& p, const fs::path& from) {
   }
   int copied = 0;
   const fs::path saves = UserDataIn(from);  // that install's chosen saves folder, if it had one
+  std::string warning;
+  if (!have_saves && !DirExists(saves) && saves != from / "userdata") {
+    warning = "Your saves are in " + saves.string() + ", which can't be found right now, so they were not carried over.";
+    Log(warning);
+  }
   if (!have_saves && DirExists(saves)) {
     for (fs::recursive_directory_iterator it(saves, kSkipDenied, ec), end; !ec && it != end; it.increment(ec)) {
       const fs::path relative = it->path().lexically_relative(saves);
@@ -383,7 +417,12 @@ std::string MigrateUserData(const Paths& p, const fs::path& from) {
         fs::create_directories(target, item_ec);
       } else if (it->is_regular_file(item_ec) && !FileExists(target)) {
         fs::create_directories(target.parent_path(), item_ec);
-        if (CopyOne(it->path(), target, nullptr, nullptr)) ++copied;
+        if (CopyOne(it->path(), target, nullptr, nullptr)) {
+          ++copied;
+        } else {
+          warning = "Not all of your saves could be carried over from " + saves.string() + " (see setup.log).";
+          Log("Could not carry over " + it->path().string());
+        }
       }
     }
   }
@@ -398,6 +437,7 @@ std::string MigrateUserData(const Paths& p, const fs::path& from) {
   }
   Log("Carried over from " + from.string() + ": " + std::to_string(copied) + " save files" +
       (settings ? " and ge.toml" : ""));
+  if (!warning.empty()) return warning;
   if (copied == 0 && !settings) return "";
   if (copied > 0 && settings) return "Your saves and settings were carried over from your previous install.";
   return copied > 0 ? "Your saves were carried over from your previous install."
@@ -426,6 +466,13 @@ fs::path UserDataIn(const fs::path& resources) {
 }  // namespace
 
 // ================================================================ paths ==
+bool UserDataMissing(const Paths& p) { return p.userdata != p.resources / "userdata" && !DirExists(p.userdata); }
+
+std::string UserDataMissingText(const Paths& p) {
+  return "GoldenEye 007 can't find your saves and settings folder:\n\n" + p.userdata.string() +
+         "\n\nConnect the drive it is on. To keep saves in this folder instead, delete resources/userdata-location.txt.";
+}
+
 Paths MakePaths() {
   Paths p;
   std::error_code ec;
@@ -677,6 +724,9 @@ std::vector<Source> DetectSources(const Paths& p) {
 fs::path FindPreviousInstall(const Paths& p) {
   const fs::path parent = p.root.parent_path();
   if (parent.empty() || parent == p.root) return {};
+  // The one the player used last: with the newest save, not the first found.
+  fs::path best;
+  fs::file_time_type best_time = fs::file_time_type::min();
   std::error_code ec;
   int checked = 0;
   for (fs::directory_iterator it(parent, kSkipDenied, ec), end; !ec && it != end && checked < 200;
@@ -691,9 +741,14 @@ fs::path FindPreviousInstall(const Paths& p) {
       continue;
     fs::path game_dir;
     uint64_t bytes = 0;
-    if (CheckPreviousInstall(folder, &game_dir, &bytes)) return game_dir;
+    if (!CheckPreviousInstall(folder, &game_dir, &bytes)) continue;
+    const fs::file_time_type time = NewestSave(UserDataIn(game_dir));
+    if (best.empty() || time > best_time) {
+      best = game_dir;
+      best_time = time;
+    }
   }
-  return {};
+  return best;
 }
 
 // =============================================================== import ==
@@ -893,8 +948,11 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
   fs::remove_all(p.previous, ec);
 
   // 7. Saves and settings.
-  fs::create_directories(p.userdata, ec);
-  if (!saves_from.empty()) result.migrated = MigrateUserData(p, saves_from);
+  // Never into a chosen folder that is not there (its drive not connected).
+  if (!UserDataMissing(p)) {
+    fs::create_directories(p.userdata, ec);
+    if (!saves_from.empty()) result.migrated = MigrateUserData(p, saves_from);
+  }
   EnsureSettings(p);
 
   step(100, "READY FOR DUTY", "");
@@ -923,8 +981,13 @@ bool ReadConfig(const Paths& p, const std::string& key, std::string* value) {
 }
 
 bool WriteConfig(const Paths& p, const std::string& key, const std::string& value) {
+  if (UserDataMissing(p)) return false;
   std::string text;
-  ReadAll(p.config, &text);
+  // A ge.toml that can't be read just now keeps its settings: never replace it with one line.
+  if (!ReadAll(p.config, &text) && FileExists(p.config)) {
+    Log("ge.toml could not be read, so " + key + " was not changed.");
+    return false;
+  }
   std::vector<std::string> lines = SplitLines(text);
   bool found = false;
   for (std::string& line : lines) {
@@ -944,6 +1007,10 @@ bool WriteConfig(const Paths& p, const std::string& key, const std::string& valu
 }
 
 void EnsureSettings(const Paths& p) {
+  if (UserDataMissing(p)) {
+    Log("The saves folder is missing: " + p.userdata.string());
+    return;
+  }
   std::error_code ec;
   fs::create_directories(p.userdata, ec);
   if (!FileExists(p.config)) {

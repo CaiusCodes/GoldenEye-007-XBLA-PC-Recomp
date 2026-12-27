@@ -728,22 +728,38 @@ void SetupWindow::OnDone(ImportResult* result) {
     heading_ = installed_ ? L"GoldenEye 007 is installed in this folder" : L"Select your Xbox 360 GoldenEye 007 package";
     hint_ = L"Drop the package (the 30BA9271... file) or its folder onto this window, or browse for it.";
   }
+  const std::wstring warning = result->ok ? result->warning : L"";
   delete result;
   cancel_ = false;
   Invalidate();
-  if (close_after_import_) DestroyWindow(hwnd_);
+  if (close_after_import_) {
+    DestroyWindow(hwnd_);
+    return;
+  }
+  if (!warning.empty()) MessageBoxW(hwnd_, warning.c_str(), L"GoldenEye 007", MB_OK | MB_ICONWARNING);
 }
 
 void SetupWindow::Play() {
   // A new saves folder first, so the extras (fullscreen and 100% are settings and saves) go there.
   if (_wcsicmp(want_saves_.wstring().c_str(), was_saves_.wstring().c_str()) != 0) {
     std::wstring message;
-    if (!SetUserDataLocation(p_, want_saves_, &message)) {
-      MessageBoxW(hwnd_, message.c_str(), L"GoldenEye 007", MB_OK | MB_ICONWARNING);
+    const AskSaves ask = [this](const std::wstring& question, bool yes_is_newer) {
+      const int answer = MessageBoxW(hwnd_, question.c_str(), L"GoldenEye 007",
+                                     MB_YESNOCANCEL | MB_ICONQUESTION | (yes_is_newer ? MB_DEFBUTTON1 : MB_DEFBUTTON2));
+      return answer == IDYES ? 1 : answer == IDNO ? 0 : -1;
+    };
+    if (!SetUserDataLocation(p_, want_saves_, ask, &message)) {
+      if (!message.empty()) MessageBoxW(hwnd_, message.c_str(), L"GoldenEye 007", MB_OK | MB_ICONWARNING);
       return;
     }
     was_saves_ = want_saves_;
     MessageBoxW(hwnd_, message.c_str(), L"GoldenEye 007", MB_OK | MB_ICONINFORMATION);
+  }
+  // Still the chosen folder, but it is not there: never play with empty saves in its place.
+  if (UserDataMissing(p_)) {
+    Log(L"The saves folder is missing: " + p_.userdata.wstring());
+    MessageBoxW(hwnd_, UserDataMissingText(p_).c_str(), L"GoldenEye 007", MB_OK | MB_ICONWARNING);
+    return;
   }
   const std::wstring note = ApplyExtras(p_, want_, was_, options_.shortcut_folder, [this](const fs::path& link) {
     const std::wstring text = L"There is already a GoldenEye 007 shortcut on your desktop that opens a different copy:\n\n" +

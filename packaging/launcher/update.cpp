@@ -16,8 +16,10 @@
 // target becomes <name>.update-old and the new file takes its name. Any error
 // in the second step renames everything back. The old files are deleted
 // afterwards; one still in use (this launcher's own exe) is deleted at the next
-// start, where an update cut off half-way is also put back
-// (RecoverInterruptedUpdate). Adapted from the Perfect Dark XBLA PC port.
+// start, where an update cut off half-way is also put back: while both
+// *.update-new and *.update-old files are there, the second step had not
+// finished, so every old file goes back (RecoverInterruptedUpdate). This
+// launcher is replaced last. Adapted from the Perfect Dark XBLA PC port.
 #include <algorithm>
 namespace Gdiplus {
 using std::max;
@@ -55,6 +57,7 @@ namespace {
 
 const wchar_t kNewSuffix[] = L".update-new";
 const wchar_t kOldSuffix[] = L".update-old";
+const wchar_t kAsideSuffix[] = L".update-aside";
 const wchar_t kGameExe[] = L"GoldenEye 007.exe";
 
 // ---------------------------------------------------------------- ZIP --
@@ -211,9 +214,23 @@ std::vector<fs::path> ProgramFiles(const fs::path& release) {
   return files;
 }
 
+// The old file back over the new one. One in use (a running exe can be renamed,
+// not replaced) is moved aside first; that copy goes at the next start.
+bool PutBack(const fs::path& old, const fs::path& target) {
+  if (MoveFileExW(old.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+  const fs::path aside = WithSuffix(target, kAsideSuffix);
+  if (!MoveFileExW(target.c_str(), aside.c_str(), MOVEFILE_REPLACE_EXISTING)) return false;
+  if (MoveFileExW(old.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+  MoveFileExW(aside.c_str(), target.c_str(), 0);
+  return false;
+}
+
 bool Install(const Paths& p, const fs::path& release, std::wstring* error) {
-  const std::vector<fs::path> files = ProgramFiles(release);
+  std::vector<fs::path> files = ProgramFiles(release);
   if (files.empty()) return *error = L"the release is empty", false;
+  // The launcher last: until everything else is in place, the one that starts
+  // next is this version's, which puts a cut-off update back.
+  std::stable_partition(files.begin(), files.end(), [](const fs::path& f) { return f.has_parent_path() || !Is(f, kGameExe); });
   // 1. Every new file beside its target.
   std::vector<fs::path> staged;
   auto unstage = [&] {
@@ -229,6 +246,14 @@ bool Install(const Paths& p, const fs::path& release, std::wstring* error) {
       return *error = L"could not write " + rel.wstring() + L" (is the folder read-only?); nothing was changed", false;
     }
     staged.push_back(fresh);
+    // On the disk before anything is renamed, so a power cut can't leave an empty file in its place.
+    HANDLE file = CreateFileW(fresh.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    const bool flushed = file != INVALID_HANDLE_VALUE && FlushFileBuffers(file);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (!flushed) {
+      unstage();
+      return *error = L"could not write " + rel.wstring() + L" (is the disk full?); nothing was changed", false;
+    }
   }
   // 2. Swap them in; undo everything on a failure.
   struct Done { fs::path target; bool had_old; };
@@ -238,19 +263,25 @@ bool Install(const Paths& p, const fs::path& release, std::wstring* error) {
     const bool had_old = GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES;
     bool ok = !had_old || MoveFileExW(target.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
     DWORD why = ok ? 0 : GetLastError();
-    if (ok && !MoveFileExW(fresh.c_str(), target.c_str(), 0)) {
+    if (ok && !MoveFileExW(fresh.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
       why = GetLastError();
-      if (had_old) MoveFileExW(old.c_str(), target.c_str(), 0);
+      if (had_old) PutBack(old, target);
       ok = false;
     }
     if (!ok) {
+      bool undone = true;
       for (auto it = done.rbegin(); it != done.rend(); ++it) {
-        DeleteFileW(it->target.c_str());
-        if (it->had_old) MoveFileExW(WithSuffix(it->target, kOldSuffix).c_str(), it->target.c_str(), 0);
+        if (it->had_old)
+          undone = PutBack(WithSuffix(it->target, kOldSuffix), it->target) && undone;
+        else
+          DeleteFileW(it->target.c_str());
       }
+      Log(L"Update: could not replace " + rel.wstring() + L" (error " + std::to_wstring(why) + L"); " +
+          (undone ? L"everything was put back." : L"the next start puts the rest back."));
+      // What could not be put back is finished at the next start, which knows
+      // by the *.update-new files left that this update did not go through.
+      if (!undone) return *error = L"could not replace " + rel.wstring() + L"; start GoldenEye 007 again to put the old version back", false;
       unstage();
-      Log(L"Update: could not replace " + rel.wstring() + L" (error " + std::to_wstring(why) +
-          L"); everything was put back.");
       return *error = L"could not replace " + rel.wstring() + L" (is a file in use?); nothing was changed", false;
     }
     done.push_back({target, had_old});
@@ -275,7 +306,7 @@ void RecoverInterruptedUpdate(const Paths& p) {
   std::vector<fs::path> leftovers;
   auto take = [&](const fs::path& path) {
     const std::wstring name = path.wstring();
-    if (EndsWith(name, kOldSuffix) || EndsWith(name, kNewSuffix)) leftovers.push_back(path);
+    if (EndsWith(name, kOldSuffix) || EndsWith(name, kNewSuffix) || EndsWith(name, kAsideSuffix)) leftovers.push_back(path);
   };
   for (fs::directory_iterator it(p.root, ec), end; it != end; it.increment(ec)) {
     if (ec) break;
@@ -291,12 +322,39 @@ void RecoverInterruptedUpdate(const Paths& p) {
   const bool work_left = GetFileAttributesW(work.c_str()) != INVALID_FILE_ATTRIBUTES;
   if (leftovers.empty() && !work_left) return;
   LogTo(p.logs);
+  // Every new file is written before the first swap, and each swap uses one up:
+  // both kinds left means the update stopped between two swaps, and the files
+  // here are of two versions. All the old ones go back then, first; the new ones
+  // are deleted only once that worked, so a second interruption changes nothing.
+  bool any_new = false, any_old = false;
+  for (const fs::path& f : leftovers) {
+    any_new = any_new || EndsWith(f.wstring(), kNewSuffix);
+    any_old = any_old || EndsWith(f.wstring(), kOldSuffix);
+  }
+  if (any_new && any_old) {
+    // Its files can't be put back while the game runs; the next start does it.
+    if (GameRunning(p)) return;
+    int put_back = 0, stuck = 0;
+    for (const fs::path& f : leftovers) {
+      const std::wstring name = f.wstring();
+      if (!EndsWith(name, kOldSuffix)) continue;
+      if (PutBack(f, name.substr(0, name.size() - wcslen(kOldSuffix)))) {
+        ++put_back;
+      } else {
+        ++stuck;
+        Log(L"Update: could not put back " + f.filename().wstring() + L" (error " + std::to_wstring(GetLastError()) + L")");
+      }
+    }
+    Log(L"Update: an update was cut off; put back " + std::to_wstring(put_back) + L" files of the version before.");
+    if (stuck) return;
+  }
   for (const fs::path& f : leftovers) {
     const std::wstring name = f.wstring();
-    if (EndsWith(name, kNewSuffix)) {
+    if (EndsWith(name, kNewSuffix) || EndsWith(name, kAsideSuffix)) {
       if (DeleteFileW(f.c_str())) Log(L"Update: removed the unused " + f.filename().wstring());
       continue;
     }
+    if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) continue;  // put back above
     const fs::path base = name.substr(0, name.size() - wcslen(kOldSuffix));
     if (GetFileAttributesW(base.c_str()) == INVALID_FILE_ATTRIBUTES) {
       if (MoveFileExW(f.c_str(), base.c_str(), 0)) Log(L"Update: put back " + base.filename().wstring() + L" (an update was cut off).");

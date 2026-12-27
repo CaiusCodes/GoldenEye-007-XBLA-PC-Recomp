@@ -56,9 +56,9 @@ bool IsInstalled(const Paths& p, std::wstring* missing);
 // Puts back resources\assets from .assets-previous if an import was cut off
 // in the middle of swapping the folders. Safe to call any time.
 void RecoverInterruptedSwap(const Paths& p);
-// Puts back program files from an update cut off half-way (*.update-old with
-// no file in its place), and clears what an update left behind (*.update-new,
-// the old launcher exe, resources\.update). update.cpp; safe to call any time.
+// Puts back every program file from an update cut off half-way (*.update-old
+// beside unused *.update-new files), and clears what an update left behind (the
+// old launcher exe, resources\.update). update.cpp; safe to call any time.
 void RecoverInterruptedUpdate(const Paths& p);
 // True while the game from this folder is running (its exe cannot be opened
 // for writing then).
@@ -94,7 +94,9 @@ std::vector<Source> SourcesIn(const fs::path& chosen, std::wstring* why);
 // and the other folders beside the launcher (a few levels deep), and previous
 // releases' Game folders here or in sibling folders. Never wider than that.
 std::vector<Source> DetectSources(const Paths& p);
-// A previous release's Game folder found beside this one, for carrying saves over.
+// The previous releases' Game (or resources) folders found beside this one.
+std::vector<fs::path> PreviousInstalls(const Paths& p);
+// The one of those played last (its newest save), for carrying saves over.
 fs::path FindPreviousInstall(const Paths& p);
 
 // --------------------------------------------------------------- import --
@@ -105,6 +107,7 @@ struct ImportResult {
   bool bad_source = false; // it failed because of the chosen copy (wrong build, damaged)
   std::wstring message;    // why it failed
   std::wstring migrated;   // what was carried over from a previous install
+  std::wstring warning;    // saves that could not be carried over, or a missing saves folder
 };
 // Validates the source against the build this port was compiled from, then
 // imports the game data into resources\assets through a staging folder. The
@@ -120,12 +123,23 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
 // touch either. The saves folder named by a resources folder (its pointer
 // file, else its userdata folder); used for previous installs too.
 fs::path UserDataIn(const fs::path& resources);
+// True when the player's chosen folder is not there (a drive not connected):
+// nothing may be written then, or the game would start with no saves in it.
+bool UserDataMissing(const Paths& p);
+std::wstring UserDataMissingText(const Paths& p);
+// Asked when both folders hold different saves. yes_is_newer: the saves in use
+// now are the newer ones. 1: keep the current saves, 0: use the ones already in
+// the new folder, -1: change nothing.
+using AskSaves = std::function<int(const std::wstring& question, bool yes_is_newer)>;
 // Moves to `folder` (empty: back to resources\userdata): checks it can be
-// written and is not inside the program or game data folders, copies the
-// current saves and settings there (never over files already there; the old
-// copy is left as it was), then writes or removes the pointer file and updates
-// p. *message gets a sentence for the player either way.
-bool SetUserDataLocation(Paths& p, const fs::path& folder, std::wstring* message);
+// written and is not inside the program, game data or current saves folders,
+// copies the current saves and settings there, then writes or removes the
+// pointer file and updates p. The old copy is left as it was; files replaced in
+// the new folder go to a "saves-backup <date>" folder there. When both folders
+// hold different saves `ask` decides (nullptr: the newest saves win). A file
+// that can't be copied leaves everything as it was. *message gets a sentence
+// for the player either way (empty when the player cancelled).
+bool SetUserDataLocation(Paths& p, const fs::path& folder, const AskSaves& ask, std::wstring* message);
 
 // ------------------------------------------------------------- settings --
 // ge.toml holds one "key = value" per line. Set replaces the key's line or

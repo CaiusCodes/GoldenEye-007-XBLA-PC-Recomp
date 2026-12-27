@@ -45,6 +45,9 @@ constexpr int kSearchDepth = 6;
 constexpr int kSearchEntryLimit = 20000;
 constexpr int kHeaderCheckLimit = 400;
 
+// Saves replaced when the saves folder is changed go to <folder>\saves-backup <date>.
+const wchar_t* const kBackupPrefix = L"saves-backup ";
+
 fs::path g_log_dir;
 
 bool FileExists(const fs::path& path) {
@@ -288,6 +291,12 @@ uint64_t FolderBytes(const fs::path& folder) {
   return total;
 }
 
+std::wstring UnreachableText(const fs::path& install, const fs::path& saves) {
+  return L"Your previous install in " + install.wstring() + L" keeps its saves in\n\n" + saves.wstring() +
+         L"\n\nwhich can't be found right now, so they were not carried over. Connect the drive it is on, then choose that "
+         L"folder for your saves in setup.";
+}
+
 // ------------------------------------------------------------------ copy --
 // Copies one file in 1 MB pieces so a cancel is noticed quickly.
 bool CopyOne(const fs::path& from, const fs::path& to, const std::atomic<bool>* cancel,
@@ -302,22 +311,75 @@ bool CopyOne(const fs::path& from, const fs::path& to, const std::atomic<bool>* 
   }
   std::vector<uint8_t> buffer(1 << 20);
   bool ok = true;
-  DWORD got = 0;
-  while (ok && ReadFile(in, buffer.data(), static_cast<DWORD>(buffer.size()), &got, nullptr) && got > 0) {
-    DWORD written = 0;
+  while (ok) {
+    DWORD got = 0, written = 0;
+    if (!ReadFile(in, buffer.data(), static_cast<DWORD>(buffer.size()), &got, nullptr)) {
+      ok = false;  // a read error is not the end of the file
+      break;
+    }
+    if (got == 0) break;
     ok = WriteFile(out, buffer.data(), got, &written, nullptr) && written == got;
     if (progress) progress(got);
     if (cancel && cancel->load()) ok = false;
   }
+  // The copy keeps its date: saves are compared by when they were last written.
+  FILETIME modified = {};
+  if (ok && GetFileTime(in, nullptr, nullptr, &modified)) SetFileTime(out, nullptr, nullptr, &modified);
   CloseHandle(in);
   CloseHandle(out);
   if (!ok) DeleteFileW(to.c_str());
   return ok;
 }
 
+bool AllHex(const std::wstring& name) {
+  return !name.empty() && std::all_of(name.begin(), name.end(), [](wchar_t c) { return c < 128 && isxdigit(c); });
+}
+
+// When the newest save in a saves folder was written (0: it holds none). The
+// game keeps saves below a folder named after the player's 16-digit profile id,
+// so other files in a folder the player shares with something else don't count.
+uint64_t NewestSave(const fs::path& userdata) {
+  uint64_t newest = 0;
+  std::error_code ec;
+  for (fs::directory_iterator top(userdata, fs::directory_options::skip_permission_denied, ec), end; !ec && top != end;
+       top.increment(ec)) {
+    const std::wstring name = top->path().filename().wstring();
+    std::error_code type_ec;
+    if (name.size() != 16 || !AllHex(name) || !top->is_directory(type_ec)) continue;
+    std::error_code walk_ec;
+    for (fs::recursive_directory_iterator it(top->path(), fs::directory_options::skip_permission_denied, walk_ec), stop;
+         !walk_ec && it != stop; it.increment(walk_ec)) {
+      WIN32_FILE_ATTRIBUTE_DATA data = {};
+      if (!GetFileAttributesExW(it->path().c_str(), GetFileExInfoStandard, &data) ||
+          (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        continue;
+      newest = std::max(newest, (uint64_t(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime);
+    }
+  }
+  return newest;
+}
+
+// "12 October 2026, 21:05" in the player's own format and time zone.
+std::wstring DateText(uint64_t file_time) {
+  const FILETIME utc = {DWORD(file_time), DWORD(file_time >> 32)};
+  SYSTEMTIME system = {}, local = {};
+  if (!FileTimeToSystemTime(&utc, &system) || !SystemTimeToTzSpecificLocalTime(nullptr, &system, &local)) return L"?";
+  wchar_t date[80] = {}, time[80] = {};
+  GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_LONGDATE, &local, nullptr, date, 80, nullptr);
+  GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &local, nullptr, time, 80);
+  return std::wstring(date) + L", " + time;
+}
+
+bool SameContent(const fs::path& a, const fs::path& b) {
+  if (FileSize(a) != FileSize(b)) return false;
+  const std::string hash = HashFile(a);
+  return !hash.empty() && hash == HashFile(b);
+}
+
 // A previous install's saves and settings, copied into resources\userdata
 // only when this folder has none yet (cache folders are left behind).
-std::wstring MigrateUserData(const Paths& p, const fs::path& from) {
+// *warning says what could not be carried over.
+std::wstring MigrateUserData(const Paths& p, const fs::path& from, std::wstring* warning) {
   std::error_code ec;
   fs::create_directories(p.userdata, ec);
   bool have_saves = false;
@@ -328,6 +390,8 @@ std::wstring MigrateUserData(const Paths& p, const fs::path& from) {
   }
   int copied = 0;
   const fs::path saves = UserDataIn(from);  // that install's chosen saves folder, if it had one
+  int failed = 0;
+  if (!have_saves && !DirExists(saves) && !SameFile(saves, from / L"userdata")) *warning = UnreachableText(from, saves);
   if (!have_saves && DirExists(saves)) {
     for (fs::recursive_directory_iterator it(saves, fs::directory_options::skip_permission_denied, ec), end;
          !ec && it != end; it.increment(ec)) {
@@ -342,9 +406,17 @@ std::wstring MigrateUserData(const Paths& p, const fs::path& from) {
         fs::create_directories(target, item_ec);
       } else if (it->is_regular_file(item_ec) && !FileExists(target)) {
         fs::create_directories(target.parent_path(), item_ec);
-        if (CopyOne(it->path(), target, nullptr, nullptr)) ++copied;
+        if (CopyOne(it->path(), target, nullptr, nullptr)) {
+          ++copied;
+        } else {
+          ++failed;
+          Log(L"Could not carry over " + it->path().wstring());
+        }
       }
     }
+    if (ec || failed)
+      *warning = L"Not all of your saves could be carried over from " + saves.wstring() +
+                 L". They are still there, unchanged. Details: resources\\runtime\\logs\\setup.log";
   }
   bool settings = false;
   if (!FileExists(p.config)) {
@@ -402,13 +474,23 @@ fs::path UserDataIn(const fs::path& resources) {
   return custom.empty() ? resources / L"userdata" : custom;
 }
 
-bool SetUserDataLocation(Paths& p, const fs::path& folder, std::wstring* message) {
+bool UserDataMissing(const Paths& p) { return p.custom_userdata && !DirExists(p.userdata); }
+
+std::wstring UserDataMissingText(const Paths& p) {
+  return L"GoldenEye 007 can't find your saves and settings folder:\n\n" + p.userdata.wstring() +
+         L"\n\nConnect the drive it is on, or choose another folder for your saves.";
+}
+
+bool SetUserDataLocation(Paths& p, const fs::path& folder, const AskSaves& ask, std::wstring* message) {
   const fs::path target = folder.empty() ? p.resources / L"userdata" : fs::path(folder).make_preferred();
   if (!folder.empty()) {
     if (!target.is_absolute()) return *message = L"Choose a full folder path for your saves.", false;
     if (IsInside(target, p.runtime) || IsInside(target, p.assets) || IsInside(p.resources, target) ||
         IsInside(target, p.staging) || IsInside(target, p.previous) || IsInside(target, p.resources / L".update"))
       return *message = L"That folder holds the game itself. Choose a folder of its own for your saves.", false;
+    if (IsInside(target, p.userdata) && !SameFile(target, p.userdata))
+      return *message = L"That folder is inside your current saves folder. Choose one outside " + p.userdata.wstring() + L".",
+             false;
   }
   std::error_code ec;
   fs::create_directories(target, ec);
@@ -420,25 +502,137 @@ bool SetUserDataLocation(Paths& p, const fs::path& folder, std::wstring* message
   CloseHandle(file);
   DeleteFileW(probe.c_str());
 
-  // Copy what is there now (not the caches, which rebuild themselves).
+  // What is there now (not the caches, which rebuild themselves, nor earlier backups).
+  struct Item {
+    fs::path from, to;
+    fs::path fresh;       // the finished copy, beside `to` until everything is copied
+    fs::path backup;      // where the file already at `to` went
+    bool placed = false;
+  };
+  std::vector<Item> items;
   int copied = 0;
-  if (!SameFile(target, p.userdata) && DirExists(p.userdata)) {
-    for (fs::recursive_directory_iterator it(p.userdata, fs::directory_options::skip_permission_denied, ec), end;
-         !ec && it != end; it.increment(ec)) {
+  bool kept_there = false;
+  fs::path backup_folder;
+  const bool old_reachable = DirExists(p.userdata);
+  if (!SameFile(target, p.userdata) && old_reachable) {
+    auto unreadable = [&]() {
+      Log(L"Saves folder: could not read all of " + p.userdata.wstring());
+      *message = L"Your saves in " + p.userdata.wstring() + L" could not all be read, so nothing was changed. " +
+                 L"They are still in use there.";
+      return false;
+    };
+    ec.clear();
+    for (fs::recursive_directory_iterator it(p.userdata, ec), end; it != end; it.increment(ec)) {
+      if (ec) break;
       const fs::path relative = it->path().lexically_relative(p.userdata);
-      if (!relative.empty() && (_wcsicmp(relative.begin()->c_str(), L"cache") == 0 ||
-                                _wcsicmp(relative.begin()->c_str(), L"native_shaders") == 0)) {
+      const std::wstring top = relative.empty() ? L"" : relative.begin()->wstring();
+      if (_wcsicmp(top.c_str(), L"cache") == 0 || _wcsicmp(top.c_str(), L"native_shaders") == 0 ||
+          top.rfind(kBackupPrefix, 0) == 0) {
         if (it->is_directory()) it.disable_recursion_pending();
         continue;
       }
-      const fs::path to = target / relative;
       std::error_code item_ec;
-      if (it->is_directory(item_ec)) {
-        fs::create_directories(to, item_ec);
-      } else if (it->is_regular_file(item_ec) && !FileExists(to)) {
-        fs::create_directories(to.parent_path(), item_ec);
-        if (CopyOne(it->path(), to, nullptr, nullptr)) ++copied;
+      if (it->is_regular_file(item_ec)) items.push_back({it->path(), target / relative});
+    }
+    if (ec) return unreadable();
+
+    // Both folders hold saves, and not the same ones: which are used from now on?
+    const uint64_t saves_now = NewestSave(p.userdata), saves_there = NewestSave(target);
+    bool use_there = false;
+    if (saves_there) {
+      if (!saves_now) {
+        use_there = true;  // a new copy pointed at the player's existing saves
+      } else {
+        bool differ = false;
+        for (const Item& item : items) {
+          const std::wstring top = item.to.lexically_relative(target).begin()->wstring();
+          if (top.size() == 16 && AllHex(top) && !(FileExists(item.to) && SameContent(item.from, item.to))) differ = true;
+        }
+        if (differ) {
+          use_there = saves_there > saves_now;
+          if (ask) {
+            const std::wstring question =
+                L"Both folders hold saves:\n\nIn use now (" + DateText(saves_now) + L"):\n" + p.userdata.wstring() +
+                L"\n\nAlready in the new folder (" + DateText(saves_there) + L"):\n" + target.wstring() +
+                L"\n\nKeep the saves you use now?\n\nYes: they are copied over, and the ones already there are kept in a "
+                L"backup folder beside them.\nNo: the ones already in the new folder are used instead.\n"
+                L"Cancel: nothing is changed.";
+            const int answer = ask(question, !use_there);
+            if (answer < 0) return *message = L"", false;
+            use_there = answer == 0;
+          }
+          Log(L"Saves folder: both hold saves (now " + DateText(saves_now) + L", there " + DateText(saves_there) +
+              L"); using " + (use_there ? L"the ones there" : L"the current ones"));
+        }
       }
+    }
+    kept_there = use_there;
+    if (use_there) {
+      // Their saves and settings as they are; only what is missing there is added.
+      std::vector<Item> missing;
+      for (const Item& item : items) {
+        const std::wstring top = item.to.lexically_relative(target).begin()->wstring();
+        const bool save = top.size() == 16 && AllHex(top);
+        if (!save && !FileExists(item.to)) missing.push_back(item);
+      }
+      items = missing;
+    } else {
+      items.erase(std::remove_if(items.begin(), items.end(),
+                                 [](const Item& i) { return FileExists(i.to) && SameContent(i.from, i.to); }),
+                  items.end());
+    }
+
+    // Every file is copied in full before anything in the new folder changes,
+    // so a file that can't be read or written leaves both folders as they were.
+    auto undo = [&]() {
+      for (auto it = items.rbegin(); it != items.rend(); ++it) {
+        if (it->placed) DeleteFileW(it->to.c_str());
+        if (!it->backup.empty()) MoveFileExW(it->backup.c_str(), it->to.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (!it->fresh.empty()) DeleteFileW(it->fresh.c_str());
+      }
+      if (!backup_folder.empty()) {
+        std::error_code remove_ec;
+        std::vector<fs::path> dirs{backup_folder};
+        for (fs::recursive_directory_iterator it(backup_folder, remove_ec), end; !remove_ec && it != end; it.increment(remove_ec))
+          if (it->is_directory(remove_ec)) dirs.push_back(it->path());
+        for (auto d = dirs.rbegin(); d != dirs.rend(); ++d) RemoveDirectoryW(d->c_str());  // empty ones only
+      }
+    };
+    auto failed = [&](const fs::path& file) {
+      const DWORD error = GetLastError();
+      undo();
+      Log(L"Saves folder: could not copy " + file.wstring() + L" (error " + std::to_wstring(error) + L"); nothing was changed");
+      *message = L"This file could not be copied, so your saves folder was not changed:\n\n" + file.wstring() +
+                 L"\n\nYour saves are still used from " + p.userdata.wstring() + L". Close anything using them and try again.";
+      return false;
+    };
+    for (Item& item : items) {
+      std::error_code item_ec;
+      fs::create_directories(item.to.parent_path(), item_ec);
+      const fs::path fresh = item.to.wstring() + L".ge-new";
+      if (!CopyOne(item.from, fresh, nullptr, nullptr)) return failed(item.from);
+      item.fresh = fresh;
+    }
+    for (Item& item : items) {
+      if (FileExists(item.to)) {
+        if (backup_folder.empty()) {
+          SYSTEMTIME now;
+          GetLocalTime(&now);
+          wchar_t stamp[64];
+          swprintf(stamp, 64, L"%ls%04d-%02d-%02d %02d%02d%02d", kBackupPrefix, now.wYear, now.wMonth, now.wDay, now.wHour,
+                   now.wMinute, now.wSecond);
+          backup_folder = target / stamp;
+        }
+        const fs::path backup = backup_folder / item.to.lexically_relative(target);
+        std::error_code item_ec;
+        fs::create_directories(backup.parent_path(), item_ec);
+        if (!MoveFileExW(item.to.c_str(), backup.c_str(), 0)) return failed(item.to);
+        item.backup = backup;
+      }
+      if (!MoveFileExW(item.fresh.c_str(), item.to.c_str(), MOVEFILE_WRITE_THROUGH)) return failed(item.to);
+      item.fresh.clear();
+      item.placed = true;
+      ++copied;
     }
   }
   if (folder.empty()) {
@@ -459,9 +653,23 @@ bool SetUserDataLocation(Paths& p, const fs::path& folder, std::wstring* message
   p.config = p.userdata / L"ge.toml";
   Log(L"Saves and settings folder: " + target.wstring() + L" (" + std::to_wstring(copied) + L" files copied from " +
       from.wstring() + L")");
-  *message = copied ? L"Your saves and settings were copied to " + target.wstring() + L". The old copy in " +
-                          from.wstring() + L" was left as it was."
-                    : L"Saves and settings will be kept in " + target.wstring() + L".";
+  if (kept_there) {
+    *message = L"The saves already in " + target.wstring() + L" are used from now on. The ones in " + from.wstring() +
+               L" were left as they were.";
+  } else if (copied) {
+    *message = L"Your saves and settings were copied to " + target.wstring() + L". The old copy in " + from.wstring() +
+               L" was left as it was.";
+  } else {
+    *message = L"Saves and settings will be kept in " + target.wstring() + L".";
+  }
+  if (!backup_folder.empty())
+    *message += L"\n\nWhat was in the new folder before is kept in:\n" + backup_folder.wstring();
+  if (!old_reachable && !SameFile(target, from)) {
+    Log(L"The old saves folder can't be found: " + from.wstring());
+    *message += L"\n\nYour earlier saves are in " + from.wstring() +
+                L", which can't be found right now, so they were not copied. Connect the drive it is on and choose that "
+                L"folder in setup to use them again.";
+  }
   return true;
 }
 
@@ -729,15 +937,21 @@ std::vector<Source> DetectSources(const Paths& p) {
   return found;
 }
 
-fs::path FindPreviousInstall(const Paths& p) {
+std::vector<fs::path> PreviousInstalls(const Paths& p) {
+  std::vector<fs::path> found;
   fs::path game_dir;
   uint64_t bytes = 0;
-  if (CheckPreviousInstall(p.root / L"Game", &game_dir, &bytes)) return game_dir;
+  auto add = [&](const fs::path& dir) {
+    for (const fs::path& have : found)
+      if (SameFile(have, dir)) return;
+    found.push_back(dir);
+  };
+  if (CheckPreviousInstall(p.root / L"Game", &game_dir, &bytes)) add(game_dir);
   const fs::path parent = p.root.parent_path();
-  if (parent.empty() || parent == p.root) return {};
+  if (parent.empty() || parent == p.root) return found;
   // This release extracted inside an old release folder (beside its Setup and Game).
   if (FileExists(parent / L"Setup GoldenEye 007.exe") && CheckPreviousInstall(parent / L"Game", &game_dir, &bytes))
-    return game_dir;
+    add(game_dir);
   std::error_code ec;
   int checked = 0;
   for (fs::directory_iterator it(parent, fs::directory_options::skip_permission_denied, ec), end;
@@ -749,10 +963,30 @@ fs::path FindPreviousInstall(const Paths& p) {
     const bool new_release = FileExists(it->path() / L"GoldenEye 007.exe");
     if (!old_release && !new_release) continue;
     for (const fs::path& dir : {it->path() / L"Game", it->path() / L"resources"}) {
-      if (FileExists(dir / L"assets" / L"default.xex") && CheckPreviousInstall(dir, &game_dir, &bytes)) return game_dir;
+      if (FileExists(dir / L"assets" / L"default.xex") && CheckPreviousInstall(dir, &game_dir, &bytes)) {
+        add(game_dir);
+        break;
+      }
     }
   }
-  return {};
+  return found;
+}
+
+// The one the player used last: with the newest save, not the first by name.
+fs::path FindPreviousInstall(const Paths& p) {
+  fs::path best;
+  uint64_t best_time = 0;
+  const std::vector<fs::path> found = PreviousInstalls(p);
+  for (const fs::path& dir : found) {
+    const uint64_t time = NewestSave(UserDataIn(dir));
+    if (found.size() > 1)
+      Log(L"Previous install: " + dir.wstring() + (time ? L", last save " + DateText(time) : std::wstring(L", no saves")));
+    if (best.empty() || time > best_time) {
+      best = dir;
+      best_time = time;
+    }
+  }
+  return best;
 }
 
 // =============================================================== import ==
@@ -958,10 +1192,26 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
   cleanup.keep = true;
   fs::remove_all(p.previous, ec);
 
-  // 7. Saves and settings.
-  fs::create_directories(p.userdata, ec);
-  if (!saves_from.empty()) result.migrated = MigrateUserData(p, saves_from);
-  EnsureSettings(p);
+  // 7. Saves and settings. Never into a chosen folder that is not there (its
+  // drive not connected): the game would start with no saves in it.
+  if (UserDataMissing(p)) {
+    result.warning = UserDataMissingText(p);
+    Log(L"The saves folder is missing: " + p.userdata.wstring());
+  } else {
+    fs::create_directories(p.userdata, ec);
+    if (!saves_from.empty()) {
+      const bool had_saves = NewestSave(p.userdata) != 0;
+      result.migrated = MigrateUserData(p, saves_from, &result.warning);
+      // Another copy may hold newer saves in a folder that can't be reached now.
+      for (const fs::path& other : had_saves || !result.warning.empty() ? std::vector<fs::path>() : PreviousInstalls(p)) {
+        const fs::path saves = UserDataIn(other);
+        if (SameFile(other, saves_from) || DirExists(saves) || SameFile(saves, other / L"userdata")) continue;
+        result.warning = UnreachableText(other, saves);
+        break;
+      }
+    }
+    EnsureSettings(p);
+  }
 
   step(100, L"READY FOR DUTY", L"");
   Log(L"Import finished.");
@@ -989,8 +1239,13 @@ bool ReadConfig(const Paths& p, const std::string& key, std::string* value) {
 }
 
 bool WriteConfig(const Paths& p, const std::string& key, const std::string& value) {
+  if (UserDataMissing(p)) return false;
   std::string text;
-  ReadAll(p.config, &text);
+  // A ge.toml that can't be read just now keeps its settings: never replace it with one line.
+  if (!ReadAll(p.config, &text) && FileExists(p.config)) {
+    Log(L"ge.toml could not be read, so " + Widen(key) + L" was not changed.");
+    return false;
+  }
   std::vector<std::string> lines = SplitLines(text);
   bool found = false;
   for (std::string& line : lines) {
@@ -1010,6 +1265,10 @@ bool WriteConfig(const Paths& p, const std::string& key, const std::string& valu
 }
 
 void EnsureSettings(const Paths& p) {
+  if (UserDataMissing(p)) {
+    Log(L"The saves folder is missing: " + p.userdata.wstring());
+    return;
+  }
   std::error_code ec;
   fs::create_directories(p.userdata, ec);
   if (!FileExists(p.config)) {

@@ -55,6 +55,10 @@ int RunUnattended(const Paths& p, const SetupOptions& options, const std::string
     for (const Source& s : found) fprintf(stderr, "  %s\n", Describe(s).c_str());
     return found.empty() ? 3 : 2;
   }
+  if (UserDataMissing(p)) {
+    fprintf(stderr, "%s\n", UserDataMissingText(p).c_str());
+    return 1;
+  }
   printf("Importing from %s\n", Describe(found[0]).c_str());
   std::atomic<bool> cancel{false};
   const fs::path saves_from = found[0].kind == SourceKind::PreviousInstall ? found[0].path : FindPreviousInstall(p);

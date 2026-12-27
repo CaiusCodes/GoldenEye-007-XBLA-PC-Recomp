@@ -821,6 +821,12 @@ void SetupWindow::OnDone(const ImportResult& result) {
 }
 
 void SetupWindow::Play() {
+  if (UserDataMissing(p_)) {
+    const std::string text = UserDataMissingText(p_);
+    Log("The saves folder is missing: " + p_.userdata.string());
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "GoldenEye 007", text.c_str(), window_);
+    return;
+  }
   const std::string note = ApplyExtras(p_, want_, was_, options_.shortcut_folder, [this](const fs::path& link) {
     const std::string text = "There is already a GoldenEye 007 entry in your application menu that starts a "
                              "different copy:\n\n" + link.string() + "\n\nReplace it with one for this folder?";

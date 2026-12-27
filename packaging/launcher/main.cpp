@@ -65,14 +65,19 @@ int RunUnattended(Paths& p, const SetupOptions& options, const std::wstring& ext
     Log(L"Unattended: " + (found.empty() ? why : std::to_wstring(found.size()) + L" candidates, pass --package"));
     return found.empty() ? 3 : 2;
   }
+  if (UserDataMissing(p) && saves_folder.empty()) {
+    Log(L"Unattended: the saves folder is missing: " + p.userdata.wstring() + L" (pass --saves-folder)");
+    return 1;
+  }
   std::atomic<bool> cancel{false};
   const fs::path saves_from = found[0].kind == SourceKind::PreviousInstall ? found[0].path : FindPreviousInstall(p);
   ImportResult result = Import(p, found[0], saves_from, cancel, nullptr);
   if (!result.ok) return 1;
+  if (!result.warning.empty()) Log(L"Unattended: " + result.warning);
   // The saves folder first, so the extras (fullscreen, 100%) are written there.
   if (!saves_folder.empty()) {
     std::wstring message;
-    const bool ok = SetUserDataLocation(p, saves_folder, &message);
+    const bool ok = SetUserDataLocation(p, saves_folder, nullptr, &message);
     Log(L"Unattended: " + message);
     if (!ok) return 1;
   }

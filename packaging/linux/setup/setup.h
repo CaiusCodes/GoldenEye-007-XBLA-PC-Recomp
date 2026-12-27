@@ -101,7 +101,8 @@ std::vector<Source> SourcesIn(const fs::path& chosen, std::string* why);
 // nothing, the places 0.9.8's script looked in (Downloads, Desktop, the home
 // folder and the folder above this one). Never wider than that.
 std::vector<Source> DetectSources(const Paths& p);
-// Another release's resources folder found beside this one, for carrying saves over.
+// Another release's resources folder found beside this one, for carrying saves
+// over: the one played last (its newest save).
 fs::path FindPreviousInstall(const Paths& p);
 
 // --------------------------------------------------------------- import --
@@ -119,6 +120,11 @@ struct ImportResult {
 // settings are copied into the saves folder where none exist yet (may be empty).
 ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_from,
                     const std::atomic<bool>& cancel, const Report& report);
+
+// True when the player's chosen saves folder (userdata-location.txt) is not
+// there: nothing may be written then, or the game would start with no saves.
+bool UserDataMissing(const Paths& p);
+std::string UserDataMissingText(const Paths& p);
 
 // ------------------------------------------------------------- settings --
 // ge.toml holds one "key = value" per line. Write replaces the key's line or

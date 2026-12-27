@@ -25,7 +25,8 @@
 # holds neither. Each new file is first written beside its target as <name>.update-new, then each
 # target becomes <name>.update-old and the new file takes its name; any error puts everything
 # back. resources/.update exists from the start of an install to its end, so a cut-off install is
-# found and undone by "recover" at the next start.
+# found and undone by "recover" at the next start: while both *.update-new and *.update-old files are
+# there, the swap had not finished, so every old file goes back. GoldenEye 007.sh is replaced last.
 import hashlib
 import json
 import os
@@ -209,6 +210,20 @@ def unpack(archive, dest):
     return files
 
 
+def flush(path):
+    """Waits until a file (or a folder's renames) is on the disk, where the system can."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def install(root):
     root = os.path.abspath(root)
     res = os.path.join(root, "resources")
@@ -278,7 +293,8 @@ def install(root):
         for need in ("GoldenEye 007.sh", "resources/runtime/GoldenEye 007"):
             if need not in files:
                 raise RuntimeError("the download is not a GoldenEye 007 release (%s is missing)" % need)
-        files = [f for f in files if program_file(f)]
+        # The start script last: until the rest is in place, the old one starts and undoes a cut-off update.
+        files = sorted((f for f in files if program_file(f)), key=lambda f: f == "GoldenEye 007.sh")
         # 3. Every new file beside its target.
         progress(90, "Installing")
         staged = []
@@ -286,8 +302,9 @@ def install(root):
             for rel in files:
                 target = os.path.join(root, rel)
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                shutil.copy2(os.path.join(release, rel), target + NEW)
                 staged.append(target + NEW)
+                shutil.copy2(os.path.join(release, rel), target + NEW)
+                flush(target + NEW)
         except OSError as e:
             for s in staged:
                 try:
@@ -311,6 +328,7 @@ def install(root):
                     raise
                 done.append((target, had_old))
         except OSError as e:
+            stuck = False
             for target, had_old in reversed(done):
                 try:
                     if had_old:
@@ -318,13 +336,19 @@ def install(root):
                     else:
                         os.remove(target)
                 except OSError:
-                    pass
+                    stuck = stuck or had_old
+            if stuck:  # resources/.update and the new files stay: the next start puts the rest back
+                print("error could not replace %s (%s); start GoldenEye 007 again to put the old version back"
+                      % (rel, e.strerror))
+                return 1
             for s in staged:
                 try:
                     os.remove(s)
                 except OSError:
                     pass
             raise RuntimeError("could not replace %s (%s); nothing was changed" % (rel, e.strerror))
+        for folder in {os.path.dirname(target) for target, _ in done}:
+            flush(folder)
         # 5. The old files go.
         for target, had_old in done:
             if had_old:
@@ -347,30 +371,40 @@ def install(root):
 
 
 def recover(root):
-    """Puts back what a cut-off install left: *.update-old without its target is restored, other
+    """Puts back what a cut-off install left. Every new file is written before the first swap and
+    each swap uses one up, so new and old files together mean it stopped between two swaps: all the
+    old ones go back then. Otherwise only an old file without its target is restored. The other
     leftovers are removed, and so is resources/.update."""
     root = os.path.abspath(root)
     work = os.path.join(root, "resources", ".update")
     if not os.path.isdir(work):
         return 0
     places = [root, os.path.join(root, "licenses"), os.path.join(root, "resources", "runtime")]
+    new, old = [], []
     for place in places:
         walk = os.walk(place) if place != root else [(root, [], os.listdir(root))]
         for folder, _, names in walk:
-            for n in names:
-                p = os.path.join(folder, n)
-                try:
-                    if n.endswith(NEW):
-                        os.remove(p)
-                    elif n.endswith(OLD):
-                        base = p[: -len(OLD)]
-                        if os.path.lexists(base):
-                            os.remove(p)
-                        else:
-                            os.replace(p, base)
-                            print("put back %s (an update was cut off)" % os.path.relpath(base, root))
-                except OSError:
-                    pass
+            new += [os.path.join(folder, n) for n in names if n.endswith(NEW)]
+            old += [os.path.join(folder, n) for n in names if n.endswith(OLD)]
+    mixed = bool(new and old)
+    stuck = False
+    for p in old:
+        base = p[: -len(OLD)]
+        try:
+            if mixed or not os.path.lexists(base):
+                os.replace(p, base)
+                print("put back %s (an update was cut off)" % os.path.relpath(base, root))
+            else:
+                os.remove(p)
+        except OSError:
+            stuck = True
+    if mixed and stuck:
+        return 0  # the new files stay, so the next start tries again
+    for p in new:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
     shutil.rmtree(work, ignore_errors=True)
     return 0
 
