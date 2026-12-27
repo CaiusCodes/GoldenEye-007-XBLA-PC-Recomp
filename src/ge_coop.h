@@ -278,6 +278,14 @@ struct ShareInfo {
   bool holds = false;    // the pickup is in the Bond's inventory as an item (a key, a mission item)
 };
 void NetShare(uint8_t* base, ShareKind kind, const ShareInfo& info);
+bool MissionItemPickup(const ShareInfo& info);  // a weapon object that is a key, a gadget or a document
+bool NetPortTaken();     // the co-op channel's port was taken; trying again
+bool NetPortGivenUp();   // host: and given up on, the mission has to end
+int NetPort();
+// Host: what another PC's Bond took and carries (a prop, or below 0x100 an item
+// number), with its player.
+std::vector<std::pair<uint32_t, int>> NetCarriedElsewhere();
+void NetCarriedMoved(uint32_t what, int from);  // host: that player has it no more
 void NetHostGiveObject(uint8_t* base, uint32_t prop, int player);  // host: a guard's script gives a Bond an object
 void ObjectGiven(PPCContext& ctx, uint8_t* base, uint32_t prop, int player);  // every PC: that happened
 // Called by ge_coop_net for each entry that comes from another PC.

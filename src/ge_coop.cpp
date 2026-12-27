@@ -345,6 +345,10 @@ static void MissionEndFrame(PPCContext& ctx, uint8_t* base) {
     return;
   }
   if (!ge::coop::NetIsHost() || g_mission_ended) return;
+  if (ge::coop::NetPortGivenUp()) {
+    EndCoopMission(ctx, base, "the co-op port could not be opened, another program has it", 4);
+    return;
+  }
   // A client's game asked for the level's end (its Bond's exit): the host's
   // objectives decide the result, as the host's own call does.
   if (const int by = ge::coop::NetLevelLeftBy(); by >= 0 || g_host_left) {
@@ -1007,12 +1011,15 @@ bool RemapEndText(uint8_t* base, uint32_t& id) {
   const int result = NetMissionResult();
   if (result == 0) return false;
   const bool title = id == 0xA016u;
-  // 1 complete, 2 failed, 3 host lost (a client's own end, NetClientHostLost).
+  // 1 complete, 2 failed, 3 host lost (a client's own end, NetClientHostLost),
+  // 4 the host's co-op port is taken by another program (NetPortGivenUp).
   const uint32_t mine = result == 3 ? 0xF0B4u + (title ? 1u : 0u)
+                        : result == 4 ? 0xF0B8u + (title ? 1u : 0u)
                                     : 0xF0B0u + (result == 1 ? 0u : 1u) + (title ? 2u : 0u);
   // The title is centred: two leading spaces keep the longer one clear of the
   // screen's "<" (it touched the M).
   const char* text = result == 3   ? (title ? "  CONNECTION LOST" : "Host left")
+                     : result == 4 ? (title ? "  NO CO-OP CONNECTION" : "Port in use")
                      : result == 1 ? (title ? "  MISSION COMPLETE" : "Mission Complete")
                                    : (title ? "MISSION FAILED" : "Mission Failed");
   if (!ge::SetGameText(base, mine, text)) return false;

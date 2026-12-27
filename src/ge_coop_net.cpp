@@ -518,6 +518,7 @@ struct State {
   uint32_t next_share_seq = 1;
   std::set<std::pair<int, uint32_t>> share_seen;  // (origin, seq)
   std::vector<ShareEntry> share_in;
+  std::set<std::pair<uint32_t, int>> items_of;  // mission item number, the player on another PC whose Bond took it
   std::map<uint32_t, int> held_by;  // prop -> the player on another PC whose Bond took it
   uint32_t shares_sent = 0, shares_applied = 0;
   // Streets' tank (TankEntry): the latest from another PC's driver, and when
@@ -537,7 +538,9 @@ void Close() {
   g = State{};
 }
 
-bool Open() {
+// any_port: a guest's channel can be on any port (the host answers to where a
+// packet came from), so a taken port does not matter there.
+bool Open(bool any_port = false) {
   // Every network of this PC, as the game's own sockets: the others may not be
   // on the one whose address it announces (Radmin VPN and a home network).
   const uint32_t ip = rex::kernel::xam::GeLanBindAddress();
@@ -545,7 +548,7 @@ bool Open() {
   if (s == kNoSocket) return false;
   sockaddr_in local{};
   local.sin_family = AF_INET;
-  local.sin_port = htons(uint16_t(REXCVAR_GET(ge_coop_net_port)));
+  local.sin_port = any_port ? 0 : htons(uint16_t(REXCVAR_GET(ge_coop_net_port)));
   local.sin_addr.s_addr = htonl(ip);
   if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
     REXKRNL_WARN("GECOOP net: cannot bind {}.{}.{}.{}:{}", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255,
@@ -566,7 +569,7 @@ bool Open() {
 #endif
   g.sock = s;
   REXKRNL_INFO("GECOOP net: channel open on {}.{}.{}.{}:{}", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255,
-               REXCVAR_GET(ge_coop_net_port));
+               any_port ? std::string("any port") : std::to_string(REXCVAR_GET(ge_coop_net_port)));
   return true;
 }
 
@@ -2009,7 +2012,10 @@ void NetHostObjectToPad(uint8_t* base, uint32_t prop, int32_t pad) {
 
 void NetHostGiveObject(uint8_t* base, uint32_t prop, int player) {
   if (!NetIsHost() || prop == 0) return;
-  if (player != LocalPlayerIndex(base)) g.held_by[prop] = player;
+  if (player != LocalPlayerIndex(base)) {
+    if (prop < 0x100u) g.items_of.insert({prop, player});
+    else g.held_by[prop] = player;
+  }
   EventEntry e{};
   e.seq = g.next_event_seq++;
   e.prop = prop;
@@ -2204,6 +2210,18 @@ void NetObjectDamaged(uint8_t* base, uint32_t obj, double damage, const uint8_t*
 
 bool NetRemoteHolds(uint32_t prop) {
   return (NetIsHost() && g.remote_held.count(prop) != 0) || NetAnyoneHolds(prop);
+}
+std::vector<std::pair<uint32_t, int>> NetCarriedElsewhere() {
+  std::vector<std::pair<uint32_t, int>> out(g.held_by.begin(), g.held_by.end());
+  for (const auto& [item, player] : g.items_of) out.push_back({item, player});
+  return out;
+}
+void NetCarriedMoved(uint32_t what, int from) {
+  if (what < 0x100u) {
+    g.items_of.erase({what, from});
+  } else if (const auto it = g.held_by.find(what); it != g.held_by.end() && it->second == from) {
+    g.held_by.erase(it);
+  }
 }
 bool NetAnyoneHolds(uint32_t prop) { return g_net && g.held_by.count(prop) != 0; }
 
@@ -2477,11 +2495,32 @@ void SendShares(uint8_t* base) {
                     g.share_out.end());
 }
 
+static int g_port_tries = 0;  // times the channel could not be opened again this mission
+static std::chrono::steady_clock::time_point g_port_next;
+
 void NetStageStart(uint8_t* base) {
   (void)base;
   Close();
-  if (g_net) Open();
+  g_port_tries = 0;
+  if (g_net && !Open()) g_port_next = std::chrono::steady_clock::now() + std::chrono::seconds(1);
 }
+
+// The channel's port was taken when the mission began (another program, or a
+// game still closing). Without the channel nothing passes between the PCs and the
+// mission could never end. Tried again every second; a guest takes any other
+// port, and a host that still has none after 15 s ends the mission.
+bool NetPortRetry() {
+  const auto now = std::chrono::steady_clock::now();
+  if (now < g_port_next) return false;
+  g_port_next = now + std::chrono::seconds(1);
+  ++g_port_tries;
+  const bool ok = Open() || (g.role_known && !g.host && Open(true));
+  if (ok) REXKRNL_INFO("GECOOP net: the channel opened at try {}", g_port_tries + 1);
+  return ok;
+}
+bool NetPortTaken() { return g_net && g.sock == kNoSocket && g_port_tries >= 1; }
+bool NetPortGivenUp() { return NetIsHost() && g.sock == kNoSocket && g_port_tries >= 15; }
+int NetPort() { return REXCVAR_GET(ge_coop_net_port); }
 
 // This PC's Bond in Streets' tank (move mode 0x82F1F8D4 = 1, the tank under
 // him 0x82F1F8DC; this PC's Bond's own after every tick, TankTickEnd): the
@@ -2577,7 +2616,6 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
     if (g.sock != kNoSocket) Close();
     return;
   }
-  if (g.sock == kNoSocket) return;
   if (!g.role_known) {
     g.host_ip = rex::kernel::xam::GeLanReachableAddress(SessionHostXnAddr(base));
     if (g.host_ip == 0) return;
@@ -2587,6 +2625,7 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
                  g.host ? "host" : "client", g.host_ip >> 24, (g.host_ip >> 16) & 255, (g.host_ip >> 8) & 255,
                  g.host_ip & 255, LD32(base, kCurrentSession));
   }
+  if (g.sock == kNoSocket && !NetPortRetry()) return;
   SendHeld();
   Receive(base);
   const uint32_t frame = LD32(base, kLevelFrame);
@@ -2722,6 +2761,8 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
     std::memcpy(info.pos, e.pos, 12);
     info.holds = e.holds != 0;
     if (info.holds && (e.kind == kSharePickup || e.kind == kShareHeld)) g.held_by[e.prop] = e.origin;
+    if (!info.holds && MissionItemPickup(info) && (e.kind == kSharePickup || e.kind == kShareHeld))
+      g.items_of.insert({uint32_t(info.weapon), int(e.origin)});
     ApplyShare(ctx, base, ShareKind(e.kind), info, e.origin);
     ++g.shares_applied;
   }

@@ -306,6 +306,9 @@ void PickupShared(PPCContext& ctx, uint8_t* base, const ge::coop::ShareInfo& inf
   const bool match_sends = walked && op == 1 && has_match_id;
   ge::coop::ShareInfo sent = info;
   sent.holds = Carries(base, LD32(base, kCurrentPlayer), 2, info.prop);
+  // The match's own message does not say who took it: the host has to know who
+  // carries a mission item (HandOverFrame).
+  if (match_sends && ge::coop::MissionItemPickup(info)) ge::coop::NetShare(base, ge::coop::kShareHeld, sent);
   if (g_rules.shared_pickups && !match_sends) ge::coop::NetShare(base, ge::coop::kSharePickup, sent);
   else if (!g_rules.shared_pickups && sent.holds) ge::coop::NetShare(base, ge::coop::kShareHeld, sent);
   static int logged = 0;
@@ -400,6 +403,10 @@ void ShowLine(PPCContext& ctx, uint8_t* base, const std::string& text) {
 }  // namespace
 
 namespace ge::coop {
+
+bool MissionItemPickup(const ShareInfo& info) {
+  return info.objtype == kObjWeapon && info.weapon >= int32_t(kFirstMissionItem) && info.weapon <= int32_t(kLastMissionItem);
+}
 
 bool CurrentPlayerLocal(uint8_t* base) { return IsLocal(base, LD32(base, kCurrentPlayer)); }
 
@@ -584,6 +591,51 @@ void ApplyShare(PPCContext& ctx, uint8_t* base, ShareKind kind, const ShareInfo&
   REXKRNL_INFO("GECOOP switch: player {} used {:08X} (object type {}); used here too", origin, found, base[obj + 3]);
 }
 
+// Is this prop on the level's list of active props? One a Bond carries is not.
+static bool InLevel(uint8_t* base, uint32_t prop) {
+  uint32_t p = LD32(base, kPropList);
+  for (int n = 0; p != 0 && n < 4000; ++n, p = LD32(base, p + 40))
+    if (p == prop) return true;
+  return false;
+}
+
+// Host: a Bond who is out of respawns, or whose PC has gone, carries mission
+// items nobody could get any more, and the mission could not be finished: a
+// Bond who is up gets them (over the message a guard's gift uses).
+static void HandOverFrame(PPCContext& ctx, uint8_t* base) {
+  static uint32_t down_since[4] = {};
+  const uint32_t now = LD32(base, kLevelFrame);
+  if (!NetIsHost() || now % 60 != 17 || NetMissionResult() != 0 || LD32(base, kCameraMode) == kClosingScene) return;
+  bool lost[4] = {}, any = false;
+  int to = -1;
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t p = Player(base, i);
+    const bool gone = p != 0 && !NetPlayerPresent(base, i) && now > 60 * 60;  // (a guest has a minute to join)
+    const bool down = p != 0 && LD32(base, p + kDead) != 0 && OutOfRespawns(i);
+    if (!down) down_since[i] = 0;
+    else if (down_since[i] == 0 || down_since[i] > now) down_since[i] = now;
+    lost[i] = gone || (down && now - down_since[i] >= 180);
+    any = any || lost[i];
+    if (to < 0 && !gone && p != 0 && Alive(base, p)) to = i;
+  }
+  if (!any || to < 0) return;
+  std::vector<std::pair<uint32_t, int>> carried = NetCarriedElsewhere();
+  const int me = LocalBond(base);
+  static uint32_t own_given = 0;  // the frame this PC's own were handed over
+  if (me >= 0 && lost[me] && down_since[me] != own_given) {
+    own_given = down_since[me];
+    for (const auto& [t, v] : Inventory(base, Player(base, me)))
+      if ((t == 2 && v != 0) || (t == 1 && v >= kFirstMissionItem && v <= kLastMissionItem)) carried.push_back({v, me});
+  }
+  for (const auto& [what, from] : carried) {
+    if (from < 0 || from > 3 || !lost[from] || from == to) continue;
+    REXKRNL_INFO("GECOOP hand-over: player {} is out of the mission and carried {:X}: player {} gets it", from, what, to);
+    NetCarriedMoved(what, from);
+    NetHostGiveObject(base, what, to);
+    ObjectGiven(ctx, base, what, to);
+  }
+}
+
 void TakeGifts(PPCContext& ctx, uint8_t* base, int me) {
   if (g_gifts.empty()) return;
   const uint32_t player = Player(base, me);
@@ -594,14 +646,35 @@ void TakeGifts(PPCContext& ctx, uint8_t* base, int me) {
   GuestFrame frame(ctx);
   ctx.r3.u64 = uint32_t(me);
   sub_820C9B40(ctx, base);  // this PC's Bond is the current player
+  bool handed_over = false;
   for (const uint32_t prop : gifts) {
-    if (LD32(base, prop + 8) == 0) continue;
+    // From a Bond who is out of the mission (HandOverFrame): an item by its
+    // number, or an object that is on no list of the level any more. Straight
+    // into the inventory, as a respawn puts back what a Bond keeps.
+    if (prop < 0x100u) {
+      if (Carries(base, player, 1, prop)) continue;
+      ctx.r3.u64 = prop;
+      sub_820C0E00(ctx, base);
+      handed_over = true;
+      continue;
+    }
+    if (LD32(base, prop + 8) == 0 || Carries(base, player, 2, prop)) continue;
+    if (LD32(base, prop + 32) == 0 && !InLevel(base, prop)) {
+      ctx.r3.u64 = prop;
+      sub_820C10B0(ctx, base);  // bondinvAddPropToInv
+      handed_over = true;
+      continue;
+    }
     ctx.r3.u64 = prop;
     ctx.r4.u64 = 0;
     PickupShared(ctx, base, DescribeProp(base, prop), false);
     ctx.r4.u64 = ctx.r3.u32;
     ctx.r3.u64 = prop;
     sub_820CF358(ctx, base);  // as the script's command does with the pickup's answer
+  }
+  if (handed_over) {
+    ShowLine(ctx, base, "You carry your teammate's mission items now");
+    REXKRNL_INFO("GECOOP hand-over: player {} carries{}", me, InventoryText(base, player));
   }
   ctx.r3.u64 = cur;
   sub_820C9B40(ctx, base);
@@ -610,6 +683,10 @@ void TakeGifts(PPCContext& ctx, uint8_t* base, int me) {
 // A guard's script gave a Bond an object (NetHostGiveObject): that Bond's PC
 // takes it, on the others it leaves the guard.
 void ObjectGiven(PPCContext& ctx, uint8_t* base, uint32_t prop, int player) {
+  if (prop >= kFirstMissionItem && prop <= kLastMissionItem) {  // an item by its number (HandOverFrame)
+    if (player == LocalBond(base)) g_gifts.push_back(prop);
+    return;
+  }
   if (prop < 0x82000000u || (base[prop] != 1 && base[prop] != 4) || LD32(base, prop + 8) == 0) {
     REXKRNL_INFO("GECOOP gift: object {:08X} for player {} is not here", prop, player);
     return;
@@ -622,6 +699,8 @@ void ObjectGiven(PPCContext& ctx, uint8_t* base, uint32_t prop, int player) {
   if (LD32(base, prop + 32) != 0) {
     ctx.r3.u64 = prop;
     sub_820DA578(ctx, base);  // off the guard who carries it
+  } else if (!g_rules.shared_pickups || !InLevel(base, prop)) {
+    return;  // another Bond carried it: out of the level here, or (Separate) still there for this one
   }
   ctx.r3.u64 = prop;
   ctx.r4.u64 = uint32_t(kTickOpDisable);
@@ -661,6 +740,14 @@ void RulesFrame(PPCContext& ctx, uint8_t* base) {
   }
   const int me = LocalBond(base);
   if (me < 0) return;
+  if (NetPortTaken()) {
+    static uint32_t shown = 0;
+    if (const uint32_t now = LD32(base, kLevelFrame); shown > now || now - shown > 300 || shown == 0) {
+      shown = now;
+      ShowLine(ctx, base, fmt::format("No co-op connection: UDP port {} is in use", NetPort()));
+    }
+  }
+  HandOverFrame(ctx, base);
   TakeGifts(ctx, base, me);
   CradleFall(ctx, base, me);
   if (const int tags = REXCVAR_GET(ge_coop_test_list_tags); tags > 0) {
