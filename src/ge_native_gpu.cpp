@@ -200,6 +200,11 @@ REXCVAR_DEFINE_INT32(gpu_native_pipeline_threads, 0, "GPU",
                      "Native renderer: worker threads that build remembered pipelines ahead (0 = automatic)");
 REXCVAR_DEFINE_BOOL(gpu_native_stage_textures, true, "GPU",
                     "Native renderer: start the texture cache afresh on each new stage (level or front end)");
+#if defined(__linux__)
+REXCVAR_DEFINE_INT32(gpu_native_old_intel, 0, "GPU",
+                     "Intel graphics from before Skylake: 0 = use the classic renderer there, 1 = try the native "
+                     "renderer anyway, 2 = test: treat any card as one of these");
+#endif
 REXCVAR_DEFINE_INT32(gpu_native_texture_slots, 4096, "GPU",
                      "Native renderer: textures kept on the GPU at once in a stage (256-4096; lower only to test "
                      "how it makes room)");

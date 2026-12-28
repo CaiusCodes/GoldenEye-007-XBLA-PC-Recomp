@@ -39,6 +39,10 @@
 REXCVAR_DECLARE(bool, gpu_native);
 REXCVAR_DECLARE(bool, gpu_native_presenter);
 REXCVAR_DECLARE(std::string, gpu_native_api);
+#if defined(__linux__)
+REXCVAR_DECLARE(int32_t, gpu_native_old_intel);
+#include "ge_gpu_detect.h"  // OldIntelGpu
+#endif
 
 namespace ge {
 void LaunchSelfDetached(const char* arg = nullptr);
@@ -247,6 +251,13 @@ class GeApp : public rex::ReXApp {
       std::error_code dxc_ec;
       if (!std::filesystem::exists(rex::filesystem::GetExecutableFolder() / "libdxcompiler.so", dxc_ec)) {
         REXLOG_WARN("libdxcompiler.so not found beside the game: using the classic renderer this run");
+        classic_this_run();
+      } else if (const int old_intel = REXCVAR_GET(gpu_native_old_intel);
+                 old_intel == 2 || (old_intel == 0 && ge::OldIntelGpu())) {
+        // The native renderer hangs on a black screen there (ge_gpu_detect.h).
+        REXLOG_WARN("Intel graphics from before Skylake ({}): the native renderer hangs on its driver, using the "
+                    "classic renderer this run (gpu_native_old_intel = 1 tries the native one)",
+                    ge::DetectGpuForScale().name);
         classic_this_run();
       }
 #else

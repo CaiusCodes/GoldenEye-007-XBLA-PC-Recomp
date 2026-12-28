@@ -82,6 +82,10 @@ PC (a few seconds; they are kept in resources/userdata/native_shaders).
 If something looks wrong, the previous (classic) renderer is one line away:
 add  gpu_native = false  to resources/userdata/ge.toml.
 
+Intel graphics from before Skylake (2015; such as HD 4000 and HD 5500) start
+with the classic renderer by themselves, as the native one hangs on a black
+screen with their driver.
+
 UPDATES
 -------
 

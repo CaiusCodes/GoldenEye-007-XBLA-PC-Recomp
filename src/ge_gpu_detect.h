@@ -26,6 +26,14 @@ struct GpuForScale {
 };
 
 GpuForScale DetectGpuForScale();
+#if defined(__linux__)
+// Intel graphics from before Skylake (2012-2015: Ivy Bridge, Haswell, Broadwell
+// and their Atom relatives) on Mesa's Vulkan driver, which has no bindless
+// textures: a shader may use 128 at most. The native renderer's table of
+// thousands makes that driver hang while it builds the first pipelines (PR #47,
+// HD 5500), so these start with the classic renderer.
+bool OldIntelGpu();
+#endif
 // Real display mode height (not affected by Windows display scaling).
 int StartupDisplayHeight(int monitor_option);
 int WindowDisplayHeight(GeDisplayWindow window);

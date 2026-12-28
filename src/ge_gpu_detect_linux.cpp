@@ -10,6 +10,7 @@
 //   its name, whether it is integrated (Steam Deck-class, laptops), the size
 //   of its own memory heaps, and its driver as the driver names itself (for
 //   example "radv Mesa 25.2.6" or "NVIDIA 580.95.05");
+// - whether it is old Intel graphics the native renderer hangs on (OldIntelGpu);
 // - NVIDIA's clocks: NVML from the driver (libnvidia-ml.so.1).
 // The Vulkan loader and NVML are opened at run time; anything that fails just
 // reports "unknown" (or false), as on Windows.
@@ -40,6 +41,14 @@ std::string PackedDriverVersion(uint32_t vendor, uint32_t v) {
   }
   return std::to_string(VK_VERSION_MAJOR(v)) + "." + std::to_string(VK_VERSION_MINOR(v)) + "." +
          std::to_string(VK_VERSION_PATCH(v));
+}
+
+bool g_old_intel = false;  // set by Detect
+
+// Mesa's driver for these chips (hasvk) reports 128 sampled images per shader
+// stage; the one for Skylake and later (anv) reports millions.
+bool IsOldIntel(uint32_t vendor, const VkPhysicalDeviceLimits& limits) {
+  return vendor == 0x8086 && limits.maxPerStageDescriptorSampledImages < 1024;
 }
 
 GpuForScale Detect() {
@@ -97,6 +106,7 @@ GpuForScale Detect() {
     out.known = props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;  // not a software renderer
     out.integrated = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     out.name = props.deviceName;
+    g_old_intel = IsOldIntel(props.vendorID, props.limits);
     VkPhysicalDeviceMemoryProperties heaps{};
     memory(device, &heaps);
     uint64_t bytes = 0;
@@ -130,6 +140,11 @@ GpuForScale Detect() {
 GpuForScale DetectGpuForScale() {
   static const GpuForScale gpu = Detect();  // once: asked again after the setup window
   return gpu;
+}
+
+bool OldIntelGpu() {
+  DetectGpuForScale();
+  return g_old_intel;
 }
 
 bool NvidiaGpuClocks(unsigned& memory_mhz, unsigned& graphics_mhz, int& pstate) {
