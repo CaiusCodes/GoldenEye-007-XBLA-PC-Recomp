@@ -245,7 +245,7 @@ void RestartAfterDeviceLoss(const char* how) {
   if (!MayRestartAfterLoss()) _exit(1);
   REXLOG_INFO("Restarting the game after the lost graphics device");
   rex::FlushLogging();
-  RestartSelf();
+  RestartSelf(nullptr);
 }
 
 // The game's own Exit Game (and the pause menu's Quit): end the process here, as the window's
