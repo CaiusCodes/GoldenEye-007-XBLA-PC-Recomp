@@ -169,6 +169,8 @@ Joining: Main menu > Multiplayer > LAN or Virtual LAN > Join Match. The
          shows up.
 In the lobby the host points the crosshair at the START tab and presses A
 (E on the keyboard) once everyone has joined.
+A match holds 4 players unless the host raises Max Players to 6 or 8 on the
+match settings page. For more than 4, every player needs 0.9.10 or later.
 
 Co-op missions (Experimental): two to four players can play the solo
 missions together, each on their own PC. The host selects

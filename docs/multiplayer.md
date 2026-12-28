@@ -13,6 +13,8 @@ Virtual LANs that work: **Radmin VPN**, **ZeroTier** and **Hamachi**. Tailscale 
 3. The host chooses **Multiplayer → LAN or Virtual LAN → Create Match**. The others choose **Join Match** (the list keeps refreshing).
 4. In the lobby, the host points the crosshair at **START** and presses A (E on the keyboard).
 
+A match holds 4 players unless the host raises **Max Players** to 6 or 8 on the match settings page. For more than 4, every player needs 0.9.10 or later. **Recommended Max** shows when the map is small for that many.
+
 ## Co-op missions (Experimental)
 
 Two to four players can play the solo missions together, each on their own PC with a full screen. It uses the same LAN or virtual LAN as a normal match, and every player needs the same version of the game.

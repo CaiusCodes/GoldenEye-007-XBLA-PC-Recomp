@@ -20,14 +20,16 @@ Free and open-source.
 
 </div>
 
-## New in 0.9.9
+## New in 0.9.10
 
-- **Co-op missions (Experimental):** play the solo missions with up to four players, each on their own screen
-- **Sound options:** Surround, Stereo or Mono, bass in stereo, and mute when you switch to another window
-- **LAN play on Linux:** Linux and Steam Deck players can join matches with each other and with Windows PCs
-- **Easier LAN matches:** the game finds the right network by itself, even with a virtual LAN such as Radmin VPN running
-- **Smoother picture:** steadier timing at 60 FPS, and objects no longer shake at higher frame rates
-- **Level fixes:** Cradle's helicopter, Jungle's plants, Aztec's shuttle, Train's purple walls, Egyptian's palm trees, and clouds that match the N64
+- **Matches for up to 8 players:** the host can raise **Max Players** from 4 to 6 or 8 for LAN and virtual LAN matches
+- **Clearer Help & Options:** Display, Graphics, Audio, Controls and Gameplay each have their own page
+- **Hold to Crouch and Faster Pause:** two new choices on the Gameplay page, both off to begin with
+- **Weapon keys:** bind your own keys for the next and previous weapon
+- **Safer saves and settings:** saves are no longer lost when a file is locked or the saves folder moves, and one typo no longer resets your settings
+- **Many fixes:** co-op missions, LAN matches, wrong textures after long play, 5.1 sound, and crashes and keyboards on Linux
+
+New in 0.9.9: co-op missions for up to four players (Experimental), sound options and LAN play on Linux.
 
 [Everything that changed](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest)
 
@@ -46,7 +48,7 @@ Free and open-source.
 
 **Multiplayer**
 - Co-op missions for two to four players (Experimental)
-- LAN matches at home, or over the internet with Radmin VPN, ZeroTier or Hamachi
+- LAN matches for up to 8 players at home, or over the internet with Radmin VPN, ZeroTier or Hamachi
 
 **And more**
 - Fixes for missions, levels, characters, weapons and sound that were unfinished in the original
