@@ -220,7 +220,6 @@ std::string GetS(const char* cvar) { return rex::cvar::GetFlagByName(cvar); }
 bool GetB(const char* cvar) { return GetS(cvar) == "true"; }
 // Frame Rate asks for more pictures than the screen refreshes: Unlimited, or a rate over the refresh
 // rate (a 144 on a 143.9 Hz screen is not: within 3%).
-bool g_vsync_off_for_rate = false;  // the Frame Rate row turned V-Sync off
 bool FrameRateAboveScreen() {
   const int v = std::atoi(GetS("ge_frame_rate").c_str());
   return v == 0 || (v > 60 && v > ge::NativeDisplayRefreshHz() * 1.03);
@@ -869,7 +868,7 @@ std::vector<Row> BuildPage(Page page) {
       // never disagree about what runs.
       if (g_renderer_active == 1)
         rows.back().action = [] {
-          g_vsync_off_for_rate = false;  // the player's own choice from here on
+          SetS("ge_vsync_off_for_rate", "false");  // the player's own choice from here on
           if (GetB("vsync") && FrameRateAboveScreen()) SetS("ge_frame_rate", "1");
         };
       // No Renderer row: the classic Xenos renderer stays a ge.toml fallback
@@ -901,10 +900,10 @@ std::vector<Row> BuildPage(Page page) {
           if (FrameRateAboveScreen()) {
             if (GetB("vsync")) {
               SetS("vsync", "false");
-              g_vsync_off_for_rate = true;
+              SetS("ge_vsync_off_for_rate", "true");
             }
-          } else if (g_vsync_off_for_rate) {
-            g_vsync_off_for_rate = false;
+          } else if (GetB("ge_vsync_off_for_rate")) {
+            SetS("ge_vsync_off_for_rate", "false");
             SetS("vsync", "true");
           }
         };
@@ -1176,6 +1175,14 @@ bool InRowBand(float cursor_y, float row_y, float spacing) {
   return cursor_y >= top && cursor_y < top + spacing;
 }
 
+// The crosshair on the folder's PREVIOUS tab, by the game's own test (Other
+// Settings, sub_820F1DA8: x and y past its two constants). Its update sets the
+// flag that lights the tab up; it is skipped for our pages, so they do it.
+constexpr uint32_t kPrevTab = 0x82F60FA8;  // the crosshair is on the PREVIOUS tab
+bool OnPreviousTab(uint8_t* base) {
+  return LDF32(base, kCursorX) > LDF32(base, 0x820060E0u) && LDF32(base, kCursorY) > LDF32(base, 0x820060DCu);
+}
+
 int RowAtCursor(uint8_t* base, int count) {
   const float y = LDF32(base, kCursorY);
   for (int i = 0; i < count; ++i) {
@@ -1392,8 +1399,13 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
   UpdateCapture();
   std::vector<Row> rows = BuildPage(g_page);
   SetRowCount(rows.size());
-  if (g_capture_cvar) return false;  // typing: the menu waits
-  g_hover = RowAtCursor(base, static_cast<int>(rows.size()));
+  if (g_capture_cvar) {  // typing: the menu waits
+    ST32(base, kPrevTab, 0);
+    return false;
+  }
+  const bool on_tab = g_slider_row < 0 && OnPreviousTab(base);  // (not while a slider is dragged past it)
+  ST32(base, kPrevTab, on_tab ? 1 : 0);
+  g_hover = on_tab ? -1 : RowAtCursor(base, static_cast<int>(rows.size()));
   if (g_hover >= 0 && rows[g_hover].off) g_hover = -1;
 
   // Sliders follow the cursor while select is held, like the game's volume bars.
@@ -1414,7 +1426,7 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
     if (g_persist) g_persist();
   }
 
-  if (ButtonPressed(ctx, base, kBackMask)) {
+  if (ButtonPressed(ctx, base, kBackMask) || (on_tab && ButtonPressed(ctx, base, kSelectMask))) {
     const Page parent = g_page == Page::PostFx                                     ? Page::Display
                         : (g_page >= Page::Bindings1 && g_page <= Page::Bindings2) ? Page::Keyboard
                                                                                    : Page::None;
@@ -1702,6 +1714,7 @@ bool ge_other_update(PPCRegister& r25) {
   const bool back = UpdatePage(*ctx, base);
   r25.u64 = keep25;
   if (back) {
+    ST32(base, kPrevTab, 0);
     // As the game's own Other Settings does on B: 0x82F61014 = 1, 0x82F61018 = 7.
     ST32(base, 0x82F61014u, 1);
     ST32(base, 0x82F61018u, 7);
@@ -1729,6 +1742,9 @@ bool ge_other_update(PPCRegister& r25) {
 //     The rows are hovered by our own cursor test (ge_other_hover keeps the
 //     game's hover off the volume bars), and ge_other_row_select maps a chosen
 //     row back to the game's row.
+// Saved, so that it still counts after a restart.
+REXCVAR_DEFINE_BOOL(ge_vsync_off_for_rate, false, "Video",
+                    "Set by the game: the Frame Rate row turned V-Sync off, and turns it on again with the rate");
 REXCVAR_DEFINE_BOOL(ge_center_dot, false, "Controls",
                     "Show a white dot at the centre of the screen when not aiming");
 namespace {
@@ -1741,7 +1757,6 @@ constexpr int kWeaponSwayRow = 8;
 constexpr int kHoldCrouchRow = 9;
 constexpr int kFastPauseRow = 10;
 constexpr int kOtherLastRow = kFastPauseRow;
-constexpr uint32_t kPrevTab = 0x82F60FA8;     // the crosshair is on the PREVIOUS tab (this page's and Gamepad Controls')
 
 // The game's row shown at a screen position (-1: one of ours).
 int OtherGameRow(int pos) {

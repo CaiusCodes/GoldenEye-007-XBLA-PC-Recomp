@@ -63,6 +63,7 @@ extern char** environ;
 #include <string>
 #include <set>
 #include <rex/filesystem.h>
+#include <rex/system.h>
 #include <unordered_map>
 #include <filesystem>
 
@@ -140,6 +141,37 @@ void SetRebindCapturing(bool v);  // below
 // drawn stretched, which is disorienting. The renderer paints the output black
 // while ge_boot_cover is true (defined in ge_native_menu.cpp, cleared below).
 namespace ge {
+// The game starts itself again after a lost graphics device. A device that is
+// lost at every start (a broken driver) would make it do so for ever: the third
+// loss in a row, each within two minutes of its start, ends it with a message.
+// The count goes to the next copy in its environment. False: the player has
+// been told and the game is to end.
+static const auto g_started_at = std::chrono::steady_clock::now();
+static bool MayRestartAfterLoss() {
+  constexpr const char* kLosses = "GE_DEVICE_LOSSES";
+  constexpr int kMostInARow = 3;
+  int losses = 1;
+  if (std::chrono::steady_clock::now() - g_started_at < std::chrono::minutes(2)) {
+    if (const char* before = std::getenv(kLosses)) losses += std::clamp(std::atoi(before), 0, kMostInARow);
+  }
+  if (losses >= kMostInARow) {
+    REXLOG_ERROR("Graphics device lost {} times in a row: not restarting again", losses);
+    rex::FlushLogging();
+    rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error,
+                              "GoldenEye 007 has to close: the graphics card stopped responding " +
+                                  std::to_string(losses) +
+                                  " times in a row.\n\nRestart the computer or update the graphics driver, then start "
+                                  "the game again. If it keeps happening, please report it with the newest file from "
+                                  "the game's logs folder.");
+    return false;
+  }
+#if defined(_WIN32)
+  _putenv_s(kLosses, std::to_string(losses).c_str());
+#else
+  setenv(kLosses, std::to_string(losses).c_str(), 1);
+#endif
+  return true;
+}
 // Relaunch this same executable as a fresh, detached process. Used by the ONLINE
 // pause-menu tab's "Save & Restart": the new instance reads the just-written
 // ge.toml (new username / server / online-enable) at boot, then the caller tears
@@ -208,7 +240,10 @@ void RestartAfterDeviceLoss(const char* how) {
   if (restarting.exchange(true)) {
     for (;;) pause();  // the other thread is restarting the game
   }
-  REXLOG_ERROR("Graphics device lost ({}): restarting the game", how);
+  REXLOG_ERROR("Graphics device lost ({})", how);
+  rex::FlushLogging();
+  if (!MayRestartAfterLoss()) _exit(1);
+  REXLOG_INFO("Restarting the game after the lost graphics device");
   rex::FlushLogging();
   RestartSelf();
 }
@@ -321,9 +356,11 @@ void restart_after_device_loss(const char* how) {
   if (restarting.exchange(true)) {
     Sleep(INFINITE);  // the other thread is restarting the game
   }
-  REXLOG_ERROR("Graphics device lost ({}): restarting the game", how);
+  REXLOG_ERROR("Graphics device lost ({})", how);
   rex::FlushLogging();
   NativeReportDeviceLost();
+  if (!MayRestartAfterLoss()) TerminateProcess(GetCurrentProcess(), 1);
+  REXLOG_INFO("Restarting the game after the lost graphics device");
   RestartSelf();
 }
 }  // namespace

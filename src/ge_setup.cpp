@@ -237,7 +237,10 @@ void GeSetupDialog::DrawGraphics(float /*width*/) {
   }
   ImGui::EndDisabled();
   bool vsync = GetB("vsync");
-  if (ImGui::Checkbox("V-Sync", &vsync)) SetB("vsync", vsync);
+  if (ImGui::Checkbox("V-Sync", &vsync)) {
+    SetB("vsync", vsync);
+    SetB("ge_vsync_off_for_rate", false);  // the player's own choice (ge_native_menu.cpp)
+  }
   bool fps = GetB("ge_show_fps");
   if (ImGui::Checkbox("Show FPS", &fps)) SetB("ge_show_fps", fps);
 

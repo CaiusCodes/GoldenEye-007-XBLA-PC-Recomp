@@ -14,9 +14,6 @@ audio_stereo_bass = false
 audio_mute_unfocused = false
 # Full game, not the Xbox LIVE Arcade trial.
 license_mask = 1
-# Online play needs a GoldenEye Recomp server; set it up in Help & Options >
-# LAN Play.
-ge_online_enable = false
 # For bug reports (see the README): set to true, play, then send the newest
 # ge_NNN.log from resources\runtime\logs. Detailed timing for slowdowns:
 performance_diagnostics = false

@@ -183,7 +183,8 @@ REXCVAR_DEFINE_DOUBLE(gpu_native_long_frame_ms, 25.0, "GPU",
 REXCVAR_DEFINE_BOOL(gpu_native_rdc_capture, false, "GPU",
                     "Test: capture the next frame with RenderDoc when it is attached");
 REXCVAR_DEFINE_DOUBLE(gpu_native_lod_bias, 0.5, "GPU",
-                      "Native renderer: added to every texture's mip LOD bias (0.5 = classic's sharpness; 0 = sharper)");
+                      "Native renderer: added to every texture's mip LOD bias (0.5 = classic's sharpness; 0 = sharper)")
+    .range(-4.0, 4.0);
 REXCVAR_DEFINE_STRING(gpu_native_fxaa, "none", "GPU",
                       "Native renderer: FXAA on top of the MSAA, as the classic renderer's swap_post_effect: none, "
                       "fxaa or fxaa_extreme (the Graphics page's FXAA row)");
@@ -4068,7 +4069,8 @@ uint32_t sampler_slot(uint32_t dev, uint32_t sampler, uint32_t tex) {
     sd.anisotropyEnabled = true;
     sd.maxAnisotropy = 1u << (aniso - 1);
   }
-  sd.mipLODBias = float(bias) / 32.0f + float(REXCVAR_GET(gpu_native_lod_bias));
+  // Direct3D 12 allows -16 to 15.99; past that the graphics device is lost.
+  sd.mipLODBias = std::clamp(float(bias) / 32.0f + float(REXCVAR_GET(gpu_native_lod_bias)), -15.99f, 15.99f);
   sd.minLOD = float(mip_min);
   sd.maxLOD = mip == 2 ? float(mip_min) : float(mip_max);  // base map: no mips
   sd.addressU = addr(clamp_x);
