@@ -1722,9 +1722,9 @@ bool ge_other_update(PPCRegister& r25) {
 //     them move up into their place, at the game's own row spacing: Centre Dot
 //     (ge_center_dot, a white dot at the centre of the screen when not aiming),
 //     the game's rows 2-5 (some under shorter names), Camera Bob (ge_view_bob,
-//     ge_hooks.cpp), Weapon Sway (ge_gun_sway, ge_hooks.cpp) and Hold to Crouch
-//     (ge_hold_crouch, ge_hooks.cpp), each one setting for mouse or keyboard and
-//     controller. The game's row 6 (Screen Letterbox) is on Display, and
+//     ge_hooks.cpp), Weapon Sway (ge_gun_sway, ge_hooks.cpp), Hold to Crouch
+//     (ge_hold_crouch) and Faster Pause (ge_fast_pause, both ge_hooks.cpp),
+//     each one setting for mouse or keyboard and controller. The game's row 6 (Screen Letterbox) is on Display, and
 //     its row 7 (Screen Ratio, set from the window shape) is gone.
 //     The rows are hovered by our own cursor test (ge_other_hover keeps the
 //     game's hover off the volume bars), and ge_other_row_select maps a chosen
@@ -1739,7 +1739,8 @@ constexpr int kCenterDotRow = 2;              // screen positions of our rows
 constexpr int kCameraBobRow = 7;
 constexpr int kWeaponSwayRow = 8;
 constexpr int kHoldCrouchRow = 9;
-constexpr int kOtherLastRow = kHoldCrouchRow;
+constexpr int kFastPauseRow = 10;
+constexpr int kOtherLastRow = kFastPauseRow;
 constexpr uint32_t kPrevTab = 0x82F60FA8;     // the crosshair is on the PREVIOUS tab (this page's and Gamepad Controls')
 
 // The game's row shown at a screen position (-1: one of ours).
@@ -1753,7 +1754,7 @@ float OtherRowY(uint8_t* base, int pos) {
   const float step = LDF32(base, kOtherPos + 12);
   return y0 + step * static_cast<float>(pos - 2);
 }
-// The row of ours under the crosshair (2..9), or -1 (off the rows, or on the
+// The row of ours under the crosshair (2..10), or -1 (off the rows, or on the
 // PREVIOUS tab).
 int OtherHoverRow(uint8_t* base) {
   if (LD32(base, kPrevTab) != 0) return -1;
@@ -1858,6 +1859,7 @@ void ge_other_rows_draw() {
     SetCustomText(base, kTxtFirstDynamic + 124, "Camera Bob:");
     SetCustomText(base, kTxtFirstDynamic + 125, "Weapon Sway:");
     SetCustomText(base, kTxtHoldCrouch, "Hold to Crouch:");
+    SetCustomText(base, kTxtFirstDynamic + 131, "Faster Pause:");
     const int hover_now = OtherHoverRow(base);
     for (int pos = 2; pos <= kOtherLastRow; ++pos) {
       const float y = OtherRowY(base, pos);
@@ -1875,6 +1877,9 @@ void ge_other_rows_draw() {
       } else if (pos == kHoldCrouchRow) {
         label_id = kTxtHoldCrouch;
         value_id = OnOffText(base, GetB("ge_hold_crouch"));
+      } else if (pos == kFastPauseRow) {
+        label_id = kTxtFirstDynamic + 131;
+        value_id = OnOffText(base, GetB("ge_fast_pause"));
       } else {
         const uint32_t entry = kOtherText + static_cast<uint32_t>(row) * 16u;
         const uint32_t value = std::min<uint32_t>(OtherRowValue(*ctx, base, row), 2u);
@@ -1927,8 +1932,9 @@ void ge_other_hover() {
 }
 
 // A row was chosen (r11 = the hovered row): on Other Settings the row is the
-// one under the crosshair. Centre Dot, Camera Bob, Weapon Sway and Hold to
-// Crouch toggle here; the game's rows are passed on as their own row numbers.
+// one under the crosshair. Centre Dot, Camera Bob, Weapon Sway, Hold to
+// Crouch and Faster Pause toggle here; the game's rows are passed on as their
+// own row numbers.
 void ge_other_row_select(PPCRegister& r11) {
   if (g_other_mode == OtherMode::Audio) {
     if (r11.s32 == 0 || r11.s32 == 1) return;  // the volume bars: the game's
@@ -1961,7 +1967,8 @@ void ge_other_row_select(PPCRegister& r11) {
     const char* cvar = pos == kCenterDotRow    ? "ge_center_dot"
                        : pos == kCameraBobRow  ? "ge_view_bob"
                        : pos == kWeaponSwayRow ? "ge_gun_sway"
-                                               : "ge_hold_crouch";
+                       : pos == kHoldCrouchRow ? "ge_hold_crouch"
+                                               : "ge_fast_pause";
     SetS(cvar, GetB(cvar) ? "false" : "true");
     const PPCContext saved = *ctx;
     {

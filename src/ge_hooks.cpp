@@ -6516,6 +6516,20 @@ void ge_hold_crouch_input(PPCRegister& r15, PPCRegister& r20, PPCRegister& r21, 
   r15.u64 = crouch || stand ? 1u : 0u;
 }
 
+// Faster Pause (issue #37). Raising the watch takes about 1.7 s the first time
+// and 1.2 s at the game's fastest, and the level runs on until it is up. All of
+// that movement, and lowering it again, goes by one speed factor; with the
+// setting on it reads as kFastPauseSpeed wherever the game uses it. The game's own
+// factor in memory is left alone, so switching the setting off changes nothing.
+// Matches and online co-op pause with their own menu, not the watch.
+REXCVAR_DEFINE_BOOL(ge_fast_pause, false, "Gameplay",
+                    "Raise and lower the pause watch faster (off = the game's own speed)");
+
+void ge_fast_pause_speed(PPCRegister& f0) {
+  constexpr double kFastPauseSpeed = 4.0;
+  if (REXCVAR_GET(ge_fast_pause) && f0.f64 < kFastPauseSpeed) f0.f64 = kFastPauseSpeed;
+}
+
 // Dead guards (sub_82123C20, called each frame for a guard in the dead state):
 // the game starts the fade at once (fade timer +44 goes from -1 to 0, then up to
 // 90 = gone), so bodies vanished after about a second and a half. They now lie

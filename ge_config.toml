@@ -974,6 +974,39 @@ address = 0x820BA454
 name = "ge_hold_crouch_input"
 registers = ["r15", "r20", "r21", "r28"]
 after_instruction = false
+# Faster Pause (issue #37): the speed factor of Bond's watch arm (0x82424198,
+# 1.0, 1.1 times faster each time up to 1.7), where the game has just read it to
+# move the arm, the view and the watch (ge_fast_pause_speed in ge_hooks.cpp).
+[[midasm_hook]]
+address = 0x820B169C
+name = "ge_fast_pause_speed"
+registers = ["f0"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B1290
+name = "ge_fast_pause_speed"
+registers = ["f0"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B1320
+name = "ge_fast_pause_speed"
+registers = ["f0"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B18B8
+name = "ge_fast_pause_speed"
+registers = ["f0"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B1900
+name = "ge_fast_pause_speed"
+registers = ["f0"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820B183C
+name = "ge_fast_pause_speed"
+registers = ["f0"]
+after_instruction = true
 # Weapon Sway off (issue #26): not aiming and not locked on by Auto-Aim, the
 # point the aim point and gun drift toward (f1/f2, from the turn speed) is put
 # back to the centre before `bl 0x820a47d8` (ge_gun_sway_target in ge_hooks.cpp).
