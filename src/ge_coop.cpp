@@ -2435,6 +2435,24 @@ void CountTick(uint8_t* base, uint32_t prop, bool chr) {
 }
 }  // namespace
 
+// Client: the muzzle flash of a guard's guns off (sub_820DCE70: r3 the gun's
+// prop, r4 on). The gunfire turns it on with every shot, and the guard's own
+// action turns it off again, which only runs on the host: here it stayed lit
+// after a guard's last shot, for seconds (j saw it on Xenia, 2026-12-29). Run
+// before each tick, so it is lit for the frames the host's guard fired in.
+static void GuardFlashOff(PPCContext& ctx, uint8_t* base, uint32_t prop) {
+  const uint32_t chr = base[prop] == 3 ? LD32(base, prop + 8) : 0;
+  if (chr == 0) return;
+  for (uint32_t hand = 0; hand < 2; ++hand) {
+    const uint32_t gun = LD32(base, chr + 352 + 4 * hand);
+    if (gun == 0 || LD32(base, gun + 8) == 0) continue;
+    ge::coop::GuestFrame frame(ctx);
+    ctx.r3.u64 = gun;
+    ctx.r4.u64 = 0;
+    sub_820DCE70(ctx, base);
+  }
+}
+
 // Guards (chrTick, sub_8211E840) are ticked inside propsTick, which the level
 // frame runs once per player. With several Bonds that ticks every guard (AI
 // script via sub_8212FFE8 -> sub_82131968, animation, movement) once per Bond.
@@ -2468,6 +2486,7 @@ extern "C" REX_FUNC(sub_8211E840) {
       return;
     }
   }
+  if (ge::coop::g_net && ge::coop::NetIsClient()) GuardFlashOff(ctx, base, ctx.r3.u32);
   if (ge::coop::g_net && ge::coop::NetApplyGuard(ctx, base, ctx.r3.u32)) {
     // Client: the guard now has the host's pose and animation frame for this
     // frame. Tick it with the game clock at 0 (ClockTimer 0x82F1E710 and its
