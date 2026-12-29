@@ -20,14 +20,16 @@ Free and open-source.
 
 </div>
 
-## New in 0.9.10
+## New in 0.9.11
 
-- **Matches for up to 8 players:** the host can raise **Max Players** from 4 to 6 or 8 for LAN and virtual LAN matches
-- **Clearer Help & Options:** Display, Graphics, Audio, Controls and Gameplay each have their own page
-- **Hold to Crouch and Faster Pause:** two new choices on the Gameplay page, both off to begin with
-- **Weapon keys:** choose your own keys for the next and previous weapon
-- **Safer saves and settings:** saves are no longer lost when a file is locked or the saves folder moves, and one typo no longer resets your settings
-- **Many fixes:** co-op missions, LAN matches, wrong textures after long play, 5.1 sound, and crashes and keyboards on Linux
+- **Online co-op without the huge lag:** the host sends about 95% less data, which suits slower connections such as Radmin VPN
+- **Guards' guns** no longer look like they fire without stopping on the other players' screens
+- **LAN without a router:** PCs joined by a cable or a switch can join each other
+- **Co-op is easier to find:** choose **Co-op Campaign (Experimental)** under **Scenario** when you create a match
+
+Everyone in a match needs the same version, so update every PC.
+
+New in 0.9.10: matches for up to 8 players, a clearer Help & Options, Hold to Crouch, Faster Pause, weapon keys and safer saves.
 
 New in 0.9.9: co-op missions for up to four players (Experimental), sound options and LAN play on Linux.
 

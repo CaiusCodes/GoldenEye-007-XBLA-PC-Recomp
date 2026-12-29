@@ -29,7 +29,7 @@ Any other scenario turns co-op off again. Co-op is new, and so far it has mostly
 - The game uses UDP ports 1000 and 1001 (31000 and 31001 on Linux), and 41007 for co-op missions, so any other firewall or antivirus software must allow them too.
 - **Help & Options → LAN Play** shows **This PC's Address**. On Automatic, the game picks a Radmin VPN or Hamachi network itself. For other virtual LANs, or if it shows the wrong network, set **LAN Address** to your virtual LAN. The game restarts when you leave the page.
 - Playing on a home network while Radmin VPN or Hamachi is connected? When every PC has 0.9.9 or later, the players find an address that works by themselves. If a match still can't be joined, disconnect the virtual LAN, or set **LAN Address** to the home network on that PC.
-- PCs joined by a cable or a switch with no router work too, when every PC has a version newer than 0.9.10. Windows gives them addresses that start with 169.254, which older versions skip: they show 127.0.0.1 as **This PC's Address** and can't join each other.
+- PCs joined by a cable or a switch with no router work too, when every PC has 0.9.11 or later. Windows gives them addresses that start with 169.254, which older versions skip: they show 127.0.0.1 as **This PC's Address** and can't join each other.
 
 ## Reporting a LAN problem
 
