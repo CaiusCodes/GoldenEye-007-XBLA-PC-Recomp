@@ -819,6 +819,14 @@ void RulesFrame(PPCContext& ctx, uint8_t* base) {
                                         : "The host has another game version");
     }
   }
+  // Guards stand still or jump then; say that it is the network.
+  if (const int slow = NetSlow(); slow >= 0) {
+    static uint32_t shown = 0;
+    if (const uint32_t now = LD32(base, kLevelFrame); shown > now || now - shown > 900 || shown == 0) {
+      shown = now;
+      ShowLine(ctx, base, NetIsHost() ? "A player's connection is too slow" : "Slow connection to the host");
+    }
+  }
   TellLimited(base, me);
   HandOverFrame(ctx, base);
   TakeGifts(ctx, base, me);

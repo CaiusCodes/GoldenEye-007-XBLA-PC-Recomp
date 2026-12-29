@@ -33,7 +33,7 @@ struct GuestFrame {
 // Tests only (ge_coop_impair.cpp): a bad network made on this PC. False: drop
 // the packet; else hold it delay_ms first. ImpairFrame starts outages and
 // sends the System Link packets that are due.
-bool ImpairPacket(double& delay_ms);
+bool ImpairPacket(double& delay_ms, size_t size);
 bool ImpairOn();
 void ImpairFrame(PPCContext& ctx, uint8_t* base);
 
@@ -286,6 +286,7 @@ bool MissionItemPickup(const ShareInfo& info);  // a weapon object that is a key
 bool NetPortTaken();     // the co-op channel's port was taken; trying again
 bool NetPortGivenUp();   // host: and given up on, the mission has to end
 bool NetPortInUse();  // why it could not be opened
+int NetSlow();        // the player whose connection cannot keep up (client: 0, its own to the host), -1 none
 int NetNoChannel();   // 1: no answer from the host for a while, 2: another version of the game
 bool NetNoAnswer();   // client: the host never answered
 int NetPort();

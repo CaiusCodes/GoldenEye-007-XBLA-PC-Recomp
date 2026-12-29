@@ -51,6 +51,7 @@ set(GE_SOURCES
     src/ge_setup.cpp
     src/ge_coop.cpp
     src/ge_coop_net.cpp
+    src/ge_coop_pack.cpp
     src/ge_coop_impair.cpp
     src/ge_coop_rules.cpp
     src/ge_coop_spectate.cpp

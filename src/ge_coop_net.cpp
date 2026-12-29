@@ -7,7 +7,7 @@
 // there are none. Each PC in a co-op mission therefore loads the same guards
 // (same prop records, same places) and, left alone, runs its own AI for them,
 // so they drift apart as soon as anyone is seen or shoots. Here the host sends
-// its guards' state every frame over a small UDP channel of our own, beside
+// its guards' state 30 times a second over a small UDP channel of our own, beside
 // the game's, and the other PCs (clients) stop thinking for their guards and
 // place them where the host has them.
 //
@@ -22,6 +22,16 @@
 // sends it GUARDS packets. Works wherever the game's own System Link traffic
 // works (LAN, virtual LAN such as Radmin VPN, two copies on one PC).
 //
+// Updates: each one (kGuards) holds every guard and vehicle, written as what
+// changed since the last update that client said it has (kGot), and squeezed
+// (ge_coop_pack.cpp). Dam's 36 guards take about 0.1 Mbit/s that way. Until
+// v0.9.10 every guard went out whole every frame, 6.6 Mbit/s to each client:
+// more than many connections can send, so packets waited in the upload for
+// seconds, the game's own among them, and the match broke (2026-12-28, over
+// Radmin VPN). A client shows the guards a moment late and fills in the
+// frames between two updates (PlayFrame, NetApplyGuard). The host sends less
+// often to a client whose answers take longer than they did (LinkAnswer).
+//
 // Shots: when a client's Bond hits a guard, the client does not apply the
 // damage itself (the game's damage function sub_82128FA8 is stopped there);
 // it sends the hit (3 times, numbered) and the host applies it with the
@@ -32,6 +42,7 @@
 
 #include "ge_mp_players.h"
 #include "ge_coop.h"
+#include "ge_coop_pack.h"
 #include "ge_init.h"  // PPCContext + generated function decls
 
 #include <algorithm>
@@ -42,7 +53,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <map>
+#include <memory>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -152,11 +166,11 @@ constexpr uint32_t kInventory = 4744;             // player: inventory list (ent
 constexpr uint32_t kKeyAnalyzer = 4376;           // player: key analyzer used (COPY_ITEM objectives)
 
 constexpr char kMagic[4] = {'G', 'E', 'C', 'O'};
-constexpr uint8_t kVersion = 16;
+constexpr uint8_t kVersion = 17;
 enum : uint8_t { kHello = 1, kAck = 2, kGuards = 3, kHits = 4, kRemoved = 5, kBondDamage = 6, kObjState = 7, kObjReport = 8,
                  kObjHits = 9, kObjDestroyed = 10, kEvents = 11, kVehicles = 12, kResult = 13, kShare = 14,
                  kStats = 15, kIntro = 16, kTank = 17, kView = 18, kStuck = 19,
-                 kGuns = 20 };
+                 kGuns = 20, kGot = 21 };
 constexpr uint32_t kSceneCameraMode = 0x82F1F920;  // 7 in a closing scene
 constexpr uint32_t kGoldenEyeKey = 61;
 constexpr uint32_t kThrowingKnife = 3;
@@ -170,7 +184,13 @@ struct Header {
   uint16_t count;  // GUARDS/HITS/REMOVED: entries that follow; HELLO: the sender's player index
   uint32_t frame;  // sender's level frame
   uint32_t stage;
+  // The sender's number for this run of the mission (random), and the
+  // receiver's as the sender last heard it (SendTo). A late packet from the
+  // run before, of the same mission, has another one: its numbers start at 1
+  // too, so it would pass for a new one.
+  uint16_t run, echo;
 };
+constexpr int kOldHeader = 16;  // up to `stage`: all of it until version 16
 // One guard: its prop record (the same address on every PC) and its state as
 // raw guest bytes (big-endian, copied as they are). What a client needs to
 // draw the guard where the host has it, in the same pose:
@@ -186,7 +206,7 @@ struct Header {
 // - chr record: action (+7: dying, dead...), fade (+0x0C: a dead body fading
 //   out), damage taken and the most it can take (+0xFC, +0x100), what it aims
 //   at (+0x4C flags, +0x50 target);
-// - gunfire: the hands it fired this frame (hidden bits 0x08 right, 0x04 left,
+// - gunfire: the hands it fired (volley; hidden bits 0x08 right, 0x04 left,
 //   which sub_8212E1C8 turns into shots), each hand's shot counter before it
 //   fired (+4, +5: a gun shoots every few calls) and the Bond it shot at.
 // - which guard it is: the stage's own (spawn 0, the same prop on every PC) or
@@ -226,8 +246,14 @@ struct GuardEntry {
   // guards by it. Without it "chr does not exist" was true at once on a client:
   // Egyptian's script there saw the third Baron Samedi as dead 2 s after he
   // appeared and completed the objective (2026-12-23, found by reading).
-  uint16_t number, spare;
+  uint16_t number;
+  // The frames it fired in since the last update, 2 bits each from its first
+  // shot on (1 right hand, 2 left; 0 a frame between two shots). A gun fires a
+  // bullet only every few of them, by its counter (+4, +5: here as they were
+  // before the first), so a client goes through them one by one.
+  uint16_t volley;
 };
+constexpr int kVolley = 8;
 constexpr uint16_t kNoNumber = 0xFFFF;
 // A guard in a script's animation (action 3): chr+0x2C and +0x3C say whether it
 // moves the guard. Without them a client moved one that stays: Trevelyan,
@@ -235,7 +261,6 @@ constexpr uint16_t kNoNumber = 0xFFFF;
 constexpr uint8_t kScriptAnim = 3;
 constexpr uint32_t kAnimMoves = 1, kAnimStays = 2;
 constexpr size_t kMaxGuns = 64;  // drone guns in one packet (GunAim)
-constexpr size_t kGuardsPerPacket = 4;  // 4 x 356 bytes + header: one datagram of 1440 bytes
 static_assert(sizeof(GuardEntry) == 356);
 // A client's hit on a guard: sub_82128FA8's arguments, the shooter's player
 // index and a number per shooter (each hit is sent 3 times; the host applies
@@ -271,7 +296,7 @@ struct EventEntry {
   uint8_t kind, pad[3];
   int32_t a, b, c;
 };
-// A vehicle (object type 39) or aircraft (40), host -> clients every frame:
+// A vehicle (object type 39) or aircraft (40), host -> clients with the guards:
 // its prop's position, floor tile and rooms; the object's matrix (+0x18) and
 // position (+0x58); its speeds and turn (vehicle +0x88..+0xAF: speed, wheel
 // turns, speed aim and time, turn speed, facing; aircraft +0x88..+0xA7: rotor
@@ -283,6 +308,7 @@ struct EventEntry {
 constexpr uint32_t kVehicleTail = 0x88, kVehicleTailSize = 0x28, kAircraftTailSize = 0x20;
 struct VehicleEntry {
   uint32_t prop;
+  uint32_t spare;  // 0 (a record's first 8 bytes are its key: ge_coop_pack.h)
   uint8_t pos[12], stan[4], rooms[8];
   uint8_t mtx[64];
   uint8_t rpos[12];
@@ -292,7 +318,25 @@ struct VehicleEntry {
   uint8_t type, has_model, pad[2];
   uint8_t flags2[4];  // the object's +0x0C
 };
-constexpr size_t kVehiclesPerPacket = 3;
+static_assert(sizeof(VehicleEntry) == 400);
+// An update of the guards and vehicles (kGuards), in one or more packets
+// (Header::count: this part's number, and the parts in all << 8). `before` is
+// the update it was written against, 0 none.
+struct UpdateHead {
+  uint32_t number, before;
+  uint32_t time;      // the host's clock, ms
+  uint32_t hash;      // of the records, to notice a PC that has another `before`
+  uint16_t interval;  // ms to the next one, about
+  uint8_t slow;       // the host finds this connection too slow
+  uint8_t pad;
+};
+constexpr size_t kPartSize = 1200;
+// The client's answer to an update (kGot): it has it (or needs one that is
+// written against nothing), and every guard event up to `events`.
+struct GotEntry {
+  uint32_t number, events;
+  uint8_t need_whole, pad[3];
+};
 // How long the host keeps sending a guard's removal and its events: they are
 // sent again every 10 frames for this many frames (20 s).
 constexpr uint32_t kResendFrames = 1200;
@@ -376,6 +420,25 @@ struct ObjTable {
   uint32_t script_ok = 0;
 };
 
+// The guards and vehicles at one moment.
+struct Update {
+  uint32_t number = 0, time = 0, frame = 0;
+  std::vector<uint8_t> records[2];  // GuardEntry, VehicleEntry
+  std::map<std::pair<uint32_t, uint32_t>, size_t> guard_at;  // client: (prop, spawn) -> index
+  const GuardEntry* Guard(const std::pair<uint32_t, uint32_t>& key) const {
+    const auto it = guard_at.find(key);
+    return it == guard_at.end() ? nullptr : reinterpret_cast<const GuardEntry*>(records[0].data()) + it->second;
+  }
+  const VehicleEntry* Vehicle(uint32_t prop) const {
+    const auto* v = reinterpret_cast<const VehicleEntry*>(records[1].data());
+    for (size_t i = 0; i < records[1].size() / sizeof(VehicleEntry); ++i)
+      if (v[i].prop == prop) return v + i;
+    return nullptr;
+  }
+};
+constexpr size_t kRecordSize[2] = {sizeof(GuardEntry), sizeof(VehicleEntry)};
+constexpr double kFastest = 1000.0 / 30, kSlowest = 500;  // ms between a client's updates
+
 struct State {
   Socket sock = kNoSocket;
   bool role_known = false;
@@ -425,7 +488,55 @@ struct State {
   struct Fire {
     uint8_t bits, c0, c1, target;
   };
-  std::map<uint32_t, Fire> fire_now, fire_pending;
+  std::map<uint32_t, Fire> fire_now;
+  struct Volley {  // several frames of it (GuardEntry::volley)
+    uint16_t frames = 0;
+    uint32_t first = 0;  // host: the frame of the first
+    uint8_t c0 = 0, c1 = 0, target = 0xFF;
+  };
+  std::map<std::pair<uint32_t, uint32_t>, std::deque<Volley>> volleys;  // client: to show, by host prop and spawn
+  // host: the updates to one client and how its connection does
+  struct Link {
+    struct Sent {
+      std::shared_ptr<const Update> update;
+      std::chrono::steady_clock::time_point at;
+    };
+    std::deque<Sent> sent;                 // not answered yet
+    std::shared_ptr<const Update> before;  // the last one the client has
+    std::map<uint32_t, Volley> fire;       // shots since the last one
+    std::chrono::steady_clock::time_point next{}, answered{}, changed{}, base_at{}, late_since{}, calm_since{};
+    double interval = kFastest;
+    double base = 1e9, base_new = 1e9;     // the shortest round trip lately (ms), and since base_at
+    double lately = 1e9, before_that = 1e9;  // the shortest of the last 2 s, and of the 2 s before
+    std::chrono::steady_clock::time_point lately_at{};
+    double wait = 0;                       // the round trip beyond it, smoothed: waiting in a queue
+    uint32_t events = 0;                   // it has every event up to this one
+    bool slow = false;
+  };
+  std::map<int, Link> links;
+  uint32_t next_update = 1;
+  uint64_t sent_bytes = 0, logged_bytes = 0;
+  std::chrono::steady_clock::time_point logged_at{};
+  // client: updates here, a part of one, and the moment shown
+  std::map<uint32_t, std::shared_ptr<const Update>> updates;
+  struct Parts {
+    std::vector<std::vector<uint8_t>> part;
+    size_t have = 0;
+  };
+  std::map<uint32_t, Parts> parts;
+  uint32_t newest = 0, played = 0;
+  uint32_t last_before = 0;
+  bool host_slow = false;
+  double interval = kFastest;
+  bool clock_known = false;
+  double clock_offset = 0, jitter = 0;  // this PC's clock less the host's when its updates come, and how unevenly
+  double play = 0;                      // the host's time shown now, ms
+  std::chrono::steady_clock::time_point lost{};  // when an update last did not come
+  std::chrono::steady_clock::time_point play_at{};
+  std::shared_ptr<const Update> from, to;  // the updates around it
+  float between = 0;
+  std::map<std::pair<uint32_t, uint32_t>, uint32_t> removed_at;  // (prop, spawn) -> host frame
+  uint32_t events_done = 0;  // every event up to this one has come
   std::map<uint32_t, uint8_t> fire_target;
   uint32_t shots = 0;
   // objectives
@@ -490,8 +601,6 @@ struct State {
   std::vector<std::pair<EventEntry, uint32_t>> events_in;  // client: (event, frame it came)
   uint32_t events_applied = 0;
   bool removed_new = false;  // host: send the removals this frame
-  // vehicles and aircraft
-  std::map<uint32_t, VehicleEntry> vehicles;  // client: latest per prop
   // the mission's end: 1 complete, 2 failed
   int result = 0;
   uint32_t result_sends = 0;
@@ -541,6 +650,8 @@ struct State {
   int tank_out_left = 0;
   uint32_t tanks_sent = 0, tanks_applied = 0;
   std::set<uint64_t> sent_to;  // ge_coop_test_firewall
+  uint16_t run = 0;                      // this PC's number for this run (Header::run)
+  std::map<uint64_t, uint16_t> run_of;   // the other PCs', by address
 };
 State g;
 
@@ -595,11 +706,25 @@ bool Open(bool any_port = false) {
 
 uint64_t AddressKey(const sockaddr_in& a) { return uint64_t(a.sin_addr.s_addr) << 16 | a.sin_port; }
 
+uint16_t Run() {
+  while (g.run == 0) g.run = uint16_t(std::random_device{}());
+  return g.run;
+}
+
 void SendTo(const sockaddr_in& to, const void* data, size_t size) {
+  std::array<uint8_t, 2048> stamped;
+  if (size >= sizeof(Header) && size <= stamped.size()) {
+    std::memcpy(stamped.data(), data, size);
+    const auto theirs = g.run_of.find(AddressKey(to));
+    const uint16_t run[2] = {Run(), theirs == g.run_of.end() ? uint16_t(0) : theirs->second};
+    std::memcpy(stamped.data() + offsetof(Header, run), run, sizeof(run));
+    data = stamped.data();
+  }
   ++g.sent;
+  g.sent_bytes += size + 28;
   if (REXCVAR_GET(ge_coop_test_firewall) != 0) g.sent_to.insert(AddressKey(to));
   double delay = 0;
-  if (!ImpairPacket(delay)) return;  // a test network lost it
+  if (!ImpairPacket(delay, size)) return;  // a test network lost it
   if (delay > 0) {
     State::HeldPacket p;
     p.due = std::chrono::steady_clock::now() + std::chrono::microseconds(int64_t(delay * 1000));
@@ -673,6 +798,7 @@ int ClientPlayer(const sockaddr_in& from) {
 // Client: the host removed this guard: this PC's copy of it goes too.
 void RemoveGuard(uint8_t* base, const RemovedEntry& e) {
   if (!g.removals_done.insert({e.prop, e.frame}).second) return;
+  g.removed_at[{e.prop, e.spawn}] = e.frame;
   if (const auto it = g.guards.find(e.prop); it != g.guards.end() && it->second.spawn == e.spawn) g.guards.erase(it);
   // This PC's copy of it: the one made for it, or the stage's own guard.
   const State::GuardKey key{e.prop, e.spawn};
@@ -699,6 +825,264 @@ void RemoveGuard(uint8_t* base, const RemovedEntry& e) {
 // events again (every 10 frames).
 bool HoldRemovals(uint8_t* base) { return g.gap_frame != 0 && LD32(base, kLevelFrame) - g.gap_frame < 30; }
 
+double Ms(std::chrono::steady_clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
+uint32_t ClockMs() {
+  static const auto start = std::chrono::steady_clock::now();
+  return uint32_t(Ms(std::chrono::steady_clock::now() - start)) + 1;
+}
+
+// Host: a client has this update. How long its answer took, against the
+// shortest lately, is time spent waiting in a queue somewhere: more than a
+// moment of it means this PC sends more than the connection takes.
+void LinkAnswer(State::Link& l, const GotEntry& e) {
+  const auto now = std::chrono::steady_clock::now();
+  l.answered = now;
+  l.events = std::max(l.events, std::min(e.events, g.next_event_seq - 1));
+  if (e.need_whole) {
+    l.before.reset();
+    return;
+  }
+  const auto it = std::find_if(l.sent.begin(), l.sent.end(),
+                               [&](const State::Link::Sent& s) { return s.update->number == e.number; });
+  if (it == l.sent.end()) return;
+  const double took = Ms(now - it->at);
+  l.before = it->update;
+  l.sent.erase(l.sent.begin(), it + 1);
+  if (now - l.base_at > std::chrono::seconds(20)) {
+    if (l.base_new < 1e9) l.base = l.base_new;
+    l.base_new = 1e9;
+    l.base_at = now;
+  }
+  l.base_new = std::min(l.base_new, took);
+  l.base = std::min(l.base, took);
+  // A round trip that got longer and stays the same, however little is sent, is
+  // no queue but a longer way (another route): measured from there on.
+  l.lately = std::min(l.lately, took);
+  if (now - l.lately_at > std::chrono::seconds(2)) {
+    if (l.interval >= 100 && l.lately - l.base > 80 && std::fabs(l.lately - l.before_that) < 10 + l.lately * 0.05) {
+      REXKRNL_INFO("GECOOP net: round trip now {:.0f} ms (was {:.0f})", l.lately, l.base);
+      l.base = l.base_new = l.lately;
+      l.base_at = now;
+      l.wait = 0;
+    }
+    l.before_that = l.lately;
+    l.lately = 1e9;
+    l.lately_at = now;
+  }
+  l.wait += (took - l.base - l.wait) * 0.2;
+}
+
+// Host, every frame: how often this client gets an update.
+void LinkPace(State::Link& l, int player) {
+  const auto now = std::chrono::steady_clock::now();
+  const auto none = std::chrono::steady_clock::time_point{};
+  const double oldest = l.sent.empty() ? 0 : Ms(now - l.sent.front().at);
+  const double base = l.base < 1e9 ? l.base : 200;
+  const bool late = l.wait > 120 || oldest > base + 500;
+  if (late) {
+    l.calm_since = now;
+    if (now - l.changed > std::chrono::milliseconds(int(std::clamp(base + l.wait, 200.0, 1000.0)))) {
+      l.interval = std::min(l.interval * 1.5, kSlowest);
+      l.changed = now;
+    }
+  } else if (l.wait < 90 && now - l.calm_since > std::chrono::milliseconds(1500) &&
+             now - l.changed > std::chrono::milliseconds(600) && l.interval > kFastest) {
+    l.interval = std::max(l.interval * 0.7, kFastest);
+    l.changed = now;
+  }
+  // The players are told once it has been so for 3 s, until it is nearly well again.
+  if (l.interval < (l.slow ? 60 : 100)) l.late_since = none;
+  else if (l.late_since == none) l.late_since = now;
+  const bool slow = l.late_since != none && now - l.late_since > std::chrono::seconds(3);
+  if (slow != l.slow) {
+    l.slow = slow;
+    REXKRNL_WARN("GECOOP net: player {}'s connection {} (round trip {:.0f} ms and {:.0f} ms waiting, an update every "
+                 "{:.0f} ms)", player, slow ? "cannot keep up" : "keeps up again", base, std::max(l.wait, oldest - base),
+                 l.interval);
+  }
+}
+
+// Client: tell the host which update and events are here.
+void SendGot(uint8_t* base, uint32_t number, bool need_whole) {
+  uint8_t pkt[sizeof(Header) + sizeof(GotEntry)];
+  const Header h = MakeHeader(base, kGot, 1);
+  GotEntry e{};
+  e.number = number;
+  e.events = g.events_done;
+  e.need_whole = need_whole;
+  std::memcpy(pkt, &h, sizeof(h));
+  std::memcpy(pkt + sizeof(h), &e, sizeof(e));
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(uint16_t(REXCVAR_GET(ge_coop_net_port)));
+  to.sin_addr.s_addr = htonl(g.host_ip);
+  SendTo(to, pkt, sizeof(pkt));
+}
+
+// Client: one packet of an update.
+void ReceiveUpdate(uint8_t* base, const Header& h, const uint8_t* data, size_t size) {
+  const size_t part = h.count & 0xFF, parts = h.count >> 8;
+  if (size < sizeof(UpdateHead) || parts == 0 || part >= parts) return;
+  UpdateHead u;
+  std::memcpy(&u, data, sizeof(u));
+  if (u.number <= g.newest) return;  // older than what we have
+  auto& p = g.parts[u.number];
+  if (p.part.empty()) p.part.resize(parts);
+  if (p.part.size() != parts || !p.part[part].empty()) return;
+  p.part[part].assign(data + sizeof(u), data + size);
+  if (p.part[part].empty()) p.part[part].push_back(0);  // (missing bytes are read as 0)
+  if (++p.have < parts) {
+    while (g.parts.size() > 16) g.parts.erase(g.parts.begin());
+    return;
+  }
+  std::vector<uint8_t> packed;
+  for (const auto& b : p.part) packed.insert(packed.end(), b.begin(), b.end());
+  g.parts.erase(g.parts.begin(), g.parts.upper_bound(u.number));
+
+  std::shared_ptr<const Update> before;
+  if (u.before != 0) {
+    const auto it = g.updates.find(u.before);
+    if (it == g.updates.end()) return SendGot(base, u.number, true);
+    before = it->second;
+  }
+  PackList old[2] = {};
+  for (int l = 0; before && l < 2; ++l) old[l] = {before->records[l].data(), before->records[l].size() / kRecordSize[l]};
+  auto now = std::make_shared<Update>();
+  if (!UnpackLists(packed.data(), packed.size(), old, kRecordSize, 2, 400, now->records) ||
+      PackHash(now->records[1].data(), now->records[1].size(),
+               PackHash(now->records[0].data(), now->records[0].size())) != u.hash) {
+    ++g.rejected;
+    return SendGot(base, u.number, true);
+  }
+  now->number = g.newest = u.number;
+  now->time = u.time;
+  now->frame = h.frame;
+  g.guards_frame = h.frame;
+  g.interval = std::clamp(double(u.interval), 10.0, 1000.0);
+  g.host_slow = u.slow != 0;
+  if (!g.updates.empty() && double(u.time - g.updates.rbegin()->second->time) > g.interval * 1.7 + 8)
+    g.lost = std::chrono::steady_clock::now();
+  const uint32_t frame = LD32(base, kLevelFrame);
+  for (size_t i = 0; i < now->records[0].size() / sizeof(GuardEntry); ++i) {
+    GuardEntry e;
+    std::memcpy(&e, now->records[0].data() + i * sizeof(e), sizeof(e));
+    if (!GuestAddrOk(e.prop)) {
+      ++g.rejected;
+      continue;
+    }
+    // Removed since (its removal overtook this update).
+    if (const auto r = g.removed_at.find({e.prop, e.spawn}); r != g.removed_at.end() && r->second >= h.frame) continue;
+    now->guard_at[{e.prop, e.spawn}] = i;
+    g.guards[e.prop] = e;
+    g.last_seen[{e.prop, e.spawn}] = frame;
+  }
+  // When it came, against the host's clock.
+  const double offset = double(ClockMs()) - double(u.time);
+  if (!g.clock_known || std::fabs(offset - g.clock_offset) > 1000) {
+    g.clock_known = true;
+    g.clock_offset = offset;
+    g.jitter = 5;
+  } else {
+    g.jitter += (std::fabs(offset - g.clock_offset) - g.jitter) * 0.05;
+    g.clock_offset += (offset - g.clock_offset) * 0.05;
+  }
+  g.updates[now->number] = now;
+  // The host writes against updates it knows are here, never older ones again;
+  // on a quick network that is one newer than the moment shown still needs.
+  g.updates.erase(g.updates.begin(), g.updates.lower_bound(g.from ? std::min(u.before, g.from->number) : u.before));
+  while (g.updates.size() > 200) g.updates.erase(g.updates.begin());
+  SendGot(base, u.number, false);
+}
+
+// Client, every frame: the host's moment to show now, a little more than one
+// update behind the newest, so that the next one is nearly always here. While
+// updates get lost, one more behind: the one after a lost one is in time then.
+void PlayFrame() {
+  if (g.updates.empty()) return;
+  const auto now = std::chrono::steady_clock::now();
+  const double behind = std::min(g.interval * (now - g.lost < std::chrono::seconds(8) ? 2.25 : 1.25) + 2 * g.jitter + 5, 600.0);
+  const double want = double(ClockMs()) - g.clock_offset - behind;
+  const double passed = Ms(now - g.play_at);
+  if (g.from == nullptr || passed > 500 || std::fabs(want - g.play) > 400) g.play = want;
+  else g.play += std::max(0.0, passed + std::clamp((want - g.play - passed) * 0.05, -0.3 * passed, 0.3 * passed));
+  g.play_at = now;
+  std::shared_ptr<const Update> a, b;
+  for (const auto& [n, u] : g.updates) {
+    if (double(u->time) <= g.play) a = u;
+    else {
+      b = u;
+      break;
+    }
+  }
+  if (!a) a = b;
+  if (!b) b = a;
+  g.from = a;
+  g.to = b;
+  g.between = a == b ? 0.f : float(std::clamp((g.play - a->time) / double(b->time - a->time), 0.0, 1.0));
+  // The shots of every update whose moment has come.
+  for (auto it = g.updates.upper_bound(g.played); it != g.updates.end() && it->first <= a->number; ++it) {
+    const Update& u = *it->second;
+    for (const auto& [key, i] : u.guard_at) {
+      const GuardEntry& e = reinterpret_cast<const GuardEntry*>(u.records[0].data())[i];
+      if (e.volley == 0) continue;
+      auto& q = g.volleys[key];
+      q.push_back({e.volley, 0, e.counters[0], e.counters[1], e.target});
+      if (q.size() > 3) q.pop_front();
+    }
+  }
+  g.played = std::max(g.played, a->number);
+}
+
+float BeFloat(const uint8_t* p) {
+  uint32_t v;
+  std::memcpy(&v, p, 4);
+  return std::bit_cast<float>(__builtin_bswap32(v));
+}
+void PutFloat(uint8_t* p, float f) {
+  const uint32_t v = __builtin_bswap32(std::bit_cast<uint32_t>(f));
+  std::memcpy(p, &v, 4);
+}
+// Between two values of a guest float (now `at`, then `to`). Words that are no
+// floats of an ordinary size stay; angles go the short way round.
+void Between(uint8_t* at, const uint8_t* to, float t, size_t words, bool angles = false) {
+  for (size_t i = 0; i < words; ++i, at += 4, to += 4) {
+    if (std::memcmp(at, to, 4) == 0) continue;
+    const float a = BeFloat(at), b = BeFloat(to);
+    const auto ordinary = [](float f) { return f == 0.f || (std::fabs(f) > 1e-9f && std::fabs(f) < 1e6f); };
+    if (!ordinary(a) || !ordinary(b)) continue;
+    constexpr float kPi = 3.14159265f;
+    float d = b - a;
+    // Past a full turn: near one end to near the other (a vehicle's data has
+    // speeds and times among its angles).
+    if (angles && std::fabs(a) < 7 && std::fabs(b) < 7 && std::fabs(d) > 2 * kPi - 0.6f) d += d > 0 ? -2 * kPi : 2 * kPi;
+    float v = a + d * t;
+    if (angles && d != b - a) v = v < 0 ? v + 2 * kPi : v >= 2 * kPi ? v - 2 * kPi : v;
+    PutFloat(at, v);
+  }
+}
+bool Near(const uint8_t* a, const uint8_t* b) {  // not moved to another place at once
+  for (int i = 0; i < 3; ++i)
+    if (!(std::fabs(BeFloat(a + 4 * i) - BeFloat(b + 4 * i)) < 200.f)) return false;
+  return true;
+}
+// An animation's frame (slot: its animation, +8 frame, +0x20 speed) between two
+// updates; as it is when the animation changed or its frame jumped.
+float FrameBetween(uint8_t* base, const uint8_t* at, const uint8_t* to, float t) {
+  const float a = BeFloat(at + 8), b = BeFloat(to + 8);
+  uint32_t anim;
+  std::memcpy(&anim, at, 4);
+  anim = __builtin_bswap32(anim);
+  if (std::memcmp(at, to, 8) != 0 || a == b || !std::isfinite(a) || !std::isfinite(b) || !GuestAddrOk(anim)) return a;
+  const float length = float(LD32(base, anim + 4) >> 16);
+  float d = b - a;
+  if ((base[anim + 7] & 1) && length > 0 && std::fabs(d) > length / 2) d += d > 0 ? -length : length;
+  if (std::fabs(d) > 30.f) return a;
+  float v = a + d * t;
+  if (length > 0 && v < 0) v += length;
+  if (length > 0 && v >= length) v -= length;
+  return v;
+}
+
 void Receive(uint8_t* base) {
   std::array<uint8_t, 2048> buf;
   // A packet sent to a PC whose game has closed comes back here on Windows as an
@@ -716,15 +1100,15 @@ void Receive(uint8_t* base) {
     const int n = recvfrom(g.sock, reinterpret_cast<char*>(buf.data()), int(buf.size()), 0,
                            reinterpret_cast<sockaddr*>(&from), &len);
     if (n >= 0 && REXCVAR_GET(ge_coop_test_firewall) != 0 && g.sent_to.count(AddressKey(from)) == 0) continue;
-    if (n < int(sizeof(Header))) {
+    if (n < kOldHeader) {
 #ifdef _WIN32
       if (n < 0 && WSAGetLastError() != WSAEWOULDBLOCK && ++errors < 2000) continue;
 #endif
       if (n < 0) return;  // nothing more (or an error: try again next frame)
       continue;
     }
-    Header h;
-    std::memcpy(&h, buf.data(), sizeof(h));
+    Header h{};
+    std::memcpy(&h, buf.data(), std::min(size_t(n), sizeof(h)));
     if (std::memcmp(h.magic, kMagic, 4) != 0) continue;
     if (h.version != kVersion) {
       // Another release of the game: neither side takes anything from the other. The
@@ -742,6 +1126,7 @@ void Receive(uint8_t* base) {
       }
       continue;
     }
+    if (n < int(sizeof(Header))) continue;
     if (h.stage != LD32(base, kStageNum)) continue;  // another stage (still loading, or old packets)
     // A client takes only the host's packets; the host takes a client's only
     // after its HELLO, and only about its own player.
@@ -752,6 +1137,11 @@ void Receive(uint8_t* base) {
     }
     const int sender = g.host ? ClientPlayer(from) : 0;
     if (g.host && h.type != kHello && sender < 0) {
+      ++g.rejected;
+      continue;
+    }
+    // Meant for this run of the mission, not the one before (Header::run).
+    if (h.type != kHello && h.echo != Run()) {
       ++g.rejected;
       continue;
     }
@@ -775,6 +1165,9 @@ void Receive(uint8_t* base) {
       }
     }
     ++g.received;
+    auto& run_of = g.run_of[AddressKey(from)];
+    const bool new_run = run_of != h.run;
+    run_of = h.run;
     {
       auto& heard = g.heard[g.host ? (h.type == kHello ? int(h.count) : sender) : 0];
       if (!g.host && heard.first != std::chrono::steady_clock::time_point{} &&
@@ -788,6 +1181,7 @@ void Receive(uint8_t* base) {
       const int player = h.count;
       const bool fresh = g.clients.find(player) == g.clients.end();
       g.clients[player] = from;
+      if (fresh || new_run) g.links.erase(player);
       const Header ack = MakeHeader(base, kAck, 0);
       SendTo(from, &ack, sizeof(ack));
       if (fresh) {
@@ -823,16 +1217,21 @@ void Receive(uint8_t* base) {
         }
       }
     } else if (!g.host && h.type == kEvents) {
-      if (size_t(n) < sizeof(Header) + size_t(h.count) * sizeof(EventEntry)) continue;
+      if (size_t(n) < sizeof(Header) + size_t(h.count) * sizeof(EventEntry) + 4) continue;
       for (uint16_t i = 0; i < h.count; ++i) {
         EventEntry e;
         std::memcpy(&e, buf.data() + sizeof(Header) + i * sizeof(EventEntry), sizeof(e));
-        if (!g.events_seen.insert(e.seq).second) continue;
+        if (e.seq <= g.events_done || !g.events_seen.insert(e.seq).second) continue;
         // A script text the host printed more than 5 s ago (sent again after
         // the connection stopped for a while): too late to show.
         if (e.kind == kEvText && h.frame - uint32_t(e.c) > 300) continue;
         g.events_in.push_back({e, LD32(base, kLevelFrame)});
       }
+      // Every one before `oldest` is no longer sent; then those that have come.
+      uint32_t oldest;
+      std::memcpy(&oldest, buf.data() + sizeof(Header) + h.count * sizeof(EventEntry), 4);
+      if (oldest > 0) g.events_done = std::max(g.events_done, oldest - 1);
+      while (g.events_seen.count(g.events_done + 1) != 0) ++g.events_done;
     } else if (h.type == kShare) {
       if (size_t(n) < sizeof(Header) + size_t(h.count) * sizeof(ShareEntry)) continue;
       for (uint16_t i = 0; i < h.count; ++i) {
@@ -891,13 +1290,6 @@ void Receive(uint8_t* base) {
       if (g.host)
         for (auto& [player, addr] : g.clients)
           if (player != int(e.origin)) SendTo(addr, buf.data(), sizeof(Header) + sizeof(TankEntry));
-    } else if (!g.host && h.type == kVehicles) {
-      if (size_t(n) < sizeof(Header) + size_t(h.count) * sizeof(VehicleEntry)) continue;
-      for (uint16_t i = 0; i < h.count; ++i) {
-        VehicleEntry e;
-        std::memcpy(&e, buf.data() + sizeof(Header) + i * sizeof(VehicleEntry), sizeof(e));
-        g.vehicles[e.prop] = e;
-      }
     } else if (h.type == kIntro) {
       const int progress = std::min(int(h.count & 0xFF), 5);
       const bool skipped = (h.count & 0x100) != 0;
@@ -960,28 +1352,12 @@ void Receive(uint8_t* base) {
         g.host_destroyed.insert(prop);
       }
     } else if (!g.host && h.type == kGuards) {
-      if (h.frame < g.guards_frame) continue;  // older than what we have
-      const size_t need = sizeof(Header) + size_t(h.count) * sizeof(GuardEntry);
-      if (size_t(n) < need) continue;
-      g.guards_frame = h.frame;
-      for (uint16_t i = 0; i < h.count; ++i) {
-        GuardEntry e;
-        std::memcpy(&e, buf.data() + sizeof(Header) + i * sizeof(GuardEntry), sizeof(e));
-        // A real guard's prop, and no flood of new ones (a stage has under 100).
-        if (!GuestAddrOk(e.prop) || (g.guards.size() >= 400 && g.guards.find(e.prop) == g.guards.end())) {
-          ++g.rejected;
-          continue;
-        }
-        g.guards[e.prop] = e;
-        g.last_seen[{e.prop, e.spawn}] = LD32(base, kLevelFrame);
-        if (e.fire != 0) {
-          State::Fire& f = g.fire_pending[e.prop];
-          f.bits |= e.fire;
-          f.c0 = e.counters[0];
-          f.c1 = e.counters[1];
-          f.target = e.target;
-        }
-      }
+      ReceiveUpdate(base, h, buf.data() + sizeof(Header), size_t(n) - sizeof(Header));
+    } else if (g.host && h.type == kGot) {
+      if (size_t(n) < sizeof(Header) + sizeof(GotEntry)) continue;
+      GotEntry e;
+      std::memcpy(&e, buf.data() + sizeof(Header), sizeof(e));
+      if (const auto l = g.links.find(sender); l != g.links.end()) LinkAnswer(l->second, e);
     }
   }
 }
@@ -999,8 +1375,8 @@ uint32_t GuardModel(uint8_t* base, uint32_t prop) {
   return chr != 0 ? LD32(base, chr + 28) : 0;
 }
 
-void HostSend(uint8_t* base) {
-  if (g.clients.empty()) return;
+// Host: every guard as it is now (without its shots: they differ per client).
+std::vector<GuardEntry> HostGuards(uint8_t* base) {
   std::vector<GuardEntry> all;
   uint32_t prop = LD32(base, kPropList);
   for (int n = 0; prop != 0 && n < 1000; ++n, prop = LD32(base, prop + 40)) {
@@ -1031,67 +1407,20 @@ void HostSend(uint8_t* base) {
     std::memcpy(e.ground, base + chr + 0xA4, sizeof(e.ground));
     std::memcpy(e.shade, base + chr + 0xF4, sizeof(e.shade));
     e.number = base[chr] == 0 ? base[chr + 1] : kNoNumber;
-    e.spare = 0;
-    if (const auto f = g.fire_now.find(prop); f != g.fire_now.end()) {
-      e.fire = f->second.bits;
-      e.counters[0] = f->second.c0;
-      e.counters[1] = f->second.c1;
-      e.target = f->second.target;
-    } else {
-      e.fire = 0;
-      e.counters[0] = base[chr + 4];
-      e.counters[1] = base[chr + 5];
-      e.target = 0xFF;
-    }
+    e.volley = 0;
+    e.fire = 0;
+    e.counters[0] = base[chr + 4];
+    e.counters[1] = base[chr + 5];
+    e.target = 0xFF;
     all.push_back(e);
   }
-  g.fire_now.clear();
-  for (size_t first = 0; first < all.size(); first += kGuardsPerPacket) {
-    const size_t count = std::min(kGuardsPerPacket, all.size() - first);
-    std::vector<uint8_t> pkt(sizeof(Header) + count * sizeof(GuardEntry));
-    const Header h = MakeHeader(base, kGuards, uint16_t(count));
-    std::memcpy(pkt.data(), &h, sizeof(h));
-    std::memcpy(pkt.data() + sizeof(h), &all[first], count * sizeof(GuardEntry));
-    for (auto& [player, addr] : g.clients) SendTo(addr, pkt.data(), pkt.size());
-  }
-  // Guards removed in the last 20 seconds, every 10 frames: UDP may drop
-  // some, and a connection can stop for a few seconds (a 5 s stop of the
-  // host's sends left a dead guard's body on the guest with 3 seconds).
-  const uint32_t frame = LD32(base, kLevelFrame);
-  g.removed.erase(std::remove_if(g.removed.begin(), g.removed.end(),
-                                 [&](const RemovedEntry& r) { return frame - r.frame > kResendFrames; }),
-                  g.removed.end());
-  if (!g.removed.empty() && (frame % 10 == 0 || g.removed_new)) {
-    for (size_t first = 0; first < g.removed.size(); first += 100) {
-      const size_t count = std::min<size_t>(g.removed.size() - first, 100);
-      std::vector<uint8_t> pkt(sizeof(Header) + count * sizeof(RemovedEntry));
-      const Header h = MakeHeader(base, kRemoved, uint16_t(count));
-      std::memcpy(pkt.data(), &h, sizeof(h));
-      std::memcpy(pkt.data() + sizeof(h), g.removed.data() + first, count * sizeof(RemovedEntry));
-      for (auto& [player, addr] : g.clients) SendTo(addr, pkt.data(), pkt.size());
-    }
-  }
-  g.removed_new = false;
-  // Guard events of the last 20 seconds: at once when there is a new one, and
-  // every 10 frames.
-  g.events_out.erase(std::remove_if(g.events_out.begin(), g.events_out.end(),
-                                    [&](const auto& ev) { return frame - ev.second > kResendFrames; }),
-                     g.events_out.end());
-  if (!g.events_out.empty() && (g.events_new || frame % 10 == 0)) {
-    for (size_t first = 0; first < g.events_out.size(); first += 40) {
-      const size_t count = std::min<size_t>(40, g.events_out.size() - first);
-      std::vector<uint8_t> pkt(sizeof(Header) + count * sizeof(EventEntry));
-      const Header h = MakeHeader(base, kEvents, uint16_t(count));
-      std::memcpy(pkt.data(), &h, sizeof(h));
-      for (size_t i = 0; i < count; ++i)
-        std::memcpy(pkt.data() + sizeof(h) + i * sizeof(EventEntry), &g.events_out[first + i].first, sizeof(EventEntry));
-      for (auto& [player, addr] : g.clients) SendTo(addr, pkt.data(), pkt.size());
-    }
-  }
-  g.events_new = false;
-  // Vehicles and aircraft.
+  return all;
+}
+
+// Host: the vehicles and aircraft.
+std::vector<VehicleEntry> HostVehicles(uint8_t* base) {
   std::vector<VehicleEntry> cars;
-  prop = LD32(base, kPropList);
+  uint32_t prop = LD32(base, kPropList);
   for (int n = 0; prop != 0 && n < 4000; ++n, prop = LD32(base, prop + 40)) {
     if (base[prop] != 1) continue;
     const uint32_t obj = LD32(base, prop + 8);
@@ -1123,14 +1452,137 @@ void HostSend(uint8_t* base) {
     }
     cars.push_back(e);
   }
-  for (size_t first = 0; first < cars.size(); first += kVehiclesPerPacket) {
-    const size_t count = std::min(kVehiclesPerPacket, cars.size() - first);
-    std::vector<uint8_t> pkt(sizeof(Header) + count * sizeof(VehicleEntry));
-    const Header h = MakeHeader(base, kVehicles, uint16_t(count));
-    std::memcpy(pkt.data(), &h, sizeof(h));
-    std::memcpy(pkt.data() + sizeof(h), &cars[first], count * sizeof(VehicleEntry));
-    for (auto& [player, addr] : g.clients) SendTo(addr, pkt.data(), pkt.size());
+  return cars;
+}
+
+// Host: an update to each client whose turn it is.
+void HostSendUpdates(uint8_t* base) {
+  const auto now = std::chrono::steady_clock::now();
+  const uint32_t frame = LD32(base, kLevelFrame);
+  std::vector<GuardEntry> guards;
+  std::vector<VehicleEntry> cars;
+  bool made = false;
+  for (auto& [player, addr] : g.clients) {
+    auto& l = g.links[player];
+    for (const auto& [prop, f] : g.fire_now) {
+      State::Volley& v = l.fire[prop];
+      if (v.frames == 0) v.first = frame;
+      const uint32_t at = frame - v.first;
+      if (at >= uint32_t(kVolley)) continue;
+      const uint16_t hands = uint16_t((f.bits & 8 ? 1 : 0) | (f.bits & 4 ? 2 : 0));
+      if ((hands & 1) && !(v.frames & 0x5555)) v.c0 = f.c0;
+      if ((hands & 2) && !(v.frames & 0xAAAA)) v.c1 = f.c1;
+      v.frames |= uint16_t(hands << 2 * at);
+      v.target = f.target;
+    }
+    LinkPace(l, player);
+    if (now < l.next) continue;
+    // Nothing answered yet, or for a second: an update now and then until it is.
+    double interval = l.interval;
+    if (l.answered == std::chrono::steady_clock::time_point{}) interval = 150;
+    else if (now - l.answered > std::chrono::seconds(1)) interval = kSlowest;
+    l.next += std::chrono::microseconds(int64_t(interval * 1000));
+    if (l.next < now) l.next = now + std::chrono::microseconds(int64_t(interval * 500));
+    if (!made) {
+      guards = HostGuards(base);
+      cars = HostVehicles(base);
+      made = true;
+    }
+    auto u = std::make_shared<Update>();
+    u->number = g.next_update++;
+    u->time = ClockMs();
+    const auto* gb = reinterpret_cast<const uint8_t*>(guards.data());
+    const auto* cb = reinterpret_cast<const uint8_t*>(cars.data());
+    u->records[0].assign(gb, gb + guards.size() * sizeof(GuardEntry));
+    u->records[1].assign(cb, cb + cars.size() * sizeof(VehicleEntry));
+    for (size_t i = 0; !l.fire.empty() && i < guards.size(); ++i) {
+      const auto f = l.fire.find(guards[i].prop);
+      if (f == l.fire.end()) continue;
+      auto& e = reinterpret_cast<GuardEntry*>(u->records[0].data())[i];
+      e.volley = f->second.frames;
+      e.counters[0] = f->second.c0;
+      e.counters[1] = f->second.c1;
+      e.target = f->second.target;
+    }
+    l.fire.clear();
+    PackList is[2], was[2] = {};
+    for (int k = 0; k < 2; ++k) {
+      is[k] = {u->records[k].data(), u->records[k].size() / kRecordSize[k]};
+      if (l.before) was[k] = {l.before->records[k].data(), l.before->records[k].size() / kRecordSize[k]};
+    }
+    const std::vector<uint8_t> packed = PackLists(is, was, kRecordSize, 2);
+    UpdateHead head{};
+    head.number = u->number;
+    head.before = l.before ? l.before->number : 0;
+    head.time = u->time;
+    head.hash = PackHash(u->records[1].data(), u->records[1].size(),
+                         PackHash(u->records[0].data(), u->records[0].size()));
+    head.interval = uint16_t(interval);
+    head.slow = l.slow;
+    const size_t parts = std::max<size_t>(1, (packed.size() + kPartSize - 1) / kPartSize);
+    if (parts > 255) continue;
+    for (size_t k = 0; k < parts; ++k) {
+      const size_t at = k * kPartSize, size = std::min(kPartSize, packed.size() - at);
+      uint8_t pkt[sizeof(Header) + sizeof(UpdateHead) + kPartSize];
+      const Header h = MakeHeader(base, kGuards, uint16_t(k | parts << 8));
+      std::memcpy(pkt, &h, sizeof(h));
+      std::memcpy(pkt + sizeof(h), &head, sizeof(head));
+      if (size != 0) std::memcpy(pkt + sizeof(h) + sizeof(head), packed.data() + at, size);
+      SendTo(addr, pkt, sizeof(h) + sizeof(head) + size);
+    }
+    l.sent.push_back({std::move(u), now});
+    while (l.sent.size() > 100) l.sent.pop_front();
   }
+  g.fire_now.clear();
+}
+
+void HostSend(uint8_t* base) {
+  if (g.clients.empty()) {
+    g.fire_now.clear();
+    return;
+  }
+  HostSendUpdates(base);
+  // Guards removed in the last 20 seconds, every 10 frames: UDP may drop
+  // some, and a connection can stop for a few seconds (a 5 s stop of the
+  // host's sends left a dead guard's body on the guest with 3 seconds).
+  const uint32_t frame = LD32(base, kLevelFrame);
+  g.removed.erase(std::remove_if(g.removed.begin(), g.removed.end(),
+                                 [&](const RemovedEntry& r) { return frame - r.frame > kResendFrames; }),
+                  g.removed.end());
+  if (!g.removed.empty() && (frame % 10 == 0 || g.removed_new)) {
+    for (size_t first = 0; first < g.removed.size(); first += 100) {
+      const size_t count = std::min<size_t>(g.removed.size() - first, 100);
+      std::vector<uint8_t> pkt(sizeof(Header) + count * sizeof(RemovedEntry));
+      const Header h = MakeHeader(base, kRemoved, uint16_t(count));
+      std::memcpy(pkt.data(), &h, sizeof(h));
+      std::memcpy(pkt.data() + sizeof(h), g.removed.data() + first, count * sizeof(RemovedEntry));
+      for (auto& [player, addr] : g.clients) SendTo(addr, pkt.data(), pkt.size());
+    }
+  }
+  g.removed_new = false;
+  // Guard events of the last 20 seconds: at once when there is a new one, and
+  // every 10 frames until the client has them (GotEntry::events).
+  g.events_out.erase(std::remove_if(g.events_out.begin(), g.events_out.end(),
+                                    [&](const auto& ev) { return frame - ev.second > kResendFrames; }),
+                     g.events_out.end());
+  if (!g.events_out.empty() && (g.events_new || frame % 10 == 0)) {
+    const uint32_t oldest = g.events_out.front().first.seq;
+    for (auto& [player, addr] : g.clients) {
+      std::vector<EventEntry> mine;
+      for (const auto& ev : g.events_out)
+        if (ev.first.seq > g.links[player].events) mine.push_back(ev.first);
+      for (size_t first = 0; first < mine.size(); first += 40) {
+        const size_t count = std::min<size_t>(40, mine.size() - first);
+        std::vector<uint8_t> pkt(sizeof(Header) + count * sizeof(EventEntry) + 4);
+        const Header h = MakeHeader(base, kEvents, uint16_t(count));
+        std::memcpy(pkt.data(), &h, sizeof(h));
+        std::memcpy(pkt.data() + sizeof(h), &mine[first], count * sizeof(EventEntry));
+        std::memcpy(pkt.data() + sizeof(h) + count * sizeof(EventEntry), &oldest, 4);
+        SendTo(addr, pkt.data(), pkt.size());
+      }
+    }
+  }
+  g.events_new = false;
   // The mission's end: every frame for 2 seconds once decided, then every 10th
   // (the level's frame counter stops at the end screen).
   if (g.result != 0 && (g.result_sends++ < 120 || g.result_sends % 10 == 0)) {
@@ -2104,13 +2556,42 @@ static void SetRooms(PPCContext& frame_ctx, uint8_t* base, uint32_t prop, const 
   sub_820CED98(frame_ctx, base);
 }
 
+// A model's two animations put on these frames, as the game does it (sub_8211B4A0:
+// model, f1, f2; works out the key frames on both sides of each).
+constexpr uint32_t kAnimSlot = 0x34, kAnimBlend = 0x64;  // from the model's +0x20
+static void SetFrames(PPCContext& frame_ctx, uint8_t* base, uint32_t model, const float* frames) {
+  if (LD32(base, model + 0x20) == 0) return;
+  GuestFrame call(frame_ctx);
+  frame_ctx.r3.u64 = model;
+  frame_ctx.f1.f64 = frames[0];
+  frame_ctx.f2.f64 = frames[1];
+  sub_8211B4A0(frame_ctx, base);
+}
+
 bool NetApplyVehicle(PPCContext& ctx, uint8_t* base, uint32_t prop) {
   if (!NetIsClient() || base[prop] != 1) return false;
-  const auto it = g.vehicles.find(prop);
-  if (it == g.vehicles.end()) return false;
+  float next[2] = {};
+  bool moved = false;
+  if (!g.from) return false;
+  const VehicleEntry* from = g.from->Vehicle(prop);
+  const VehicleEntry* to = g.to->Vehicle(prop);
+  if (!from) from = to;
   const uint32_t obj = LD32(base, prop + 8);
-  if (obj == 0 || base[obj + 3] != it->second.type) return false;
-  const VehicleEntry& e = it->second;
+  if (!from || obj == 0 || base[obj + 3] != from->type) return false;
+  VehicleEntry e = *from;
+  if (const float t = g.between; to && to != from && t > 0 && to->type == e.type && Near(e.pos, to->pos)) {
+    Between(e.pos, to->pos, t, 3);
+    Between(e.mtx, to->mtx, t, 16);
+    Between(e.rpos, to->rpos, t, 3);
+    Between(e.tail, to->tail, t, sizeof(e.tail) / 4, true);
+    Between(e.root, to->root, t, sizeof(e.root) / 4, true);
+    if ((e.has_model & 2) && (to->has_model & 2)) {
+      next[0] = FrameBetween(base, e.anim, to->anim, t);
+      next[1] = FrameBetween(base, e.anim + kAnimSlot, to->anim + kAnimSlot, t);
+      if (std::memcmp(e.anim + kAnimSlot, to->anim + kAnimSlot, 8) == 0) Between(e.anim + kAnimBlend, to->anim + kAnimBlend, t, 1);
+      moved = true;
+    }
+  }
   std::memcpy(base + prop + 0x0C, e.pos, 12);
   std::memcpy(base + prop + 0x18, e.stan, 4);
   SetRooms(ctx, base, prop, e.rooms);
@@ -2122,7 +2603,10 @@ bool NetApplyVehicle(PPCContext& ctx, uint8_t* base, uint32_t prop) {
   const uint32_t root = model != 0 ? LD32(base, model + 0x10) : 0;
   if ((e.has_model & 1) && root != 0) {
     std::memcpy(base + root, e.root, std::min(kRootDataSize, ModelDataBytes(base, model)));
-    if ((e.has_model & 2) && ModelHasAnim(base, model)) std::memcpy(base + model + kAnimOffset, e.anim, kAnimSize);
+    if ((e.has_model & 2) && ModelHasAnim(base, model)) {
+      std::memcpy(base + model + kAnimOffset, e.anim, kAnimSize);
+      if (moved) SetFrames(ctx, base, model, next);
+    }
   }
   return true;
 }
@@ -2589,7 +3073,7 @@ void NetMenuTick(bool starting) {
   double delay = 0;
   for (const sockaddr_in& to : g_ending.to)
     for (const auto* pkt : {&g_ending.stats, &g_ending.result})
-      if (!pkt->empty() && ImpairPacket(delay))
+      if (!pkt->empty() && ImpairPacket(delay, pkt->size()))
         sendto(g_ending.sock, reinterpret_cast<const char*>(pkt->data()), int(pkt->size()), 0,
                reinterpret_cast<const sockaddr*>(&to), sizeof(to));
 }
@@ -2642,6 +3126,22 @@ int NetNoChannel() {
   if (g.other_version && (g.host || !g.acked)) return 2;
   if (!NetNoAnswer() || g.asked == std::chrono::steady_clock::time_point{}) return 0;
   return std::chrono::steady_clock::now() - g.asked >= std::chrono::seconds(12) ? 1 : 0;
+}
+int NetSlow() {
+  if (!g_net || !g.role_known) return -1;
+  if (!g.host) {
+    if (!g.acked) return -1;
+    const auto it = g.heard.find(0);
+    const bool quiet = it != g.heard.end() && std::chrono::steady_clock::now() - it->second.first > std::chrono::seconds(3);
+    return g.host_slow || quiet ? 0 : -1;
+  }
+  for (const auto& [player, l] : g.links) {
+    // Not one that has gone quiet: it left, or its game closed.
+    const auto it = g.heard.find(player);
+    const bool quiet = it == g.heard.end() || std::chrono::steady_clock::now() - it->second.first > std::chrono::seconds(3);
+    if (l.slow && !quiet) return player;
+  }
+  return -1;
 }
 int NetPort() { return REXCVAR_GET(ge_coop_net_port); }
 
@@ -2855,6 +3355,7 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
     HostSend(base);
     HostSendDamage(base);
   } else {
+    PlayFrame();
     ResolveGuards(ctx, base);
     ApplyEvents(ctx, base);
     if (!g.removals_held.empty() && !HoldRemovals(base)) {
@@ -2933,7 +3434,20 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
       if (!joined) SendTo(to, kMagic, sizeof(kMagic));
     }
   }
-  if (frame % 600 == 0)
+  if (frame % 600 == 0) {
+    const auto t = std::chrono::steady_clock::now();
+    const double ms = Ms(t - g.logged_at);
+    std::string links;
+    for (const auto& [player, l] : g.links)
+      links += fmt::format("; player {}: an update every {:.0f} ms, round trip {:.0f} ms, {:.0f} ms waiting", player,
+                           l.interval, l.base < 1e9 ? l.base : 0.0, l.wait);
+    if (!g.host && g.newest != 0)
+      links = fmt::format("; update {}, shown {:.0f} ms after it came, jitter {:.0f} ms", g.newest,
+                          double(ClockMs()) - g.clock_offset - g.play, g.jitter);
+    if (g.logged_at != std::chrono::steady_clock::time_point{})
+      REXKRNL_INFO("GECOOP net: {:.0f} kbit/s sent{}", double(g.sent_bytes - g.logged_bytes) * 8 / ms, links);
+    g.logged_bytes = g.sent_bytes;
+    g.logged_at = t;
     REXKRNL_INFO("GECOOP net: {} sent, {} received, {} clients, {} guards from host (frame {}), {} hits applied, "
                  "{} guards removed, {} Bond hits {}, {} guard shots {}, {} guards made during play {}, {} guard "
                  "events {}, {} vehicles, {} refused",
@@ -2941,8 +3455,9 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
                  g.host ? g.removed.size() : g.removals, g.host ? g.damage_sent : g.damage_applied,
                  g.host ? "sent" : "applied", g.shots, g.host ? "fired" : "shown",
                  g.host ? g.next_spawn : g.copies_made, g.host ? "numbered" : "copied",
-                 g.host ? g.next_event_seq - 1 : g.events_applied, g.host ? "sent" : "replayed", g.vehicles.size(),
+                 g.host ? g.next_event_seq - 1 : g.events_applied, g.host ? "sent" : "replayed", g.to ? g.to->records[1].size() / sizeof(VehicleEntry) : 0,
                  g.rejected);
+  }
   // Silence: a PC that stopped answering (left, crashed, or a broken link).
   const auto now = std::chrono::steady_clock::now();
   if (g.host) {
@@ -2959,6 +3474,7 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
       if (quiet >= 30) {
         REXKRNL_WARN("GECOOP net: player {} silent for {} s; no longer sent to (it joins again when it answers)",
                      player, quiet);
+        g.links.erase(player);
         it = g.clients.erase(it);
       } else {
         ++it;
@@ -2980,7 +3496,26 @@ bool NetApplyGuard(PPCContext& ctx, uint8_t* base, uint32_t prop) {
   if (key == g.host_of.end()) return false;
   const auto it = g.guards.find(key->second.first);
   if (it == g.guards.end() || it->second.spawn != key->second.second) return false;
-  const GuardEntry& e = it->second;
+  // As the host had it at the moment shown (PlayFrame).
+  const GuardEntry* from = g.from ? g.from->Guard(key->second) : nullptr;
+  const GuardEntry* to = g.to ? g.to->Guard(key->second) : nullptr;
+  if (!from) from = to;
+  GuardEntry e = from ? *from : it->second;
+  float next[2] = {};
+  bool moved = false;
+  if (const float t = g.between; from && to && to != from && t > 0) {
+    if (Near(e.pos, to->pos)) {
+      Between(e.pos, to->pos, t, 3);
+      Between(e.root + 0x04, to->root + 0x04, t, 4);        // ground, position
+      Between(e.root + 0x14, to->root + 0x14, t, 1, true);  // facing
+      Between(e.ground, to->ground, t, sizeof(e.ground) / 4);
+    }
+    next[0] = FrameBetween(base, e.anim, to->anim, t);
+    next[1] = FrameBetween(base, e.anim + kAnimSlot, to->anim + kAnimSlot, t);
+    if (std::memcmp(e.anim, to->anim, 8) == 0 && std::memcmp(e.anim + kAnimSlot, to->anim + kAnimSlot, 8) == 0)
+      Between(e.anim + kAnimBlend, to->anim + kAnimBlend, t, 1);
+    moved = true;
+  }
   if (const uint32_t c = LD32(base, prop + 8); c != 0) SetChrNumber(base, c, e.number);
   const uint32_t model = GuardModel(base, prop);
   // A guard the host made this frame has no animation yet (its AI sets one on
@@ -2996,6 +3531,7 @@ bool NetApplyGuard(PPCContext& ctx, uint8_t* base, uint32_t prop) {
   if (root != 0) {
     std::memcpy(base + root, e.root, kRootDataSize);
     std::memcpy(base + model + kAnimOffset, e.anim, kAnimSize);
+    if (moved) SetFrames(ctx, base, model, next);
   }
   const uint32_t chr = LD32(base, prop + 8);
   base[chr + 7] = e.action;
@@ -3021,14 +3557,23 @@ bool NetApplyGuard(PPCContext& ctx, uint8_t* base, uint32_t prop) {
   }
   // Shots the host's guard fired: set the hands' fire bits so this tick's
   // gunfire (sub_8212E1C8) fires them here too (flash, sound, tracer, bullet
-  // marks; the damage they do comes from the host). Shown once.
-  if (const auto f = g.fire_pending.find(e.prop); f != g.fire_pending.end()) {
-    base[chr + 0x13] |= f->second.bits & 0x0C;  // hidden is big-endian 16-bit at +0x12
-    base[chr + 4] = f->second.c0;
-    base[chr + 5] = f->second.c1;
-    g.fire_target[prop] = f->second.target;
-    g.fire_pending.erase(f);
-    ++g.shots;
+  // marks; the damage they do comes from the host). One frame of a volley per
+  // frame here; the gun's own counter goes on from the first.
+  if (const auto q = g.volleys.find({e.prop, e.spawn}); q != g.volleys.end()) {
+    State::Volley& v = q->second.front();
+    if (v.first == 0) {
+      v.first = 1;  // begun
+      if (v.frames & 0x5555) base[chr + 4] = v.c0;
+      if (v.frames & 0xAAAA) base[chr + 5] = v.c1;
+      g.fire_target[prop] = v.target;
+    }
+    if (v.frames & 3) {
+      base[chr + 0x13] |= uint8_t((v.frames & 1 ? 8 : 0) | (v.frames & 2 ? 4 : 0));  // hidden: big-endian 16-bit at +0x12
+      ++g.shots;
+    }
+    v.frames >>= 2;
+    if (v.frames == 0) q->second.pop_front();
+    if (q->second.empty()) g.volleys.erase(q);
   }
   return true;
 }

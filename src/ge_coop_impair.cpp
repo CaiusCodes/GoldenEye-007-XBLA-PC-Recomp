@@ -7,6 +7,7 @@
 #include "ge_coop.h"
 #include "ge_init.h"  // PPCContext + generated function decls
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -33,6 +34,12 @@ REXCVAR_DEFINE_INT32(ge_coop_test_loss_pct, 0, "Debug",
 REXCVAR_DEFINE_INT32(ge_coop_test_outage_ms, 0, "Debug",
                      "Co-op online, tests only: drop everything this PC sends for this long (starts when set)")
     .range(0, 600000);
+REXCVAR_DEFINE_INT32(ge_coop_test_kbps, 0, "Debug",
+                     "Co-op online, tests only: upload limit in kilobits a second (0 none); what does not fit waits")
+    .range(0, 1000000);
+REXCVAR_DEFINE_INT32(ge_coop_test_queue_ms, 15000, "Debug",
+                     "Co-op online, tests only: the longest wait with ge_coop_test_kbps; after it packets are dropped")
+    .range(0, 60000);
 
 namespace ge::coop {
 namespace {
@@ -52,6 +59,8 @@ std::mt19937 g_rng{20261219u};
 Clock::time_point g_outage_until{};
 uint32_t g_scratch = 0;  // guest memory for a held packet when it goes
 uint64_t g_dropped = 0, g_delayed = 0;
+Clock::time_point g_link_free{};  // when the limited upload has sent all it was given
+uint64_t g_bytes = 0;             // given to it, with the IP and UDP headers
 
 inline uint32_t LD32(uint8_t* b, uint32_t ga) {
   uint32_t v;
@@ -65,18 +74,28 @@ inline void ST32(uint8_t* b, uint32_t ga, uint32_t v) {
 
 bool Active() {
   return REXCVAR_GET(ge_coop_test_rtt_ms) > 0 || REXCVAR_GET(ge_coop_test_jitter_ms) > 0 ||
-         REXCVAR_GET(ge_coop_test_loss_pct) > 0 || Clock::now() < g_outage_until;
+         REXCVAR_GET(ge_coop_test_loss_pct) > 0 || REXCVAR_GET(ge_coop_test_kbps) > 0 || Clock::now() < g_outage_until;
 }
 
 // Under g_mutex. False: drop it.
-bool Decide(double& delay_ms) {
+bool Decide(double& delay_ms, size_t size) {
   if (Clock::now() < g_outage_until) return false;
+  double queue = 0;
+  g_bytes += size + 28;
+  if (const int kbps = REXCVAR_GET(ge_coop_test_kbps); kbps > 0) {
+    const auto now = Clock::now();
+    if (g_link_free < now) g_link_free = now;
+    queue = std::chrono::duration<double, std::milli>(g_link_free - now).count();
+    if (queue > REXCVAR_GET(ge_coop_test_queue_ms)) return false;
+    g_link_free += std::chrono::microseconds(int64_t(double(size + 28) * 8000.0 / kbps));
+  }
   const int loss = REXCVAR_GET(ge_coop_test_loss_pct);
   if (loss > 0 && std::uniform_int_distribution<int>(0, 9999)(g_rng) < loss * 100) return false;
   const double jitter = REXCVAR_GET(ge_coop_test_jitter_ms);
   delay_ms = REXCVAR_GET(ge_coop_test_rtt_ms) / 2.0;
   if (jitter > 0) delay_ms += std::uniform_real_distribution<double>(-jitter / 2, jitter / 2)(g_rng);
   if (delay_ms < 0) delay_ms = 0;
+  delay_ms += queue;
   return true;
 }
 
@@ -117,11 +136,11 @@ void FlushHeld(PPCContext& ctx, uint8_t* base) {
 
 }  // namespace
 
-bool ImpairPacket(double& delay_ms) {
+bool ImpairPacket(double& delay_ms, size_t size) {
   delay_ms = 0;
   std::lock_guard lock(g_mutex);
   if (!Active()) return true;
-  const bool keep = Decide(delay_ms);
+  const bool keep = Decide(delay_ms, size);
   ++(keep ? g_delayed : g_dropped);
   return keep;
 }
@@ -141,9 +160,11 @@ void ImpairFrame(PPCContext& ctx, uint8_t* base) {
   static auto last_log = Clock::now();
   if (Clock::now() - last_log > std::chrono::seconds(10) && (g_dropped || g_delayed)) {
     last_log = Clock::now();
-    REXKRNL_INFO("GECOOP test network: {} packets held, {} dropped, {} waiting (rtt {} ms, jitter {} ms, loss {}%)",
+    REXKRNL_INFO("GECOOP test network: {} packets held, {} dropped, {} waiting (rtt {} ms, jitter {} ms, loss {}%), "
+                 "{} KB sent, upload queue {:.0f} ms",
                  g_delayed, g_dropped, g_held.size(), REXCVAR_GET(ge_coop_test_rtt_ms),
-                 REXCVAR_GET(ge_coop_test_jitter_ms), REXCVAR_GET(ge_coop_test_loss_pct));
+                 REXCVAR_GET(ge_coop_test_jitter_ms), REXCVAR_GET(ge_coop_test_loss_pct),
+                 g_bytes / 1024, std::max(0.0, std::chrono::duration<double, std::milli>(g_link_free - Clock::now()).count()));
   }
 }
 
@@ -170,7 +191,7 @@ extern "C" REX_FUNC(sub_823BD588) {
     return;
   }
   double delay = 0;
-  const bool keep = Decide(delay);
+  const bool keep = Decide(delay, len);
   ++(keep ? g_delayed : g_dropped);
   if (keep) {
     Held h;

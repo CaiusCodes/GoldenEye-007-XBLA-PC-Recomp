@@ -862,6 +862,19 @@ extern "C" REX_FUNC(sub_820CC0D0) {
   g_obj_eval = was;
 }
 
+// The floor's height at (x, z) on a tile. Asked without a tile it read address
+// 6 and the game closed: seen once on a guest, a second after another player's
+// connection was lost (2026-12-29). No height then.
+extern "C" REX_FUNC(sub_821108B0) {
+  if (ctx.r3.u32 == 0) {
+    static int logged = 0;
+    if (logged++ < 20) REXKRNL_WARN("GECOOP floor height asked without a tile (from {:08X})", uint32_t(ctx.lr));
+    ctx.f1.f64 = 0;
+    return;
+  }
+  __imp__sub_821108B0(ctx, base);
+}
+
 // Also the level script's "has Bond collected this object" (AI command 86,
 // the call returning to 0x82133164), on every PC: any Bond counts.
 extern "C" REX_FUNC(sub_820C1630) {
