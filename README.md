@@ -148,7 +148,7 @@ Play on your home network, or over the internet with a free virtual LAN such as 
 1. One player chooses **Multiplayer → LAN or Virtual LAN → Create Match**.
 2. The others choose **Join Match**.
 3. **For more than 4 players,** the host raises **Max Players** to 6 or 8 on the match settings page.
-4. **For co-op,** the host selects **Co-op (Experimental)** on the same page and picks a mission. Co-op is for up to 4 players.
+4. **For co-op,** the host selects **Scenario** on the same page, chooses **Co-op Campaign (Experimental)** at the bottom of the list and picks a mission. Co-op is for up to 4 players.
 
 Co-op and matches for more than 4 are new, so expect some rough edges, and please tell us what goes wrong. If you can't see each other's match, [Multiplayer setup](docs/multiplayer.md) has the steps and firewall help.
 

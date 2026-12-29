@@ -285,6 +285,13 @@ name = "ge_pad_settings_select"
 registers = ["r11"]
 after_instruction = true
 
+# Scenario list (menu 20): co-op as the last choice (ge_native_menu.cpp)
+[[midasm_hook]]
+address = 0x820FAB6C
+name = "ge_scenario_draw_coop"
+registers = []
+after_instruction = false
+
 # LAN join screen: a Refresh row (ge_native_menu.cpp)
 [[midasm_hook]]
 address = 0x82101C50

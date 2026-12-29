@@ -173,11 +173,11 @@ A match holds 4 players unless the host raises Max Players to 6 or 8 on the
 match settings page. For more than 4, every player needs 0.9.10 or later.
 
 Co-op missions (Experimental): two to four players can play the solo
-missions together, each on their own PC. The host selects
-"Co-op (Experimental): Off" on the match settings page to turn it on, then
-picks the mission, difficulty, respawns and shared or separate pickups. Every
-player needs the same version. Please report what goes wrong, with the log
-from each PC.
+missions together, each on their own PC. The host selects Scenario on the
+match settings page, chooses "Co-op Campaign (Experimental)" at the bottom
+of the list, then picks the mission, difficulty, respawns and shared or
+separate pickups. Every player needs the same version. Please report what
+goes wrong, with the log from each PC.
 
 Still no matches?
   - Check Help & Options > LAN Play > This PC's Address. On

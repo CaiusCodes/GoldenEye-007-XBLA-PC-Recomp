@@ -164,7 +164,7 @@ Not run: 60 minutes, 4 players in the soak, CPU/GPU load per copy (all copies sh
 
 ## 8. Co-op rules (2026-12-20, two copies: host + guest)
 
-Lobby rows on the host's settings page (row centres in menu units for `NET_LOBBY`: co-op off row 100,245; when on,
+Lobby rows on the host's settings page (row centres in menu units for `NET_LOBBY`: co-op on = Scenario 100,145 then 100,292; when on,
 Mission 100,165, Difficulty 100,185, Respawns 100,205, Pickups 100,225). Without the lobby (rig `NET_STAGE`),
 the test cvars `ge_coop_respawns` / `ge_coop_shared_pickups` set the same rules.
 

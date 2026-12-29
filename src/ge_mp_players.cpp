@@ -343,10 +343,15 @@ extern "C" REX_FUNC(sub_820F6680) {
   __imp__sub_820F6680(ctx, base);
   KeepLimit(base, limit, scenario);
 }
+namespace ge {
+void ScenarioListUpdate(PPCContext& ctx, uint8_t* base, void (*game_update)(PPCContext&, uint8_t*));  // ge_native_menu.cpp
+}
 extern "C" REX_FUNC(sub_82104AD0) {
-  const uint32_t limit = LD32(base, kMatchMax), scenario = LD32(base, kMatchScenario);
-  __imp__sub_82104AD0(ctx, base);
-  KeepLimit(base, limit, scenario);
+  ge::ScenarioListUpdate(ctx, base, [](PPCContext& c, uint8_t* b) {
+    const uint32_t limit = LD32(b, kMatchMax), scenario = LD32(b, kMatchScenario);
+    __imp__sub_82104AD0(c, b);
+    KeepLimit(b, limit, scenario);
+  });
 }
 // "Max Players: 8" on the host's page as "5/8", how many are in: a System Link
 // lobby only, split screen keeps the number.

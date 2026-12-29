@@ -19,10 +19,10 @@ A match holds 4 players unless the host raises **Max Players** to 6 or 8 on the 
 
 Two to four players can play the solo missions together, each on their own PC with a full screen. It uses the same LAN or virtual LAN as a normal match, and every player needs the same version of the game.
 
-1. The host creates a match as above and selects **Co-op (Experimental): Off** on the match settings page to turn it on.
+1. The host creates a match as above and selects **Scenario** on the match settings page, then **Co-op Campaign (Experimental)** at the bottom of the list.
 2. The host picks the mission, difficulty, respawns (unlimited, none, or a number per player) and whether pickups are shared or separate, then starts the match from the lobby.
 
-Co-op is off unless the host turns it on. It is new, and so far it has mostly been tested by script, so please report what goes wrong, with the log from each PC. There is no split-screen co-op.
+Any other scenario turns co-op off again. Co-op is new, and so far it has mostly been tested by script, so please report what goes wrong, with the log from each PC. There is no split-screen co-op.
 
 ## Still can't see the match?
 

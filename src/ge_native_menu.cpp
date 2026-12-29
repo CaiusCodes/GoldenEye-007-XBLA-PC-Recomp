@@ -3578,12 +3578,13 @@ extern "C" REX_FUNC(sub_82144920) {
 // drawn by sub_82100E00 with r4 = 1) and the lobby that follows (menu 31: the
 // same rows with r4 = 0, read-only).
 //
-// The host's page gets a row "Co-op (Experimental): Off". Selecting it turns co-op
-// on; the page then shows Max Players, Co-op (Experimental): On, Mission (the 20 solo
-// missions: select or right for the next, left for the one before) and
-// Difficulty, in place of Scenario, Game Length, Level, Weapons and the match
-// options, which a co-op mission does not use. Co-op sets Scenario to Normal and
-// Game Length to No Limit, so no match clock or kill limit can end a mission.
+// Co-op is the last choice on the host's Scenario list (menu 20, below). With it
+// picked, the page shows Max Players, Scenario: Co-op (Experimental), Mission (the
+// 20 solo missions: select or right for the next, left for the one before),
+// Difficulty, Respawns and Pickups, in place of Game Length, Level, Weapons and
+// the match options, which a co-op mission does not use. Scenario opens the list
+// again; any other choice there turns co-op off. To the game itself co-op is
+// Normal with No Limit, so no match clock or kill limit can end a mission.
 //
 // The other PCs learn the choice from the host's player in the match: its
 // shared number (player+1804, value at +12, set with sub_82177480), the one
@@ -3627,7 +3628,11 @@ constexpr float kLobbyLabelX = 50.0f, kLobbyValueX = 160.0f;
 constexpr float kLobbyValueGap = 12.0f;    // least space between a label and its value
 constexpr float kLobbyRowsRight = 388.0f;  // right of it: the NEXT / PREVIOUS tabs
 constexpr float kLobbyRowsTop = 95.0f;     // above it: the players' name tabs
-constexpr int kCoopOffRow = 6;             // "Co-op (Experimental): Off": under "N More Options Selected"
+constexpr int kMatchNoteRow = 6;           // "Recommended Max:": under "N More Options Selected"
+constexpr const char* kCoopScenario = "Co-op Campaign (Experimental)";  // on the Scenario list
+constexpr const char* kCoopScenarioShort = "Co-op (Experimental)";       // on the page and in the lobby, clear of the crest
+constexpr uint32_t kMenuRequest = 0x8272B364u;  // the page to open next
+constexpr uint32_t kMenuScenario = 20u;         // the Scenario list
 constexpr uint32_t kTxtCoopFirst = 0xF0A0u;  // 0xF0A0..0xF0AF: the co-op rows' texts
 constexpr uint32_t kTxtMaxPlayers = 0x9D37u;  // the game's "Max Players:"
 
@@ -3637,7 +3642,7 @@ int g_coop_respawns = 0;            // index in kCoopRespawns
 bool g_coop_separate_pickups = false;
 uint32_t g_coop_seen = 0;  // the host's shared number as this PC last read it
 
-enum CoopAction { kActNone, kActMaxPlayers, kActToggle, kActMission, kActDifficulty, kActRespawns, kActPickups };
+enum CoopAction { kActNone, kActMaxPlayers, kActScenario, kActMission, kActDifficulty, kActRespawns, kActPickups };
 struct CoopRow {
   std::string label;   // empty: the game's own text kTxtMaxPlayers
   std::string value;
@@ -3696,7 +3701,6 @@ std::vector<CoopRow> BuildCoopRows(bool editable, uint32_t v, uint32_t max_playe
   std::vector<CoopRow> rows;
   const bool on = CoopVarOn(v);
   if (editable && !on) {
-    rows.push_back({"Co-op (Experimental):", "Off", kActToggle});
     if (suggested != 0) rows.push_back({"Recommended Max:", fmt::format("{}", suggested), kActNone});
     return rows;
   }
@@ -3707,13 +3711,14 @@ std::vector<CoopRow> BuildCoopRows(bool editable, uint32_t v, uint32_t max_playe
   const std::string pickups = kCoopPickups[CoopVarSeparatePickups(v) ? 1 : 0];
   if (editable) {
     rows.push_back({"", std::to_string(max_players), kActMaxPlayers});
-    rows.push_back({"Co-op (Experimental):", "On", kActToggle});
+    rows.push_back({"Scenario:", kCoopScenarioShort, kActScenario});
     rows.push_back({"Mission:", mission, kActMission});
     rows.push_back({"Difficulty:", difficulty, kActDifficulty});
     rows.push_back({"Respawns:", respawns, kActRespawns});
     rows.push_back({"Pickups:", pickups, kActPickups});
   } else {
-    rows.push_back({"Co-op (Experimental):", mission, kActNone});
+    rows.push_back({"Scenario:", kCoopScenarioShort, kActNone});
+    rows.push_back({"Mission:", mission, kActNone});
     rows.push_back({"Difficulty:", difficulty, kActNone});
     rows.push_back({"Respawns:", respawns, kActNone});
     rows.push_back({"Pickups:", pickups, kActNone});
@@ -3721,9 +3726,9 @@ std::vector<CoopRow> BuildCoopRows(bool editable, uint32_t v, uint32_t max_playe
   return rows;
 }
 
-// Row y of row i of a list: the off row sits under the game's rows.
+// Row y of row i of a list: without co-op, the note sits under the game's rows.
 float CoopRowY(bool on, int i) {
-  return kLobbyRowY0 + kLobbyRowStep * static_cast<float>(on ? i : kCoopOffRow + i);
+  return kLobbyRowY0 + kLobbyRowStep * static_cast<float>(on ? i : kMatchNoteRow + i);
 }
 
 // The row the cursor points at, as the game's page decides it: a row reaches
@@ -3743,7 +3748,7 @@ void DrawCoopRows(PPCContext& ctx, uint8_t* base, const std::vector<CoopRow>& ro
                   uint32_t alpha) {
   if (!EnsureGuestBlocks(base)) return;
   GuestFrame frame(ctx);
-  // "Co-op (Experimental):" is wider than the game's label column: the values move right of the widest label.
+  // The values move right of the widest label if one is wider than the game's label column.
   float value_x = kLobbyValueX;
   std::vector<float> widths;
   for (size_t i = 0; i < rows.size(); ++i) {
@@ -3894,7 +3899,7 @@ extern "C" REX_FUNC(sub_82100E00) {
   }
   const std::vector<CoopRow> rows = BuildCoopRows(editable && host, v, max_players, ge::mp::SuggestedPlayers(base));
   const bool on = CoopVarOn(v);
-  if (!on) __imp__sub_82100E00(ctx, base);  // the game's rows, then the off row under them
+  if (!on) __imp__sub_82100E00(ctx, base);  // the game's rows, then the note under them
   const int hover = editable ? CoopRowAtCursor(base, on, static_cast<int>(rows.size())) : -1;
   DrawCoopRows(ctx, base, rows, on, hover, editable ? 255u : 112u);
   ctx = entry;
@@ -3918,7 +3923,7 @@ extern "C" REX_FUNC(sub_82100738) {
   const std::vector<CoopRow> rows = BuildCoopRows(true, CoopVarValue(), LD32(base, kMatchMaxPlayers), 0);
   const int row = CoopRowAtCursor(base, g_coop_on, static_cast<int>(rows.size()));
   const float x = LDF32(base, kCursorX), y = LDF32(base, kCursorY);
-  const bool in_rows = g_coop_on ? (x <= kLobbyRowsRight && y >= kLobbyRowsTop) : row >= 0;
+  const bool in_rows = g_coop_on && x <= kLobbyRowsRight && y >= kLobbyRowsTop;
   int step = 0;
   bool select = false;
   if (in_rows) {
@@ -3928,23 +3933,15 @@ extern "C" REX_FUNC(sub_82100738) {
   if (!select && step == 0) {
     ctx = entry;
     __imp__sub_82100738(ctx, base);
-    if (g_coop_on || row >= 0) ST32(base, kLobbyHover, 0xFFFFFFFFu);  // no game row lit under ours
+    if (g_coop_on) ST32(base, kLobbyHover, 0xFFFFFFFFu);  // no game row lit under ours
     ctx = entry;
     return;
   }
   if (row >= 0) {
     const int dir = step != 0 ? step : 1;
     switch (rows[row].action) {
-      case kActToggle:
-        // Not once others are in a match made for more than four.
-        if (!g_coop_on && ge::mp::Large() && LD32(base, kPlayersHere) > 1) break;
-        g_coop_on = !g_coop_on;
-        if (g_coop_on) {
-          KeepMatchBefore(ctx, base);
-          KeepCoopMatchRules(ctx, base);
-        } else {
-          PutMatchBack(ctx, base);
-        }
+      case kActScenario:  // left and right do nothing here
+        if (select) ST32(base, kMenuRequest, kMenuScenario);
         break;
       case kActMaxPlayers: {
         const uint32_t n = LD32(base, kMatchMaxPlayers);
@@ -3967,11 +3964,101 @@ extern "C" REX_FUNC(sub_82100738) {
       case kActNone:
         break;
     }
-    if (rows[row].action != kActNone) PlaySelectSound(ctx, base);
+    if (rows[row].action != kActNone && (select || rows[row].action != kActScenario)) PlaySelectSound(ctx, base);
   }
   ST32(base, kLobbyHover, 0xFFFFFFFFu);
   ctx = entry;
 }
+
+// The Scenario list (menu 20: draw sub_820FA7F0, update sub_82104AD0): seven
+// rows from y 131, 22 apart; the hovered one is the last whose top the cursor
+// is below. Co-op is an eighth row under them, for the host of a network match.
+namespace {
+constexpr uint32_t kScenarioHover = 0x8272C2E0u;    // -1 none, 0..6 the game's rows
+constexpr uint32_t kScenarioBackTab = 0x82F60FA8u;  // the cursor is on PREVIOUS
+constexpr int kGameScenarios = 7;
+constexpr int kCoopScenarioRow = kGameScenarios;
+constexpr float kScenarioX = 57.0f, kScenarioY0 = 131.0f, kScenarioStep = 22.0f;
+constexpr uint32_t kTxtCoopScenario = kTxtCoopFirst;
+
+// Not once others are in a match made for more than four.
+bool CoopCanBePicked(uint8_t* base) { return g_coop_on || !ge::mp::Large() || LD32(base, kPlayersHere) <= 1; }
+
+int ScenarioRowAtCursor(uint8_t* base) {
+  const float row = (LDF32(base, kCursorY) - kScenarioY0) / kScenarioStep;
+  return std::clamp(static_cast<int>(row), 0, kCoopScenarioRow);
+}
+}  // namespace
+
+// Draw, after the game's rows and before the page's tabs and cursor (0x820FAB6C).
+void ge_scenario_draw_coop() {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  if (!EnsureGuestBlocks(base)) return;
+  const PPCContext saved = *ctx;
+  {
+    GuestFrame frame(*ctx);
+    if (InNetSession(*ctx, base) && IsHost(*ctx, base)) {
+      SetCustomText(base, kTxtCoopScenario, kCoopScenario);
+      const uint32_t text = LookupText(*ctx, base, kTxtCoopScenario);
+      const float y = kScenarioY0 + kScenarioStep * kCoopScenarioRow;
+      if (static_cast<int32_t>(LD32(base, kScenarioHover)) == kCoopScenarioRow) {
+        int w = 0, h = 0;
+        MeasureText(*ctx, base, frame.sp, text, w, h);
+        DrawBox(*ctx, base, 50, kScenarioX - 2.0f, y - 1.0f, kScenarioX + 3.0f + static_cast<float>(w), y + 14.0f);
+      }
+      DrawText(*ctx, base, frame.sp, text, kScenarioX, y, CoopCanBePicked(base) ? 255u : 112u);
+    }
+  }
+  *ctx = saved;
+}
+
+// Update, around the game's own (from ge_mp_players.cpp's sub_82104AD0).
+namespace ge {
+void ScenarioListUpdate(PPCContext& ctx, uint8_t* base, void (*game_update)(PPCContext&, uint8_t*)) {
+  const PPCContext entry = ctx;
+  if (!InNetSession(ctx, base) || !IsHost(ctx, base)) {
+    ctx = entry;
+    game_update(ctx, base);
+    return;
+  }
+  // The game acts on the row it found the frame before, and knows seven.
+  const bool on_coop = static_cast<int32_t>(LD32(base, kScenarioHover)) == kCoopScenarioRow;
+  const bool select = LD32(base, kScenarioBackTab) == 0 && ButtonPressed(ctx, base, kSelectMask);
+  if (select && on_coop) {
+    if (CoopCanBePicked(base)) {
+      if (!g_coop_on) KeepMatchBefore(ctx, base);
+      g_coop_on = true;
+      ST32(base, kScenarioHover, 0);  // for the game it is Normal: it sets that and leaves the page
+      ctx = entry;
+      game_update(ctx, base);
+      const PPCContext after = ctx;
+      KeepCoopMatchRules(ctx, base);
+      PublishCoopChoice(ctx, base);
+      ctx = after;
+    } else {
+      ctx = entry;  // greyed out: nothing happens
+    }
+    return;
+  }
+  if (select && g_coop_on && LD32(base, kScenarioHover) < kGameScenarios) {
+    // Another scenario: the match is what it was before co-op, then the game
+    // changes its scenario as it always does.
+    g_coop_on = false;
+    PutMatchBack(ctx, base);
+    ge::mp::MenuTick(base, false);  // its most players
+    PublishCoopChoice(ctx, base);
+  }
+  if (on_coop) ST32(base, kScenarioHover, kGameScenarios - 1);
+  ctx = entry;
+  game_update(ctx, base);
+  const PPCContext after = ctx;
+  if (LD32(base, kScenarioBackTab) == 0 && LD32(base, kScenarioHover) == kGameScenarios - 1 &&
+      ScenarioRowAtCursor(base) == kCoopScenarioRow) {
+    ST32(base, kScenarioHover, kCoopScenarioRow);
+  }
+  ctx = after;
+}
+}  // namespace ge
 
 namespace ge::coop {
 LobbyChoice ReadLobbyChoice(PPCContext& ctx, uint8_t* base) {
