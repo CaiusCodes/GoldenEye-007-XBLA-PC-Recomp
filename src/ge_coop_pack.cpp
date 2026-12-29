@@ -8,6 +8,9 @@ namespace {
 constexpr int kProbBits = 11, kMove = 4;
 constexpr uint32_t kTop = 1u << 24;
 constexpr size_t kMaxWords = 128;  // words in a record at most
+// Zero bytes the writer may have left off the end (Flush): seldom over 5, 22 at
+// most in tests. A reader further past the end is reading garbage.
+constexpr size_t kMaxPast = 64;
 
 using Prob = uint16_t;
 constexpr Prob kHalf = 1 << (kProbBits - 1);
@@ -201,7 +204,7 @@ bool UnpackLists(const uint8_t* in, size_t size, const PackList* before, const s
     size_t hint = 0, count = 0;
     out[l].clear();
     while (c.Bit(m.more, false)) {
-      if (++count > max_count || c.past > 16) return false;
+      if (++count > max_count || c.past > kMaxPast) return false;
       uint8_t rec[kMaxWords * 4] = {};
       const uint8_t* prev = count > 1 ? out[l].data() + (count - 2) * rs : nullptr;
       const uint8_t* base = KeyAndBase(c, m, rec, prev, before[l], rs, hint);
@@ -210,7 +213,7 @@ bool UnpackLists(const uint8_t* in, size_t size, const PackList* before, const s
       out[l].insert(out[l].end(), rec, rec + rs);
     }
   }
-  return c.past <= 16;
+  return c.past <= kMaxPast;
 }
 
 uint32_t PackHash(const uint8_t* data, size_t size, uint32_t hash) {

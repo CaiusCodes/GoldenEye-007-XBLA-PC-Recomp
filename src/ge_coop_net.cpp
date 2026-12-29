@@ -3054,7 +3054,11 @@ static std::chrono::steady_clock::time_point g_port_next;
 // but not the result: Game Over instead of its report, and nothing saved.
 struct Ending {
   Socket sock = kNoSocket;
-  std::vector<sockaddr_in> to;
+  struct Guest {
+    sockaddr_in addr;
+    uint16_t run[2];  // Header::run and echo: without them the guest takes it for an old packet
+  };
+  std::vector<Guest> to;
   std::vector<uint8_t> result, stats;
   std::chrono::steady_clock::time_point until, next;
 } g_ending;
@@ -3071,11 +3075,13 @@ void NetMenuTick(bool starting) {
   if (now < g_ending.next) return;
   g_ending.next = now + std::chrono::milliseconds(150);
   double delay = 0;
-  for (const sockaddr_in& to : g_ending.to)
-    for (const auto* pkt : {&g_ending.stats, &g_ending.result})
-      if (!pkt->empty() && ImpairPacket(delay, pkt->size()))
-        sendto(g_ending.sock, reinterpret_cast<const char*>(pkt->data()), int(pkt->size()), 0,
-               reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+  for (const auto& to : g_ending.to)
+    for (auto* pkt : {&g_ending.stats, &g_ending.result}) {
+      if (pkt->size() < sizeof(Header) || !ImpairPacket(delay, pkt->size())) continue;
+      std::memcpy(pkt->data() + offsetof(Header, run), to.run, sizeof(to.run));
+      sendto(g_ending.sock, reinterpret_cast<const char*>(pkt->data()), int(pkt->size()), 0,
+             reinterpret_cast<const sockaddr*>(&to.addr), sizeof(to.addr));
+    }
 }
 
 void NetStageStart(uint8_t* base) {
@@ -3084,7 +3090,7 @@ void NetStageStart(uint8_t* base) {
   if (!g_net && g.host && g.sock != kNoSocket && !g.clients.empty() && !g.result_packet.empty()) {
     const auto now = std::chrono::steady_clock::now();
     g_ending = {g.sock, {}, g.result_packet, g.stats_packet, now + std::chrono::seconds(20), now};
-    for (const auto& [player, addr] : g.clients) g_ending.to.push_back(addr);
+    for (const auto& [player, addr] : g.clients) g_ending.to.push_back({addr, {Run(), g.run_of[AddressKey(addr)]}});
     g.sock = kNoSocket;
   }
   Close();
@@ -3128,7 +3134,7 @@ int NetNoChannel() {
   return std::chrono::steady_clock::now() - g.asked >= std::chrono::seconds(12) ? 1 : 0;
 }
 int NetSlow() {
-  if (!g_net || !g.role_known) return -1;
+  if (!g_net || !g.role_known || g.result != 0) return -1;  // (at the end the host may already have left)
   if (!g.host) {
     if (!g.acked) return -1;
     const auto it = g.heard.find(0);
