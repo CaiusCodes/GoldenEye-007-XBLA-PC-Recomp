@@ -188,6 +188,9 @@ Still no matches?
     When every PC has 0.9.9 or later, the players find an address that works
     by themselves; if a match still can't be joined, disconnect it, or set
     LAN Address to the home network on that PC.
+  - PCs joined by a cable or a switch with no router work when every PC has a
+    version newer than 0.9.10 (addresses that start with 169.254). Older
+    versions show 127.0.0.1 as This PC's Address and can't join each other.
   - The game talks over UDP ports 1000 and 1001 (31000 and 31001 on Linux),
     and 41007 for co-op missions. Other firewall or
     antivirus programs must allow those too.

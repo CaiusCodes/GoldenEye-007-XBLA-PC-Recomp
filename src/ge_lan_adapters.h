@@ -12,8 +12,9 @@ struct LanAdapter {
   std::string name;  // Windows' name for the adapter ("Radmin VPN", "Wi-Fi", ...)
 };
 
-// Adapters that are up, with an IPv4 address that is not loopback or
-// link-local (169.254), in Windows' order. The same set the LAN code uses.
+// Adapters that are up, with an IPv4 address that is not loopback, in Windows'
+// order, those without a router's address (169.254) last. The same set the LAN
+// code uses.
 std::vector<LanAdapter> ListLanAdapters();
 
 std::string FormatIPv4(uint32_t host_order);

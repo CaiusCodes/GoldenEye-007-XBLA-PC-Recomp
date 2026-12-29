@@ -9,7 +9,7 @@
 namespace ge {
 
 std::vector<LanAdapter> ListLanAdapters() {
-  std::vector<LanAdapter> out;
+  std::vector<LanAdapter> out, link_local;
   ULONG size = 16 * 1024;
   std::vector<unsigned char> buffer;
   ULONG result = ERROR_BUFFER_OVERFLOW;
@@ -34,10 +34,11 @@ std::vector<LanAdapter> ListLanAdapters() {
       if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
       const uint32_t addr =
           ntohl(reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr)->sin_addr.s_addr);
-      if (addr == 0 || (addr >> 24) == 127 || (addr >> 16) == 0xA9FE) continue;
-      out.push_back({addr, name});
+      if (addr == 0 || (addr >> 24) == 127) continue;
+      ((addr >> 16) == 0xA9FE ? link_local : out).push_back({addr, name});
     }
   }
+  out.insert(out.end(), link_local.begin(), link_local.end());
   return out;
 }
 

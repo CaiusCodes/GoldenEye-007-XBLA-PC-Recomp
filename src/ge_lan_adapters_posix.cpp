@@ -15,7 +15,7 @@
 namespace ge {
 
 std::vector<LanAdapter> ListLanAdapters() {
-  std::vector<LanAdapter> out, no_broadcast;
+  std::vector<LanAdapter> out, no_broadcast, link_local;
   ifaddrs* list = nullptr;
   if (getifaddrs(&list) != 0) return out;
   for (ifaddrs* a = list; a; a = a->ifa_next) {
@@ -29,11 +29,13 @@ std::vector<LanAdapter> ListLanAdapters() {
       continue;
     }
     const uint32_t addr = ntohl(reinterpret_cast<const sockaddr_in*>(a->ifa_addr)->sin_addr.s_addr);
-    if (addr == 0 || (addr >> 24) == 127 || (addr >> 16) == 0xA9FE) continue;
-    ((flags & IFF_BROADCAST) ? out : no_broadcast).push_back({addr, name});
+    if (addr == 0 || (addr >> 24) == 127) continue;
+    ((addr >> 16) == 0xA9FE ? link_local : (flags & IFF_BROADCAST) ? out : no_broadcast)
+        .push_back({addr, name});
   }
   freeifaddrs(list);
   out.insert(out.end(), no_broadcast.begin(), no_broadcast.end());
+  out.insert(out.end(), link_local.begin(), link_local.end());
   return out;
 }
 

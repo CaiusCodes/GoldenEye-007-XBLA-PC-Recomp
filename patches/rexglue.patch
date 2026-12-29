@@ -7573,10 +7573,10 @@ index 2b222da5..a8ef2f3d 100644
      }
 diff --git a/src/kernel/xam/ge_lan.cpp b/src/kernel/xam/ge_lan.cpp
 new file mode 100644
-index 00000000..477d5e7f
+index 00000000..6ae0cdcc
 --- /dev/null
 +++ b/src/kernel/xam/ge_lan.cpp
-@@ -0,0 +1,622 @@
+@@ -0,0 +1,637 @@
 +#if defined(_WIN32)
 +#include <winsock2.h>
 +#include <ws2tcpip.h>
@@ -7619,8 +7619,16 @@ index 00000000..477d5e7f
 +  uint32_t mask;       // host order
 +};
 +
++// 169.254.x.x: the address a PC gives itself when nothing on the network hands
++// any out (two PCs on a cable or a switch, no router). It works between them.
++bool IsLinkLocal(uint32_t a) {
++  return (a >> 16) == 0xA9FE;
++}
++
++// Link-local addresses come last: LocalAddress() takes the front, and an
++// adapter without a real address is often one that leads nowhere.
 +std::vector<AdapterAddress> EnumerateAdapters() {
-+  std::vector<AdapterAddress> out;
++  std::vector<AdapterAddress> out, link_local;
 +#if defined(_WIN32)
 +  SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 +  if (s == INVALID_SOCKET) return out;
@@ -7634,16 +7642,16 @@ index 00000000..477d5e7f
 +      if (!(it.iiFlags & IFF_UP) || (it.iiFlags & IFF_LOOPBACK)) continue;
 +      const uint32_t addr = ntohl(it.iiAddress.AddressIn.sin_addr.s_addr);
 +      const uint32_t mask = ntohl(it.iiNetmask.AddressIn.sin_addr.s_addr);
-+      if (addr == 0 || (addr >> 16) == 0xA9FE) continue;  // none / link-local 169.254
-+      out.push_back({addr, (addr & mask) | ~mask, mask});
++      if (addr == 0) continue;
++      (IsLinkLocal(addr) ? link_local : out).push_back({addr, (addr & mask) | ~mask, mask});
 +    }
 +  }
 +  closesocket(s);
 +#else
 +  // From PR #14 (Sojiroh): only adapters that are up and running, without
-+  // container / VM bridges (docker, br-, virbr, veth) and link-local
-+  // addresses; adapters that can broadcast (LAN, Wi-Fi, bridged VPNs) come
-+  // before point-to-point ones, since LocalAddress() takes the front.
++  // container / VM bridges (docker, br-, virbr, veth); adapters that can
++  // broadcast (LAN, Wi-Fi, bridged VPNs) come before point-to-point ones, since
++  // LocalAddress() takes the front.
 +  std::vector<AdapterAddress> no_broadcast;
 +  ifaddrs* list = nullptr;
 +  if (getifaddrs(&list) == 0) {
@@ -7660,12 +7668,14 @@ index 00000000..477d5e7f
 +        continue;
 +      }
 +      const uint32_t addr = ntohl(reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr);
-+      if (addr == 0 || (addr >> 16) == 0xA9FE) continue;  // none / link-local 169.254
++      if (addr == 0) continue;
 +      const uint32_t mask =
 +          it->ifa_netmask ? ntohl(reinterpret_cast<sockaddr_in*>(it->ifa_netmask)->sin_addr.s_addr)
 +                          : 0xFFFFFF00u;
 +      const AdapterAddress adapter{addr, (addr & mask) | ~mask, mask};
-+      if (flags & IFF_BROADCAST) {
++      if (IsLinkLocal(addr)) {
++        link_local.push_back(adapter);
++      } else if (flags & IFF_BROADCAST) {
 +        out.push_back(adapter);
 +      } else {
 +        no_broadcast.push_back(adapter);
@@ -7675,6 +7685,7 @@ index 00000000..477d5e7f
 +  }
 +  out.insert(out.end(), no_broadcast.begin(), no_broadcast.end());
 +#endif
++  out.insert(out.end(), link_local.begin(), link_local.end());
 +  return out;
 +}
 +
@@ -7713,7 +7724,7 @@ index 00000000..477d5e7f
 +      if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
 +      const uint32_t addr =
 +          ntohl(reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr)->sin_addr.s_addr);
-+      if (addr != 0 && (addr >> 16) != 0xA9FE) return addr;
++      if (addr != 0 && !IsLinkLocal(addr)) return addr;
 +    }
 +  }
 +#endif
@@ -7760,6 +7771,9 @@ index 00000000..477d5e7f
 +    }
 +  }
 +  if (adapters.empty()) return {0x7F000001u, "no network found"};
++  if (IsLinkLocal(adapters.front().address)) {
++    return {adapters.front().address, "network without a router"};
++  }
 +  return {adapters.front().address, "first network (none has an internet connection)"};
 +}
 +
@@ -8009,12 +8023,13 @@ index 00000000..477d5e7f
 +                     [&](const Heard& h) { return h.address == address && now - h.last <= age; });
 +}
 +
-+// Home networks and virtual LANs (Radmin 26.x, Hamachi 25.x, Tailscale 100.64/10):
-+// an address of the open internet is not passed on.
++// Home networks, networks without a router (169.254) and virtual LANs (Radmin
++// 26.x, Hamachi 25.x, Tailscale 100.64/10): an address of the open internet is
++// not passed on.
 +bool IsPrivateAddress(uint32_t a) {
 +  const uint32_t top = a >> 24;
 +  return top == 10 || top == 25 || top == 26 || (a >> 16) == 0xC0A8 || (a >> 20) == 0xAC1 ||
-+         (a >> 22) == (0x64400000u >> 22);
++         (a >> 22) == (0x64400000u >> 22) || IsLinkLocal(a);
 +}
 +
 +constexpr uint8_t kOtherAddressesTag[4] = {'G', 'E', 'A', '1'};
