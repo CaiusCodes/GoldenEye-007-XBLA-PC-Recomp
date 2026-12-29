@@ -742,11 +742,13 @@ void SendHeld() {
   const bool all = !ImpairOn();
   auto keep = g.held.begin();
   for (auto it = g.held.begin(); it != g.held.end(); ++it) {
-    if (all || it->due <= now)
+    if (all || it->due <= now) {
       sendto(g.sock, reinterpret_cast<const char*>(it->data.data()), int(it->data.size()), 0,
              reinterpret_cast<const sockaddr*>(&it->to), sizeof(it->to));
-    else
-      *keep++ = std::move(*it);
+      continue;
+    }
+    if (keep != it) *keep = std::move(*it);  // (moved onto itself it is empty on Linux)
+    ++keep;
   }
   g.held.erase(keep, g.held.end());
 }
