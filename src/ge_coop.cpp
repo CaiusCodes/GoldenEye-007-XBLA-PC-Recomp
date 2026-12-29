@@ -397,8 +397,7 @@ static void MissionEndFrame(PPCContext& ctx, uint8_t* base) {
 // on its score screen instead, and START there leaves the level
 // (sub_820AE4C0); at menu 12's exit (the menu loop sub_82107970, the level
 // no longer running) a match asks for the menu it was started from
-// (0x8272B398, the lobby) and flags the lobby's state (byte 0x8272B3BC), where
-// a solo game asks for menu 13. Online co-op ends as a solo mission does, on
+// (0x8272B398, the lobby), where a solo game asks for menu 13. Online co-op ends as a solo mission does, on
 // every PC and for every player: once the match is over and the result known
 // (the score screen up), the PC leaves the level itself; at menu 12's exit
 // the game mode is solo for the debrief, the menus' mission row and
@@ -413,7 +412,8 @@ REXCVAR_DEFINE_BOOL(ge_coop_debrief, true, "Debug",
 namespace {
 constexpr uint32_t kMenuCurrent = 0x8272B35Cu, kMenuRequested = 0x8272B360u;
 constexpr uint32_t kMenuMission = 0x8272B374u, kMenuDifficulty = 0x8272B378u;
-constexpr uint32_t kLobbyReturnMenu = 0x8272B398u, kLobbyState = 0x8272B3BCu;
+constexpr uint32_t kLobbyReturnMenu = 0x8272B398u;
+constexpr uint32_t kMenuPageList = 0x82F60FD8u, kMenuPages = 15;  // the pages Back returns through, 0 = free
 constexpr uint32_t kLevelRunning = 0x83063790u;   // sub_8213D730
 constexpr uint32_t kMissionTable = 0x8272B570u;   // 28-byte rows: +8 stage, +20 the save's stage index
 constexpr uint32_t kMatchStateAddr = 0x830878DCu;  // 11: the match is over (score screen)
@@ -573,7 +573,11 @@ extern "C" REX_FUNC(sub_82107970) {
       ST32(base, kGameMode, 2);
       ST32(base, kMenuMission, 0xFFFFFFFFu);
       ST32(base, kMenuDifficulty, 0xFFFFFFFFu);
-      base[kLobbyState] = 1;
+      // The pages come back to: the lobby alone, as after a match. The next
+      // mission's briefing (menu 8) stayed under it, so Back from the match
+      // settings went there instead of to Create or Join.
+      const bool there = int32_t(LD32(base, kMenuCurrent)) == lobby;  // else the loop adds it now
+      for (uint32_t i = 0; i < kMenuPages; ++i) ST32(base, kMenuPageList + 4 * i, there && i == 0 ? uint32_t(lobby) : 0);
       if (g_debrief.entry0_saved) std::memcpy(base + kPlayerData, g_debrief.entry0, sizeof(g_debrief.entry0));
       REXKRNL_INFO("GECOOP debrief: back to the lobby (menu {})", lobby);
       g_debrief = {};

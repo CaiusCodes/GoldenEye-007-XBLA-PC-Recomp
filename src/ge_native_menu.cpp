@@ -3335,6 +3335,20 @@ bool ge_lobby_host_start(PPCRegister& r17) {
   return true;
 }
 
+// Host page, the name-tab test's answer (0x821070E8, r3 = the cursor is on a
+// player's name): the page then only looks at select, so Back did nothing. After
+// a co-op mission's debrief the cursor is left on the names, and the host's Back
+// seemed dead. True jumps to the page's own Back (0x821071EC). A joining
+// player's page and the settings page look at Back there already.
+bool ge_lobby_name_back(PPCRegister& r3) {
+  if ((r3.u32 & 0xFFu) == 0) return false;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  const PPCContext saved = *ctx;
+  const bool back = ButtonPressed(*ctx, base, kBackMask) && !ButtonPressed(*ctx, base, kSelectMask);
+  *ctx = saved;
+  return back;
+}
+
 // The START handling's start (0x821072C0, before `li r3,1; bl 0x8217D900`):
 // enough players and select pressed. True skips the immediate start; the
 // countdown starts instead, once every joining player is ready.

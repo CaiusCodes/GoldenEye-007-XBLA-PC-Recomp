@@ -847,6 +847,14 @@ name = "ge_lobby_host_start"
 registers = ["r17"]
 after_instruction = false
 jump_address_on_true = 0x82107210
+# Host: Back works with the cursor on a name tab too
+[[midasm_hook]]
+address = 0x821070E8
+name = "ge_lobby_name_back"
+registers = ["r3"]
+jump_address_on_true = 0x821071EC
+after_instruction = false
+
 [[midasm_hook]]
 address = 0x821072C0
 name = "ge_lobby_start_request"
