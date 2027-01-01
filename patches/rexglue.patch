@@ -2243,7 +2243,17 @@ diff --git a/src/core/exception_handler_posix.cpp b/src/core/exception_handler_p
 index 8b1c76a3..4af1b7d3 100644
 --- a/src/core/exception_handler_posix.cpp
 +++ b/src/core/exception_handler_posix.cpp
-@@ -19,9 +19,13 @@
+@@ -12,7 +12,9 @@
+ #if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+ // Darwin hides the deprecated ucontext API unless an XSI feature level is
+ // requested before <ucontext.h> is included.
+ #define _XOPEN_SOURCE 700
++// _XOPEN_SOURCE alone hides Dl_info/dladdr from <dlfcn.h> on Darwin.
++#define _DARWIN_C_SOURCE
+ #endif
+
+ #include <rex/exception_handler.h>
+@@ -19,9 +22,13 @@
  
  #if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
  
