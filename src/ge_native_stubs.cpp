@@ -11,6 +11,7 @@
 #include <string>
 
 #include <rex/cvar.h>
+#include <rex/kernel/xam/ge_online_control.h>
 
 #include "ge_gpu_detect.h"
 #include "ge_lan_diagnostics.h"
@@ -40,6 +41,15 @@ REXCVAR_DEFINE_STRING(gpu_native_fxaa, "none", "GPU",
 // Mid-function hooks the recompiled game calls (native/native_hooks.toml,
 // native/probe_hooks.toml): nothing to do without the native renderer.
 void ge_native_frame_wait(PPCRegister&, PPCRegister&, PPCRegister&) {}
+
+// The game's frame limiter has no upper limit: after a stall over five
+// seconds it would catch up with the whole gap. Take it as a quarter second,
+// except in a network game, whose clocks run together.
+void ge_long_frame(PPCRegister& r10, PPCRegister& r11, PPCRegister& r29) {
+  if (r29.s32 <= 300 || rex::kernel::xam::GeNetworkGameActive()) return;
+  r29.s64 = 15;
+  r10.u64 = r11.u32 - 15u;
+}
 
 namespace {
 struct NpFn {
