@@ -147,3 +147,14 @@ endfunction()
 
 ge_apply_rexglue_patch()
 ge_materialize_rexglue_symlinks()
+
+# patches/sdl3.patch: SDL's PipeWire sound (Linux only, so other systems keep
+# SDL as it is). Changing the system's sound output while the game runs could
+# block SDL and PipeWire on each other until the game was closed.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    include("${CMAKE_CURRENT_LIST_DIR}/SubmodulePatch.cmake")
+    ge_apply_submodule_patch(SDL "${REXSDK_DIR}/thirdparty/sdl3"
+        8bf3b7215ad9fc3deb583c6a3a37c6c67f2e24e4
+        "${CMAKE_CURRENT_LIST_DIR}/../patches/sdl3.patch"
+        src/audio/pipewire/SDL_pipewire.c)
+endif()

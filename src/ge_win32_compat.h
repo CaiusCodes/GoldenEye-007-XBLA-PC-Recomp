@@ -92,6 +92,7 @@ GE_VK(VK_LEFT, kLeft);
 GE_VK(VK_UP, kUp);
 GE_VK(VK_RIGHT, kRight);
 GE_VK(VK_DOWN, kDown);
+GE_VK(VK_F8, kF8);
 GE_VK(VK_NUMPAD0, kNumpad0);
 GE_VK(VK_NUMPAD9, kNumpad9);
 GE_VK(VK_SUBTRACT, kSubtract);

@@ -68,7 +68,7 @@ if 'r' in PH: revive(P); together(P); compare(P, 'before the exit')
 if 'e' in PH:
     who = 0 if 'H' in PH else 2 if 'T' in PH else 1; x = P.xs[who]; revive(P)
     for y, i in P.xi(): hold(y, i, 5, 'Y')
-    scene_watch(P, STAGE); q = pad_pos(x, 309); say(NAME[who], 'leaves', flags(P)); say('civilians', [[y.u32(0x82F1FAB0 + 112 * i + 0x6C) for i in range(P.n)] for y in P.xs])
+    scene_watch(P, STAGE); q = pad_pos(x, 309); say(NAME[who], 'leaves', flags(P)); say('civilians', [[y.u32(0x830CC900 + 112 * i + 0x6C) for i in range(P.n)] for y in P.xs])
     warp(x, 310, face=(q[0], q[2])); 
     if h.u32(MATCH) < 8 and not any(y.u32(CAM) == 7 for y in P.xs): together(P, secs=5); walk_to(x, who, q[0], q[2], near=30, steps=24, done=lambda: any(y.u32(CAM) == 7 or y.u32(MATCH) >= 8 for y in P.xs))
     if not wait_scene(P, 5): warp(x, 309); step(x); say('SHORTCUT: warped onto pad 309')

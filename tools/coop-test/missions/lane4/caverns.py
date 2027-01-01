@@ -140,5 +140,5 @@ if 'e' in PH:
     warp(g, 369); step(g)
     say('END', ending(P, 100, shots=(1, 3, 5, 7, 10, 14)))
     P.report('after')
-say('civilian counts host PC', [h.u32(0x82F1FAB0 + 112 * i + 0x6C) for i in (0, 1)], 'respawns', P.log_lines('COOPA', 'GECOOP respawn', 4), P.log_lines('COOPB', 'GECOOP respawn', 4))
+say('civilian counts host PC', [h.u32(0x830CC900 + 112 * i + 0x6C) for i in (0, 1)], 'respawns', P.log_lines('COOPA', 'GECOOP respawn', 4), P.log_lines('COOPB', 'GECOOP respawn', 4))
 say('crashed', crashed(P))

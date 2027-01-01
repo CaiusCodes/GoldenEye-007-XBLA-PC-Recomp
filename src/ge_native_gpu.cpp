@@ -28,6 +28,7 @@
 #endif
 
 #include "ge_mp_players.h"
+#include "ge_names.h"
 #include "ge_win32_compat.h"  // <windows.h> on Windows; the few calls used here elsewhere
 #include "ge_guarded_read.h"
 #include "ge_guest_memory.h"
@@ -38,6 +39,8 @@
 #include <bit>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <cmath>
@@ -60,6 +63,10 @@
 #include "ge_init.h"  // PPCContext, generated function declarations
 #include "ge_native_shaders.h"
 #include "ge_native_vk_out.h"
+#include "ge_shader_file.h"
+#include "ge_new_art.h"
+#include "ge_texture_decode.h"
+#include "ge_texture_packs.h"
 #include <rex/ui/presenter_graphics_system.h>
 #include <rex/kernel/xam/ge_online_control.h>  // GeNetworkGameActive (Frame Smoothing: split-screen check)
 #include "ge_gpu_detect.h"                     // DisplayRefreshHz (Frame Smoothing: the screen's refresh rate)
@@ -88,6 +95,7 @@ bool RunningUnderWine() {
 // player in a LAN match; ge_hooks.cpp ge_view_turn_begin). The game places that
 // view off screen, where the 360 clips it; here its draws are dropped.
 extern bool g_hidden_view;
+extern double g_projection_near, g_projection_far;  // ge_hooks.cpp: the last projection built
 }  // namespace ge
 #include <rex/cvar.h>
 #include <rex/hook.h>
@@ -149,13 +157,18 @@ REXCVAR_DEFINE_INT32(gpu_native_test_d3d12_fail, 0, "GPU",
                      "Native renderer test: act as if Direct3D 12 cannot start (1: as on Windows 10 1809, build 17763; "
                      "2: only when the renderer makes its device)");
 REXCVAR_DEFINE_INT32(gpu_native_test_remove, 0, "GPU",
-                     "Native renderer test: remove the D3D12 device (as a driver reset does) after this many frames");
+                     "Native renderer test: lose the graphics device (as a driver reset does) after this many frames");
 REXCVAR_DEFINE_BOOL(gpu_native_dred, true, "GPU",
                     "Native renderer: D3D12 breadcrumbs and page-fault data, logged if the graphics device is lost");
 REXCVAR_DEFINE_INT32(gpu_native_trace_frame, 0, "GPU",
                      "Native renderer test: log every draw, clear, resolve and target change of this frame (0 = off)");
+REXCVAR_DEFINE_INT32(ge_texture_pack_memory, 1536, "GPU",
+                     "Most graphics memory the pictures of texture packs may take, in MB");
 REXCVAR_DEFINE_BOOL(gpu_native_dump_textures, false, "GPU",
                     "Native renderer test: save every decoded texture as a BMP in native_textures (game content: keep local)");
+REXCVAR_DEFINE_BOOL(gpu_native_precise_depth, true, "GPU",
+                    "Native renderer: a depth buffer that stays exact far away, so distant surfaces close to each other "
+                    "do not flicker (read when the game starts)");
 REXCVAR_DEFINE_BOOL(gpu_native_half_pixel, true, "GPU",
                     "Native renderer: shift geometry half a pixel to match the 360's pixel centres");
 REXCVAR_DEFINE_BOOL(gpu_native_all_mips, false, "GPU",
@@ -209,6 +222,12 @@ REXCVAR_DEFINE_INT32(gpu_native_old_intel, 0, "GPU",
 REXCVAR_DEFINE_INT32(gpu_native_texture_slots, 4096, "GPU",
                      "Native renderer: textures kept on the GPU at once in a stage (256-4096; lower only to test "
                      "how it makes room)");
+REXCVAR_DECLARE(bool, ge_lan_hide_fades);  // ge_hooks.cpp
+REXCVAR_DEFINE_BOOL(gpu_native_fades_in_order, true, "Debug",
+                    "Native renderer: smoke, glass and other see-through things in front of a fading body cover it");
+REXCVAR_DEFINE_INT32(gpu_native_level_start_frames, 60, "Debug",
+                     "Native renderer: a level's opening, its closing scene and this many frames of play after the opening "
+                     "wait for their textures instead of leaving things out for a moment (0: never wait)");
 REXCVAR_DEFINE_BOOL(gpu_native_async_textures, true, "GPU",
                     "Native renderer: prepare new textures past ~1 ms a frame on a worker thread (in level)");
 REXCVAR_DEFINE_BOOL(gpu_native_pace, true, "GPU",
@@ -346,6 +365,7 @@ bool NativeRendererCanStart() { return chosen_native_api() != NativeApi::kNone; 
 }  // namespace ge
 
 using namespace plume;
+using namespace ge::texdecode;
 
 namespace {
 
@@ -422,6 +442,15 @@ constexpr RenderFormat kSceneFormat = RenderFormat::B8G8R8A8_UNORM;
 // Scene depth with stencil: fading characters (issue #32) write their fade
 // alpha into the stencil, which a later pass reads back through a texture.
 constexpr RenderFormat kDepthFormat = RenderFormat::D32_FLOAT_S8_UINT;
+// Depth is kept the other way round, 1 at the near plane and 0 far away (issue
+// #63). A float is finest near 0. The game's way, depth is about 1 - near / w,
+// and with near 2 and far 75000 everything beyond a few metres sits just under
+// 1, where floats are 6e-8 apart: 0.75 units (centimetres) at 50 m, 7 at 150 m,
+// so distant surfaces closer than that flickered. The shaders do the turn
+// (precise_depth in ge_native_shaders.cpp); tests, clears, viewport depth
+// ranges and the copies the game reads back follow here.
+bool g_reversed_z = false;
+float host_depth(float guest) { return g_reversed_z ? 1.0f - guest : guest; }
 
 // A vertex input. For declarations: stream = D3D stream, type = D3DDECLTYPE.
 // For a shader's own vertex fetches: stream = vertex fetch constant slot, type
@@ -478,6 +507,14 @@ struct ResolvedTexture {
   uint32_t addr = 0, span = 0;
   uint64_t content = 0, checked_frame = 0;
   uint64_t used_frame = 0;  // last frame a draw used it (free_unused_textures)
+  // Texture packs: which texture this is, and its picture in the packs of Graphics 1
+  // and 2 (nullptr: none), as looked up when g_packs.serial was pack_serial.
+  uint64_t key = 0;
+  struct PackPicture* pack[2] = {};
+  uint32_t pack_serial = 0;
+  uint8_t dumped = 0;  // bit 0 while Remastered was shown, bit 1 Classic
+  int art = -2;        // its recipe in ge_new_art.cpp: -1 none, -2 not looked up
+  uint32_t width = 0, height = 0;  // the game's own
   // A / B / Start button picture: uploaded blank while no controller is
   // connected (ge_hide_button_icons), as the Xenos texture cache does it.
   bool icon = false, icon_hidden = false;
@@ -485,6 +522,7 @@ struct ResolvedTexture {
   // frame a draw sampled this depth texture (0: never).
   bool depth_pending = false;
   uint64_t depth_used_frame = 0;
+  uint32_t made = 0;  // how often its texture was made: a new one can lie where the old one did
   // Depth resolve: its stencil as an RGBA8 texture (every channel = stencil /
   // 255), for the game's 8888 texture over the same memory (stencil_alias).
   std::unique_ptr<RenderTexture> stencil;
@@ -679,6 +717,26 @@ struct Native {
   // (8888) over the same memory: its base address -> the depth resolve's
   // destination (texture object).
   std::unordered_map<uint32_t, uint32_t> stencil_alias;
+  // Fading bodies with what is in front of them (see "fading bodies" below).
+  struct FadeLayer {
+    uint32_t color_dest = 0, depth_dest = 0;  // the guest textures the bodies were resolved into
+    bool bodies = false;  // this frame has some, and they are not laid over the scene yet
+    bool filled = false;  // color / depth hold them, as does every see-through draw since
+    bool shown = false;   // the game's draws read `color` in color_dest's place
+    std::unique_ptr<RenderTexture> color, depth;  // single-sampled, the scene's size
+    std::unique_ptr<RenderFramebuffer> fb;
+    uint32_t slot = 0;
+    std::unique_ptr<RenderPipelineLayout> layout;
+    std::unique_ptr<RenderShader> vs, ps;
+    std::unique_ptr<RenderPipeline> fill;
+    std::unique_ptr<RenderDescriptorSet> set;
+    const RenderTexture* set_color = nullptr;  // what `set` was made for
+    const RenderTexture* set_depth = nullptr;
+    uint32_t set_made = 0;
+    bool failed = false;
+    std::unordered_set<uint64_t> asked;  // pipelines given to the workers
+    uint32_t asked_stage = ~0u;
+  } fade;
   std::unique_ptr<RenderTexture> scene;
   std::unique_ptr<RenderTexture> scene_depth;
   std::unique_ptr<RenderFramebuffer> scene_fb;
@@ -699,6 +757,9 @@ struct Native {
   std::unordered_map<uint64_t, ResolvedTexture> textures_by_fetch;  // fetch constant hash -> upload
   std::unordered_map<uint64_t, VolumeTexture> volumes_by_fetch;     // the same for layered textures' 3D copies
   uint32_t textures_stage = 0;  // the stage textures_by_fetch was filled in (begin_frame)
+  uint32_t stage_frames = 0;    // frames of that stage drawn so far
+  uint32_t play_frames = 0;     // ... and since its opening ended (0x82F1F920, the camera: 1 to 3 the opening, 4 play, 7 the closing scene)
+  uint32_t late_frames = 0, late_draws = 0, late_last = 0;  // up to 120 of those: frames and draws left out for a texture, the last one
   std::vector<std::unique_ptr<RenderSampler>> sampler_objects;
   std::unordered_map<uint64_t, uint32_t> sampler_slots;        // filter/clamp/mip key -> sampler slot
   bool samplers_full = false;                                  // (begin_frame empties the table)
@@ -2076,6 +2137,7 @@ void present_to_presenter(uint32_t k) {
     o.pqueue->ExecuteCommandLists(1, lists);
     o.pqueue->Signal(o.done_p, ++o.done_value);
     o.list_done[a] = o.tex_done[k] = o.done_value;
+    ge::names::Showing(k);
     return true;
   });
 }
@@ -2633,6 +2695,7 @@ void create_scene_targets() {
   g.scene = g.device->createTexture(RenderTextureDesc::ColorTarget(g_scene_w, g_scene_h, kSceneFormat, g.msaa));
   // D32 + S8, which the depth resolve reads back (Plume makes it typeless on
   // D3D12: depth and stencil views of the two planes).
+  g_reversed_z = REXCVAR_GET(gpu_native_precise_depth);
   g.scene_depth = g.device->createTexture(RenderTextureDesc::DepthTarget(g_scene_w, g_scene_h, kDepthFormat, g.msaa));
   const RenderTexture* sc = g.scene.get();
   g.scene_fb = g.device->createFramebuffer(RenderFramebufferDesc(&sc, 1, g.scene_depth.get()));
@@ -2731,35 +2794,15 @@ void parse_vertex_inputs(const std::vector<uint8_t>& blob, HostShader& hs, uint3
   }
 }
 
-// <hash>.vs|ps.final.dxil (boot shaders translated locally may lack the kind)
-// and its .cbsize from the shader cache.
+// The translated shader and the constant bytes it reads, from the shader cache.
 RenderShader* load_cached_shader(HostShader& hs, bool vertex) {
-  const std::wstring& dir = ge::native_shaders::CacheDir();
-  wchar_t name[64];
-  for (const wchar_t* kind : {vertex ? L"vs." : L"ps.", L""}) {
-    swprintf(name, 64, L"\\%016llX.%ls%ls", static_cast<unsigned long long>(hs.hash), kind,
-             ge::native_shaders::FinalExtension());
-    FILE* f = _wfopen((dir + name).c_str(), L"rb");
-    if (!f) continue;
-    std::fseek(f, 0, SEEK_END);
-    std::vector<uint8_t> dxil(static_cast<size_t>(std::ftell(f)));
-    std::fseek(f, 0, SEEK_SET);
-    std::fread(dxil.data(), 1, dxil.size(), f);
-    std::fclose(f);
-    hs.shader = g.device->createShader(dxil.data(), dxil.size(), "main",
-                                       g_vulkan ? RenderShaderFormat::SPIRV : RenderShaderFormat::DXIL);
-    if (!hs.shader) continue;
-    hs.cb_bytes = vertex ? 4096 : 3584;
-    std::wstring cb = dir + name;
-    cb.replace(cb.rfind(L"final."), std::wstring(ge::native_shaders::FinalExtension()).size(), L"cbsize");
-    if (FILE* c = _wfopen(cb.c_str(), L"rb")) {
-      unsigned v = 0;
-      if (std::fscanf(c, "%u", &v) == 1) hs.cb_bytes = std::min<uint32_t>(v, hs.cb_bytes);
-      std::fclose(c);
-    }
-    return hs.shader.get();
-  }
-  return nullptr;
+  std::vector<uint8_t> code;
+  uint32_t cb_bytes = vertex ? 4096 : 3584;
+  if (!ge::native_shaders::ReadCached(hs.hash, vertex, code, cb_bytes)) return nullptr;
+  hs.shader = g.device->createShader(code.data(), code.size(), "main",
+                                     g_vulkan ? RenderShaderFormat::SPIRV : RenderShaderFormat::DXIL);
+  if (hs.shader) hs.cb_bytes = cb_bytes;
+  return hs.shader.get();
 }
 
 // Level shaders are registered in place while the level loads, and their
@@ -3211,129 +3254,17 @@ uint32_t cpu_view_of_physical(uint32_t phys, uint32_t size) {
 // RGBA8 on the CPU with the swizzle applied, since the translated shaders
 // leave the fetch-constant swizzle to the hardware.
 
-// XGAddress2DTiledOffset: texel (block) offset of (x, y) in a tiled surface.
-uint32_t tiled_offset(uint32_t x, uint32_t y, uint32_t pitch, uint32_t bpb) {
-  const uint32_t aligned = (pitch + 31) & ~31u;
-  const uint32_t log_bpp = (bpb >> 2) + ((bpb >> 1) >> (bpb >> 2));
-  const uint32_t macro = ((x >> 5) + (y >> 5) * (aligned >> 5)) << (log_bpp + 7);
-  const uint32_t micro = ((x & 7) + ((y & 6) << 2)) << log_bpp;
-  const uint32_t off = macro + ((micro & ~15u) << 1) + (micro & 15) + ((y & 8) << (3 + log_bpp)) + ((y & 1) << 4);
-  return (((off & ~511u) << 3) + ((off & 448) << 2) + (off & 63) + ((y & 16) << 7) +
-          (((((y & 8) >> 2) + (x >> 3)) & 3) << 6)) >> log_bpp;
-}
-
-struct TexFormat {
-  uint32_t bpb, block;  // bytes per block, block size in texels (1 or 4)
-};
-bool tex_format(uint32_t fmt, TexFormat& f) {
-  switch (fmt) {
-    case 2: f = {1, 1}; return true;                       // k_8
-    case 3: case 4: case 10: case 15: f = {2, 1}; return true;  // 1555, 565, 8_8, 4444
-    case 6: f = {4, 1}; return true;                       // 8888
-    case 18: f = {8, 4}; return true;                      // DXT1
-    case 19: case 20: f = {16, 4}; return true;            // DXT2/3, DXT4/5
-    default: return false;
-  }
-}
-
-inline uint32_t swap_by_endian(uint32_t w, uint32_t endian) {
-  switch (endian & 3) {
-    case 1: return ((w & 0x00FF00FFu) << 8) | ((w >> 8) & 0x00FF00FFu);
-    case 2: return __builtin_bswap32(w);
-    case 3: return (w << 16) | (w >> 16);
-    default: return w;
-  }
-}
-
-void rgb565(uint16_t c, uint8_t* o) {
-  o[0] = uint8_t(((c >> 11) & 31) * 255 / 31);
-  o[1] = uint8_t(((c >> 5) & 63) * 255 / 63);
-  o[2] = uint8_t((c & 31) * 255 / 31);
-}
-
-// Decodes one block (already endian-swapped to little-endian) into RGBA texels
-// laid out as x,y,z,w components (Xenos component order: x = lowest bits).
-void decode_block(uint32_t fmt, const uint8_t* b, uint8_t out[16][4]) {
-  switch (fmt) {
-    case 2: out[0][0] = out[0][1] = out[0][2] = out[0][3] = b[0]; break;
-    case 10: out[0][0] = b[0]; out[0][1] = b[1]; out[0][2] = 0; out[0][3] = 255; break;
-    case 4: { uint16_t c = uint16_t(b[0] | b[1] << 8); out[0][2] = uint8_t((c & 31) * 255 / 31);
-      out[0][1] = uint8_t(((c >> 5) & 63) * 255 / 63); out[0][0] = uint8_t(((c >> 11) & 31) * 255 / 31); out[0][3] = 255; break; }
-    case 3: { uint16_t c = uint16_t(b[0] | b[1] << 8); out[0][0] = uint8_t((c & 31) * 255 / 31);
-      out[0][1] = uint8_t(((c >> 5) & 31) * 255 / 31); out[0][2] = uint8_t(((c >> 10) & 31) * 255 / 31); out[0][3] = (c >> 15) ? 255 : 0; break; }
-    case 15: { uint16_t c = uint16_t(b[0] | b[1] << 8);
-      for (int k = 0; k < 4; ++k) out[0][k] = uint8_t(((c >> (4 * k)) & 15) * 17); break; }
-    case 6: for (int k = 0; k < 4; ++k) out[0][k] = b[k]; break;
-    case 18: case 19: case 20: {
-      const uint8_t* cb = fmt == 18 ? b : b + 8;
-      uint8_t pal[4][4];
-      const uint16_t c0 = uint16_t(cb[0] | cb[1] << 8), c1 = uint16_t(cb[2] | cb[3] << 8);
-      rgb565(c0, pal[0]); rgb565(c1, pal[1]);
-      pal[0][3] = pal[1][3] = pal[2][3] = pal[3][3] = 255;
-      if (fmt != 18 || c0 > c1) {
-        for (int k = 0; k < 3; ++k) { pal[2][k] = uint8_t((2 * pal[0][k] + pal[1][k]) / 3); pal[3][k] = uint8_t((pal[0][k] + 2 * pal[1][k]) / 3); }
-      } else {
-        for (int k = 0; k < 3; ++k) { pal[2][k] = uint8_t((pal[0][k] + pal[1][k]) / 2); pal[3][k] = 0; }
-        pal[3][3] = 0;
-      }
-      const uint32_t bits = uint32_t(cb[4]) | uint32_t(cb[5]) << 8 | uint32_t(cb[6]) << 16 | uint32_t(cb[7]) << 24;
-      for (int t = 0; t < 16; ++t) std::memcpy(out[t], pal[(bits >> (2 * t)) & 3], 4);
-      if (fmt == 19) {
-        for (int t = 0; t < 16; ++t) out[t][3] = uint8_t(((b[t / 2] >> (4 * (t & 1))) & 15) * 17);
-      } else if (fmt == 20) {
-        uint8_t a[8] = {b[0], b[1]};
-        if (a[0] > a[1]) for (int k = 2; k < 8; ++k) a[k] = uint8_t(((8 - k) * a[0] + (k - 1) * a[1]) / 7);
-        else { for (int k = 2; k < 6; ++k) a[k] = uint8_t(((6 - k) * a[0] + (k - 1) * a[1]) / 5); a[6] = 0; a[7] = 255; }
-        uint64_t ab = 0;
-        for (int k = 0; k < 6; ++k) ab |= uint64_t(b[2 + k]) << (8 * k);
-        for (int t = 0; t < 16; ++t) out[t][3] = a[(ab >> (3 * t)) & 7];
-      }
-      break;
-    }
-  }
-}
-
 // Decodes a whole 2D level into RGBA8 (with the swizzle); false on a fault.
 bool decode_texture_seh(uint32_t addr, uint32_t fmt, uint32_t endian, bool tiled, uint32_t width, uint32_t height,
                         uint32_t pitch, uint32_t swizzle, uint8_t* out, uint32_t row_bytes, uint32_t ox = 0,
                         uint32_t oy = 0) {
-  TexFormat tf;
-  if (!tex_format(fmt, tf)) return false;
-  const uint32_t bw = (width + tf.block - 1) / tf.block, bh = (height + tf.block - 1) / tf.block;
-  const uint32_t pitch_blocks = std::max<uint32_t>(pitch / tf.block, bw);
+  bool ok = false;
   GE_GUARD_BEGIN
-    for (uint32_t by = 0; by < bh; ++by) {
-      for (uint32_t bx = 0; bx < bw; ++bx) {
-        const uint32_t idx = tiled ? tiled_offset(bx + ox, by + oy, pitch_blocks, tf.bpb)
-                                   : (by + oy) * pitch_blocks + bx + ox;
-        uint8_t raw[16];
-        std::memcpy(raw, gmem() + addr + idx * tf.bpb, tf.bpb);
-        for (uint32_t k = 0; k + 3 < tf.bpb + 3 && k < tf.bpb; k += 4) {
-          uint32_t w = 0;
-          std::memcpy(&w, raw + k, std::min<uint32_t>(4, tf.bpb - k));
-          w = tf.bpb >= 4 ? swap_by_endian(w, endian) : (endian == 1 || endian == 2 ? ((w & 0xFF) << 8 | (w >> 8 & 0xFF)) : w);
-          std::memcpy(raw + k, &w, std::min<uint32_t>(4, tf.bpb - k));
-        }
-        uint8_t texels[16][4];
-        decode_block(fmt, raw, texels);
-        const uint32_t n = tf.block;
-        for (uint32_t ty = 0; ty < n; ++ty)
-          for (uint32_t tx = 0; tx < n; ++tx) {
-            const uint32_t x = bx * n + tx, y = by * n + ty;
-            if (x >= width || y >= height) continue;
-            const uint8_t* src = texels[ty * n + tx];
-            uint8_t* dst = out + size_t(y) * row_bytes + size_t(x) * 4;
-            for (int c = 0; c < 4; ++c) {
-              const uint32_t sel = (swizzle >> (3 * c)) & 7;
-              dst[c] = sel < 4 ? src[sel] : sel == 4 ? 0 : 255;
-            }
-          }
-      }
-    }
+    ok = decode_level(gmem() + addr, SIZE_MAX, fmt, endian, tiled, width, height, pitch, swizzle, out, row_bytes, ox, oy);
   GE_GUARD_FAULT
     return false;
   GE_GUARD_END
-  return true;
+  return ok;
 }
 
 // Debug: decoded RGBA texture -> <exe>\native_textures\<object>_f<fmt>_<w>x<h>.bmp.
@@ -3362,40 +3293,17 @@ void dump_texture(uint32_t tex, uint32_t fmt, uint32_t width, uint32_t height, c
   std::fclose(f);
 }
 
-// Packed mips (fetch dword 5 bit 11): a base level whose shorter side (rounded
-// up to a power of two) is 16 texels or less lies inside the 32x32 mip-tail
-// tile, 16 texels across (taller than wide or square) or down (wider), as in
-// the SDK's TextureInfo::GetPackedTileOffset. Offsets are in blocks.
-void packed_base_offset(const uint32_t* f, uint32_t width, uint32_t height, uint32_t block, uint32_t& ox, uint32_t& oy) {
-  ox = oy = 0;
-  if (!((f[5] >> 11) & 1)) return;
-  const auto log2_ceil = [](uint32_t v) { uint32_t l = 0; while ((1u << l) < v) ++l; return l; };
-  const uint32_t lw = log2_ceil(width), lh = log2_ceil(height);
-  if (std::min(lw, lh) > 4) return;
-  if (lw > lh) oy = 16 / block; else ox = 16 / block;
-}
-
 // Untiles one level of DXT blocks into rows of `row_pitch` bytes, swapping
 // each 16-bit word (DXT data is 8in16): the result is a little-endian BCn level.
 bool untile_blocks_seh(uint32_t addr, uint32_t endian, bool tiled, uint32_t bw, uint32_t bh, uint32_t pitch_blocks,
                        uint32_t bpb, uint8_t* out, uint32_t row_pitch, uint32_t ox = 0, uint32_t oy = 0) {
+  bool ok = false;
   GE_GUARD_BEGIN
-    for (uint32_t by = 0; by < bh; ++by) {
-      uint8_t* row = out + size_t(by) * row_pitch;
-      for (uint32_t bx = 0; bx < bw; ++bx) {
-        const uint32_t idx = tiled ? tiled_offset(bx + ox, by + oy, pitch_blocks, bpb) : (by + oy) * pitch_blocks + bx + ox;
-        const uint8_t* src = gmem() + addr + size_t(idx) * bpb;
-        uint8_t* dst = row + size_t(bx) * bpb;
-        if (endian == 1 || endian == 2)
-          for (uint32_t k = 0; k < bpb; k += 2) { dst[k] = src[k + 1]; dst[k + 1] = src[k]; }
-        else
-          std::memcpy(dst, src, bpb);
-      }
-    }
+    ok = untile_level(gmem() + addr, SIZE_MAX, endian, tiled, bw, bh, pitch_blocks, bpb, out, row_pitch, ox, oy);
   GE_GUARD_FAULT
     return false;
   GE_GUARD_END
-  return true;
+  return ok;
 }
 
 // A guest texture made ready in ordinary memory, on the game thread or on the
@@ -3412,6 +3320,8 @@ struct PreparedTexture {
   };
   std::vector<Level> levels;
   std::vector<uint8_t> data;
+  uint32_t own_width = 0, own_height = 0;  // of the game's texture, when this is a picture for it
+  uint64_t key = 0;  // of the game's own base level: which texture this is (ge_texture_packs.h)
 };
 
 // DXT1/3/5 textures go to the GPU compressed (BC1/2/3), with the game's own mip
@@ -3498,6 +3408,7 @@ bool prepare_bc(const uint32_t* f, uint32_t addr, uint32_t tex, PreparedTexture&
       p.levels.resize(l);       // the chain so far is still usable
       break;
     }
+    if (l == 0) p.key = texture_key(p.data.data(), lv.rows, size_t(bw) * bpb, lv.row_pitch, width, height);
     if (REXCVAR_GET(gpu_native_dump_textures)) {
       std::vector<uint8_t> rgba(size_t(lv.w) * lv.h * 4);
       if (decode_texture_seh(level_addr, fmt, endian, tiled, lv.w, lv.h, pitch_blocks * 4, swizzle_identity, rgba.data(),
@@ -3540,6 +3451,7 @@ void prepare_rgba(const uint32_t* f, uint32_t addr, uint32_t tex, PreparedTextur
     REXKRNL_INFO("GENATIVE texture {:08X}: d0 {:08X} d3 {:08X} fmt {} {}x{} pitch {} tiled {} endian {} swizzle {:03X} d4 {:08X} d5 {:08X} "
                  "levels {}", tex, f[0], f[3], fmt, width, height, pitch, tiled, endian, swizzle, f[4], f[5], levels);
   if (REXCVAR_GET(gpu_native_dump_textures)) dump_texture(tex, fmt, width, height, prev.data(), width * 4);
+  p.key = texture_key(prev.data(), height, size_t(width) * 4, size_t(width) * 4, width, height);
   fill_rgba_levels(p, std::move(prev), width, height, levels);
 }
 
@@ -3656,7 +3568,14 @@ bool prepare_replacement(const uint32_t* f, uint32_t addr, PreparedTexture& p) {
 
 // Thread-safe: reads guest memory only (under SEH) and fills `p`.
 void prepare_texture(const uint32_t* f, uint32_t addr, uint32_t tex, PreparedTexture& p) {
-  if (prepare_replacement(f, addr, p)) return;
+  if (prepare_replacement(f, addr, p)) {
+    PreparedTexture own;  // a pack can cover the port's own pictures too: known by the game's
+    if (!prepare_bc(f, addr, tex, own)) prepare_rgba(f, addr, tex, own);
+    p.key = own.key;
+    p.own_width = own.width;
+    p.own_height = own.height;
+    return;
+  }
   if (!prepare_bc(f, addr, tex, p)) prepare_rgba(f, addr, tex, p);
 }
 
@@ -3712,6 +3631,11 @@ void free_unused_textures() {
 
 uint32_t commit_texture(ResolvedTexture& t, const PreparedTexture& p) {
   if (!p.ok || p.levels.empty()) { t.slot = UINT32_MAX; return 0; }
+  t.key = p.key;
+  t.width = p.own_width ? p.own_width : p.width;
+  t.height = p.own_height ? p.own_height : p.height;
+  t.pack_serial = 0;
+  t.art = -2;
   t.slot = alloc_texture_slot();
   if (!t.slot) return 0;  // white until a slot is free: made again then
   uint64_t total = 0;
@@ -3792,10 +3716,12 @@ bool hash_bytes_seh(uint32_t addr, uint32_t bytes, uint64_t* out);
 void copy_pending_depth(uint32_t dest, ResolvedTexture& r);
 void depth_will_change();
 
-uint32_t texture_slot(uint32_t tex, bool may_commit = false) {
+// `own`: set to the cached texture when the slot is that of one of the game's own textures.
+uint32_t game_texture_slot(uint32_t tex, bool may_commit, ResolvedTexture** own) {
   if (!tex) return 0;
   const auto r = g.resolved.find(tex);
   if (r != g.resolved.end()) {
+    if (g.fade.shown && tex == g.fade.color_dest) return g.fade.slot;
     if (r->second.depth_pending && may_commit) {
       r->second.depth_used_frame = g.frames + 1;
       copy_pending_depth(tex, r->second);
@@ -3831,6 +3757,7 @@ uint32_t texture_slot(uint32_t tex, bool may_commit = false) {
   }
   const uint64_t key = fnv1a(reinterpret_cast<const uint8_t*>(f), sizeof(f));
   ResolvedTexture& t = g.textures_by_fetch[key];
+  *own = &t;
   if (may_commit) t.used_frame = g.frames + 1;
   // No slot free (free_unused_textures makes room): white for now, and the
   // texture is made in a later frame.
@@ -3914,8 +3841,12 @@ uint32_t texture_slot(uint32_t tex, bool may_commit = false) {
   // The front end (stage 90) loads in the frame, as the Xenos path does: on
   // the worker, the main menu's first frame or two drew without its pages and
   // photo, showing the bare green folder for a moment.
+  // A level's opening, its first second of play and a closing scene load in the frame
+  // too: at each cut of the camera, and when play began, things popped in some frames
+  // late (2026-12-31). A longer frame doesn't show at a cut.
   ++g.tex_requests;
   if (REXCVAR_GET(gpu_native_async_textures) && g32(0x82423E00u) != 90u &&
+      g.play_frames >= uint32_t(std::max(REXCVAR_GET(gpu_native_level_start_frames), 0)) &&
       g.tex_ms + (now_ms() - timer.t0) > 1.0 && g.tex_requests <= 24) {
     auto job = std::make_shared<TextureJob>();
     std::memcpy(job->f, f, sizeof(f));
@@ -3930,6 +3861,283 @@ uint32_t texture_slot(uint32_t tex, bool may_commit = false) {
   prepare_texture(f, addr, tex, p);
   g.tex_decode_ms += now_ms() - t_dec;
   return commit_texture(t, p);
+}
+
+// ---- texture packs (ge_texture_packs.h) ----
+// A pack's picture is drawn in place of the game's texture once it is ready: read,
+// compressed and given its mips on threads of its own, then uploaded, a few a frame.
+// Until then the game's own texture is drawn.
+struct PackJob {
+  ge::texpack::File file;
+  ge::texpack::Picture picture;
+  std::string problem;
+  bool ok = false;
+  std::atomic<bool> done{false};
+};
+struct PackPicture {
+  ResolvedTexture t;
+  std::shared_ptr<PackJob> job;
+  const ge::texpack::File* file = nullptr;  // in its pack, which g_packs.slots keeps
+  bool failed = false;
+  uint64_t bytes = 0, used_frame = 0;
+  uint32_t width = 0, height = 0;
+};
+struct PackWorkers {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::deque<std::shared_ptr<PackJob>> queue[2];  // shown now; the other of Graphics 1 and 2
+  bool started = false;
+  void push(std::shared_ptr<PackJob> job, bool shown) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      queue[shown ? 0 : 1].push_back(std::move(job));
+      if (!started) {
+        started = true;
+        const unsigned n = std::clamp(std::thread::hardware_concurrency() / 3, 1u, 4u);
+        for (unsigned i = 0; i < n; ++i) std::thread([this] { run(); }).detach();
+      }
+    }
+    cv.notify_one();
+  }
+  void clear() {
+    std::lock_guard<std::mutex> lock(mutex);
+    queue[0].clear();
+    queue[1].clear();
+  }
+  void run() {
+    for (;;) {
+      std::shared_ptr<PackJob> job;
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [this] { return !queue[0].empty() || !queue[1].empty(); });
+        auto& q = queue[0].empty() ? queue[1] : queue[0];
+        job = std::move(q.front());
+        q.pop_front();
+      }
+      job->ok = ge::texpack::Load(job->file, job->picture, job->problem);
+      job->done.store(true, std::memory_order_release);
+    }
+  }
+};
+PackWorkers& pack_workers() {
+  static PackWorkers* w = new PackWorkers;  // its threads outlive everything
+  return *w;
+}
+struct Packs {
+  std::shared_ptr<const ge::texpack::Slots> slots;
+  uint32_t serial = 1;  // new when a looked-up PackPicture may be gone
+  int shown = 0;        // Graphics 1 (0) or 2 (1): what Toggle Graphics is on
+  std::map<std::pair<uint32_t, uint64_t>, PackPicture> pictures;  // pack id, texture
+  uint64_t bytes = 0, frame_bytes = 0, checked_frame = 0;
+  uint32_t loaded = 0, reported = 0;
+  bool any = false;
+} g_packs;
+
+void drop_pack_picture(PackPicture& p) {
+  if (p.t.texture) g.retired_textures.push_back({g.frames, std::move(p.t.texture), p.t.slot});
+  g_packs.bytes -= p.bytes;
+}
+
+// Once a frame: the choices as they are now, and what has not been seen for longest
+// goes when the pictures take more memory than they may.
+void packs_begin_frame() {
+  Packs& k = g_packs;
+  k.frame_bytes = 0;
+  auto now = ge::texpack::Current();
+  if (now != k.slots) {
+    pack_workers().clear();
+    const auto kept = [&](uint32_t id) {
+      return (now->slot[0].pack && now->slot[0].pack->id == id) || (now->slot[1].pack && now->slot[1].pack->id == id);
+    };
+    for (auto it = k.pictures.begin(); it != k.pictures.end();) {
+      // (One still waiting is asked for again when it is next drawn.)
+      if (kept(it->first.first) && it->second.t.texture) {
+        ++it;
+      } else {
+        drop_pack_picture(it->second);
+        it = k.pictures.erase(it);
+      }
+    }
+    k.slots = std::move(now);
+    k.any = k.slots->slot[0].pack || k.slots->slot[1].pack;
+    ++k.serial;
+  }
+  if (!k.any) return;
+  if (k.loaded != k.reported && g.frames % 300 == 0) {
+    k.reported = k.loaded;
+    REXKRNL_INFO("GETEX {} pictures drawn so far, {} MB of them kept", k.loaded, k.bytes >> 20);
+  }
+  const uint64_t limit = uint64_t(std::clamp(REXCVAR_GET(ge_texture_pack_memory), 128, 16384)) << 20;
+  if (k.bytes <= limit || g.frames < k.checked_frame + 60) return;
+  k.checked_frame = g.frames;
+  std::vector<std::pair<uint64_t, std::pair<uint32_t, uint64_t>>> old;
+  for (const auto& [id, p] : k.pictures)
+    if (p.t.texture && p.used_frame + 120 < g.frames) old.push_back({p.used_frame, id});
+  std::sort(old.begin(), old.end());
+  size_t n = 0;
+  for (; n < old.size() && k.bytes > limit * 3 / 4; ++n) {
+    const auto it = k.pictures.find(old[n].second);
+    drop_pack_picture(it->second);
+    k.pictures.erase(it);
+  }
+  if (n) {
+    ++k.serial;
+    REXKRNL_INFO("GETEX {} pictures not drawn lately released, {} MB kept", n, k.bytes >> 20);
+  }
+}
+
+// The last texture_slot(): -1 the game's own texture, else a pack's picture this many
+// times (as a power of two) the size of the game's.
+int g_pack_scale = -1;
+
+uint32_t pack_slot(ResolvedTexture& t, uint32_t own_slot, bool may_commit) {
+  Packs& k = g_packs;
+  if (t.pack_serial != k.serial) {
+    t.pack_serial = k.serial;
+    for (int i = 0; i < 2; ++i) {
+      t.pack[i] = nullptr;
+      const auto& pack = k.slots->slot[i].pack;
+      if (!pack || !t.key) continue;
+      const auto it = pack->pictures.find(t.key);
+      if (it == pack->pictures.end()) continue;
+      t.pack[i] = &k.pictures[{pack->id, t.key}];
+      t.pack[i]->file = &it->second;
+    }
+  }
+  if (may_commit) {
+    // The other one's picture too, so that Toggle Graphics switches at once.
+    for (const int i : {k.shown, 1 - k.shown}) {
+      PackPicture* p = t.pack[i];
+      if (!p || p->failed) continue;
+      p->used_frame = g.frames + 1;
+      if (p->t.texture) continue;
+      if (!p->job) {
+        p->job = std::make_shared<PackJob>();
+        p->job->file = *p->file;
+        pack_workers().push(p->job, i == k.shown);
+        continue;
+      }
+      if (!p->job->done.load(std::memory_order_acquire)) continue;
+      const uint64_t bytes = p->job->picture.data.size();
+      if (!p->job->ok || bytes > kSlotUpload / 2) {
+        const std::u8string name = p->file->path.filename().u8string();
+        REXKRNL_WARN("GETEX \"{}\" is not used: {}", std::string(name.begin(), name.end()),
+                     p->job->ok ? "it is too large" : p->job->problem);
+        p->failed = true;
+        p->job.reset();
+        continue;
+      }
+      // At most this much a frame, and one picture whatever its size.
+      if (k.frame_bytes && k.frame_bytes + bytes > (16ull << 20)) continue;
+      if (texture_slots_left() <= kReservedSlots) continue;
+      PreparedTexture ready;
+      const ge::texpack::Picture& pic = p->job->picture;
+      ready.ok = true;
+      constexpr RenderFormat kFormats[] = {RenderFormat::R8G8B8A8_UNORM, RenderFormat::BC1_UNORM, RenderFormat::BC2_UNORM,
+                                           RenderFormat::BC3_UNORM, RenderFormat::BC7_UNORM};
+      ready.format = kFormats[pic.format];
+      ready.width = pic.width;
+      ready.height = pic.height;
+      ready.block_bytes = pic.block_bytes();
+      ready.block = pic.block();
+      for (const auto& lv : pic.levels) ready.levels.push_back({lv.w, lv.h, lv.rows, lv.row_pitch, lv.offset});
+      ready.data = std::move(p->job->picture.data);
+      commit_texture(p->t, ready);
+      p->job.reset();
+      if (!p->t.texture) continue;
+      p->bytes = bytes;
+      p->width = ready.width;
+      p->height = ready.height;
+      k.bytes += bytes;
+      k.frame_bytes += bytes;
+      ++k.loaded;
+    }
+  }
+  const PackPicture* p = t.pack[k.shown];
+  if (!p || !p->t.texture) return own_slot;
+  const auto log2 = [](uint32_t v) { int n = 0; while (v >>= 1) ++n; return n; };
+  g_pack_scale = std::max(0, std::max(log2(p->width) - log2(t.width), log2(p->height) - log2(t.height)));
+  return p->t.slot;
+}
+
+// A texture's base level as the game's shaders read it.
+bool read_base_level(uint32_t tex, const ResolvedTexture& t, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
+  uint32_t f[6];
+  for (int i = 0; i < 6; ++i) f[i] = g32(tex + 28 + i * 4);
+  const uint32_t fmt = f[1] & 0x3F;
+  width = (f[2] & 0x1FFF) + 1;
+  height = ((f[2] >> 13) & 0x1FFF) + 1;
+  const uint32_t pitch = std::max(((f[0] >> 22) & 0x1FF) * 32, width);
+  TexFormat tf{};
+  if (!tex_format(fmt, tf)) return false;
+  uint32_t ox = 0, oy = 0;
+  packed_base_offset(f, width, height, std::max(1u, tf.block), ox, oy);
+  rgba.resize(size_t(width) * height * 4);
+  return decode_texture_seh(t.addr, fmt, (f[1] >> 6) & 3, (f[0] >> 31) & 1, width, height, pitch, (f[3] >> 1) & 0xFFF,
+                            rgba.data(), width * 4, ox, oy);
+}
+
+// Dump Textures.
+void dump_for_packs(uint32_t tex, ResolvedTexture& t) {
+  const bool classic = gmem()[0x82F0DF11u] != 0;
+  if (t.dumped >> classic & 1) return;
+  t.dumped |= uint8_t(1u << classic);
+  if (!t.key || t.icon_hidden || !ge::texpack::WantDump(t.key, classic)) return;
+  std::vector<uint8_t> rgba;
+  uint32_t width = 0, height = 0;
+  if (read_base_level(tex, t, rgba, width, height))
+    ge::texpack::Dump(t.key, classic, g32(0x82423E00u), std::move(rgba), width, height);
+}
+
+// The port's own larger pictures for the small N64 textures left in some remastered
+// levels (ge_new_art.h). `own_slot` until one is ready, and in every other case.
+uint32_t new_art_slot(uint32_t tex, ResolvedTexture& t, uint32_t own_slot, bool may_commit) {
+  static auto& made = *new std::map<int, ResolvedTexture>;
+  if (t.art == -2) t.art = t.key ? ge::newart::Find(t.key) : -1;
+  if (t.art < 0 || gmem()[0x82F0DF11u] || !ge::newart::On() || !ge::newart::Level(g32(0x82423E00u))) return own_slot;
+  auto it = made.find(t.art);
+  if (it == made.end()) {
+    if (!may_commit) return own_slot;
+    if (ge::newart::Needs(t.art)) {
+      ge::newart::Source s;
+      if (!read_base_level(tex, t, s.rgba, s.w, s.h)) {
+        t.art = -1;
+        return own_slot;
+      }
+      ge::newart::Give(t.art, std::move(s));
+    }
+    ge::texpack::Picture pic;
+    if (texture_slots_left() <= kReservedSlots || !ge::newart::Take(t.art, pic)) return own_slot;
+    PreparedTexture ready;
+    ready.ok = true;
+    ready.format = pic.format == ge::texpack::Picture::kBc7 ? RenderFormat::BC7_UNORM : RenderFormat::R8G8B8A8_UNORM;
+    ready.width = pic.width;
+    ready.height = pic.height;
+    ready.block_bytes = pic.block_bytes();
+    ready.block = pic.block();
+    for (const auto& lv : pic.levels) ready.levels.push_back({lv.w, lv.h, lv.rows, lv.row_pitch, lv.offset});
+    ready.data = std::move(pic.data);
+    it = made.try_emplace(t.art).first;
+    commit_texture(it->second, ready);
+  }
+  if (!it->second.texture) return own_slot;
+  const auto log2 = [](uint32_t v) { int n = 0; while (v >>= 1) ++n; return n; };
+  g_pack_scale = std::max(0, log2(it->second.width) - log2(t.width));
+  return it->second.slot;
+}
+
+uint32_t texture_slot(uint32_t tex, bool may_commit = false) {
+  g_pack_scale = -1;
+  ResolvedTexture* own = nullptr;
+  const uint32_t slot = game_texture_slot(tex, may_commit, &own);
+  if (!own || !own->texture) return slot;
+  if (may_commit && ge::texpack::Dumping()) dump_for_packs(tex, *own);
+  if (own->icon_hidden) return slot;
+  if (g_packs.any) {
+    const uint32_t from_pack = pack_slot(*own, slot, may_commit);
+    if (own->pack[g_packs.shown]) return from_pack;  // a pack's picture comes first
+  }
+  return new_art_slot(tex, *own, slot, may_commit);
 }
 
 // Layered textures (fetch dword 1 bit 10; layers - 1 in dword 2 bits 26-31, each
@@ -4030,19 +4238,27 @@ bool texture_pending(uint32_t tex) {
 // The Texture Filtering setting (anisotropic_override, -1 = the game's own; the
 // Xenos plugin's default 3 = 4x when that cvar isn't loaded) applies as there:
 // to linear, mipmapped sampling only.
-uint32_t sampler_slot(uint32_t dev, uint32_t sampler, uint32_t tex) {
+// `pack_scale`: g_pack_scale. A pack's picture has all its mips. Over a texture without
+// any, only those down to the texture's own size are used, so that it stays as sharp.
+uint32_t sampler_slot(uint32_t dev, uint32_t sampler, uint32_t tex, int pack_scale = -1) {
   if (!tex) return 0;
   const uint32_t fetch = dev + 1152 + sampler * 24;
   const uint32_t d0 = g32(fetch), d3 = g32(fetch + 12), d4 = g32(fetch + 16), d5 = g32(fetch + 20);
   const uint32_t clamp_x = (d0 >> 10) & 7, clamp_y = (d0 >> 13) & 7, mag = (d3 >> 19) & 3, min = (d3 >> 21) & 3;
-  const uint32_t mip = (d3 >> 23) & 3, mip_min = (d4 >> 2) & 0xF, mip_max = std::max((d4 >> 6) & 0xF, mip_min);
+  uint32_t mip = (d3 >> 23) & 3, mip_min = (d4 >> 2) & 0xF, mip_max = std::max((d4 >> 6) & 0xF, mip_min);
+  if (pack_scale >= 0) {
+    const bool own = (d5 >> 12) != 0 && mip != 2 && mip_max > mip_min;
+    if (!own) mip = min == 0 ? 0 : 1;
+    mip_min = own && mip_min ? std::min(mip_min + uint32_t(pack_scale), 15u) : 0;
+    mip_max = own ? 15 : std::min(uint32_t(pack_scale), 15u);
+  }
   const int32_t bias = int32_t(d4 << 10) >> 22;  // bits 12-21, sign-extended
   const int32_t override_aniso = ge::g_native_aniso.load(std::memory_order_relaxed);
   uint32_t aniso = (d3 >> 25) & 7;
   // As the classic renderer: the Texture Filtering setting applies only to a
   // texture that really has mips (a mip address; without one the fetch
   // constant's mip range is ignored and the game's own anisotropy stays).
-  const bool has_mips = (d5 >> 12) != 0 && mip_max > mip_min;
+  const bool has_mips = ((d5 >> 12) != 0 || pack_scale >= 0) && mip_max > mip_min;
   if (override_aniso > -1 && override_aniso < 6 && mip != 2 && mag == 1 && min == 1 && has_mips) aniso = uint32_t(override_aniso);
   aniso = std::min<uint32_t>(aniso, 5);
   const uint64_t key = uint64_t(clamp_x) | clamp_y << 3 | mag << 6 | min << 8 | mip << 10 | aniso << 12 | mip_min << 15 |
@@ -4462,6 +4678,7 @@ void begin_frame() {
     // Test (cache kept across stages): how many cached pictures the new stage
     // has overwritten in memory, i.e. would be drawn with the old picture.
     g.textures_stage = stage;
+    g.stage_frames = g.play_frames = g.late_frames = g.late_draws = g.late_last = 0;
     size_t cached = 0, stale = 0;
     for (const auto& [key, t] : g.textures_by_fetch) {
       if (!t.texture || t.dynamic || t.icon) continue;
@@ -4472,6 +4689,7 @@ void begin_frame() {
     REXKRNL_INFO("GENATIVE stage {}: {} cached level textures, {} now hold a different picture", stage, cached, stale);
   } else if (const uint32_t stage = g32(0x82423E00u); stage != g.textures_stage) {
     g.textures_stage = stage;
+    g.stage_frames = g.play_frames = g.late_frames = g.late_draws = g.late_last = 0;
     size_t n = 0;
     for (auto& [key, t] : g.textures_by_fetch) {
       if (!t.texture) continue;
@@ -4501,6 +4719,7 @@ void begin_frame() {
     g.samplers_full = false;
   }
   free_unused_textures();
+  packs_begin_frame();
   refresh_patched_textures();
   if (g_interp.on) {
     g_interp.cur.clear();
@@ -4517,6 +4736,7 @@ void begin_frame() {
   if (g.prof_active) { g.cmd->writeTimestamp(g.prof_pool.get(), 0); g.prof_labels.push_back("start"); }
   g.recording = true;
   g.draws = g.skipped = 0;
+  g.fade.bodies = g.fade.filled = g.fade.shown = false;
   std::memset(g.skip_reason, 0, sizeof(g.skip_reason));
 }
 
@@ -4547,7 +4767,8 @@ void set_common_state(uint32_t dev) {
     f[0] = f[1] = 0; f[2] = float(kGuestW); f[3] = float(kGuestH); f[4] = 0; f[5] = 1;
   }
   for (int i = 0; i < 4; ++i) f[i] *= g_scene_scale;  // guest pixels -> scene pixels
-  RenderViewport viewport(f[0], f[1], f[2], f[3], f[4], f[5] > f[4] ? f[5] : 1.0f);
+  const float z0 = f[4], z1 = f[5] > f[4] ? f[5] : 1.0f;
+  RenderViewport viewport(f[0], f[1], f[2], f[3], g_reversed_z ? 1.0f - z1 : z0, g_reversed_z ? 1.0f - z0 : z1);
   g.cmd->setViewports(&viewport, 1);
   RenderRect scissor(0, 0, g_scene_w, g_scene_h);
   g.cmd->setScissors(&scissor, 1);
@@ -4590,8 +4811,9 @@ void set_common_state(uint32_t dev) {
   alignas(16) uint32_t sh[128] = {};
   for (uint32_t s = 0; s < 16; ++s) {
     sh[s] = texture_slot(g_textures[s]);       // Texture2D descriptor index
+    const int pack_scale = g_pack_scale;
     sh[16 + s] = volume_slot(g_textures[s]);   // Texture3D descriptor index
-    sh[48 + s] = sampler_slot(dev, s, g_textures[s]);  // sampler descriptor index
+    sh[48 + s] = sampler_slot(dev, s, g_textures[s], pack_scale);  // sampler descriptor index
   }
   // Alpha test: the translated pixel shaders clip(alpha - threshold); only
   // GREATER / GREATER_EQUAL tests map onto that, others draw untested.
@@ -4613,9 +4835,11 @@ void set_common_state(uint32_t dev) {
       fs += fmt::format(" s{} d0 {:08X} d3 {:08X} d4 {:08X}", t, g32(dev + 1152 + t * 24), g32(dev + 1152 + t * 24 + 12),
                         g32(dev + 1152 + t * 24 + 16));
     NTRACE("  fetch{}", fs);
-    const float* c = reinterpret_cast<const float*>(g.upload_ptr + vs);
+    const float* c = reinterpret_cast<const float*>(cbase + vs);
     NTRACE("  vs c0-3 [{} {} {} {}] [{} {} {} {}] [{} {} {} {}] [{} {} {} {}]", c[0], c[1], c[2], c[3], c[4], c[5], c[6],
            c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
+    NTRACE("  vs c4-6 [{} {} {} {}] [{} {} {} {}] [{} {} {} {}] near {} far {}", c[16], c[17], c[18], c[19], c[20], c[21],
+           c[22], c[23], c[24], c[25], c[26], c[27], ge::g_projection_near, ge::g_projection_far);
     const float* pc = reinterpret_cast<const float*>(cbase + ps);
     NTRACE("  ps c0-1 [{} {} {} {}] [{} {} {} {}] ({} bytes)", pc[0], pc[1], pc[2], pc[3], pc[4], pc[5], pc[6], pc[7],
            g_ps_cb_bytes);
@@ -4636,6 +4860,13 @@ void set_common_state(uint32_t dev) {
   float pos[4] = {1.0f, 1.0f, half ? 1.0f / kGuestW : 0.0f, half ? -1.0f / kGuestH : 0.0f};
   if (!vte) { pos[0] = 2.0f / kGuestW; pos[1] = -2.0f / kGuestH; pos[2] = -1.0f + pos[2]; pos[3] = 1.0f + pos[3]; }
   std::memcpy(&sh[72], pos, sizeof(pos));
+  if (g_reversed_z) {  // c19: see precise_depth in ge_native_shaders.cpp
+    const double n = ge::g_projection_near, f = ge::g_projection_far;
+    const bool known = n > 0.0 && f > n;
+    const float d[4] = {1.0f, known ? float(n / (f - n)) : 0.0f, known ? float(n * f / (f - n)) : 0.0f,
+                        known ? 1e-6f : -1.0f};
+    std::memcpy(&sh[76], d, sizeof(d));
+  }
   std::memcpy(cbase + shared, sh, sizeof(sh));
   if (g_vulkan) {
     const uint64_t at = g.const_gpu[g.slot]->getDeviceAddress();
@@ -4727,8 +4958,10 @@ struct PipeDescStorage {
   std::vector<RenderInputElement> inputs;
   RenderInputSlot slot{0, 0};
 };
+// fade_layer: the pipeline for the same draw into the fading bodies' picture.
+constexpr RenderFormat kFadeDepthFormat = RenderFormat::D32_FLOAT;
 RenderGraphicsPipelineDesc recipe_desc(const PipeRecipe& r, RenderShader* vs, RenderShader* ps,
-                                       const RenderMultisampling& msaa, PipeDescStorage& s) {
+                                       const RenderMultisampling& msaa, PipeDescStorage& s, bool fade_layer = false) {
   s.inputs.clear();
   uint32_t offset = 0;
   for (uint32_t i = 0; i < r.inputs; ++i) {
@@ -4755,7 +4988,8 @@ RenderGraphicsPipelineDesc recipe_desc(const PipeRecipe& r, RenderShader* vs, Re
   d.renderTargetBlend[0] = blend;
   d.depthEnabled = r.z_enable != 0;
   d.depthWriteEnabled = r.z_enable && r.z_write;
-  d.depthFunction = to_cmp(r.z_func);
+  // Reversed depth: less <-> greater (Xenos: 1 less, 2 equal, 4 greater).
+  d.depthFunction = to_cmp(g_reversed_z ? uint8_t((r.z_func & 2) | ((r.z_func & 1) << 2) | ((r.z_func >> 2) & 1)) : r.z_func);
   d.frontFace = RenderFrontFace::CLOCKWISE;
   d.cullMode = r.cull == 0 ? RenderCullMode::NONE : r.cull == 1 ? RenderCullMode::FRONT : RenderCullMode::BACK;
   if (r.stencil_ctl) {
@@ -4781,6 +5015,13 @@ RenderGraphicsPipelineDesc recipe_desc(const PipeRecipe& r, RenderShader* vs, Re
   d.inputSlotsCount = 1;
   d.inputElements = s.inputs.data();
   d.inputElementsCount = uint32_t(s.inputs.size());
+  if (fade_layer) {
+    d.multisampling = RenderMultisampling();
+    d.alphaToCoverageEnabled = false;
+    d.stencilEnabled = false;
+    d.depthTargetFormat = kFadeDepthFormat;
+    d.renderTargetBlend[0].renderTargetWriteMask = r.write_mask & 7;  // its alpha belongs to the bodies
+  }
   return d;
 }
 
@@ -4798,6 +5039,7 @@ struct PipeJob {
   PipeRecipe r;
   RenderMultisampling msaa;
   uint64_t key = 0;
+  bool fade_layer = false;
   enum State : uint8_t { kQueued, kRunning, kDone } state = kQueued;
   std::unique_ptr<RenderPipeline> pipeline;
   double ms = 0;
@@ -4810,8 +5052,45 @@ struct RecipeFileHeader {
 };
 struct RecipeRecord {
   PipeRecipe r;
-  uint32_t stage = 0, reserved = 0;
+  uint32_t stage = 0, check = 0;  // shader_file::RecordCheck (0: written before it)
 };
+static_assert(sizeof(RecipeRecord) == 176);
+RecipeRecord make_record(const PipeRecipe& r, uint32_t stage) {
+  RecipeRecord rec;
+  rec.r = r;
+  rec.stage = stage;
+  rec.check = ge::shader_file::RecordCheck(reinterpret_cast<const uint8_t*>(&rec), sizeof(rec));
+  return rec;
+}
+// Every field a value make_recipe can write.
+bool plausible_recipe(const RecipeRecord& rec) {
+  const PipeRecipe& r = rec.r;
+  if (r.inputs > kRecipeMaxInputs || rec.stage > 0xFFFF || !r.topo ||
+      r.topo > uint8_t(RenderPrimitiveTopology::TRIANGLE_FAN) || r.cull > 2 || r.write_mask > 15 || r.z_func > 7 ||
+      (r.scene | r.a2c | r.blend | r.z_enable | r.z_write) > 1 || (r.src | r.dst | r.src_a | r.dst_a) > 31 ||
+      (r.op | r.op_a) > 7 || r.stencil_masks > 0xFFFF)
+    return false;
+  for (uint32_t i = 0; i < kRecipeMaxInputs; ++i) {
+    const PipeRecipe::Input& in = r.in[i];
+    if (i >= r.inputs) {
+      if (in.usage | in.index | in.format | in.size) return false;
+      continue;
+    }
+    uint32_t bytes = 0;  // the formats of host_format
+    switch (RenderFormat(in.format)) {
+      case RenderFormat::R32_UINT: case RenderFormat::R32_FLOAT: case RenderFormat::R8G8B8A8_UINT:
+      case RenderFormat::R8G8B8A8_SNORM: case RenderFormat::R8G8B8A8_UNORM: case RenderFormat::R16G16_SNORM:
+      case RenderFormat::R16G16_UNORM: case RenderFormat::R16G16_FLOAT: bytes = 4; break;
+      case RenderFormat::R32G32_FLOAT: case RenderFormat::R16G16B16A16_SNORM: case RenderFormat::R16G16B16A16_UNORM:
+      case RenderFormat::R16G16B16A16_FLOAT: bytes = 8; break;
+      case RenderFormat::R32G32B32_FLOAT: bytes = 12; break;
+      case RenderFormat::R32G32B32A32_FLOAT: case RenderFormat::R32G32B32A32_UINT: bytes = 16; break;
+      default: return false;
+    }
+    if (in.size != bytes || in.usage > 15 || in.index > 15) return false;
+  }
+  return true;
+}
 constexpr char kRecipeMagic[8] = {'G', 'E', 'P', 'I', 'P', 'E', 'S', '\0'};
 
 struct Prebuild {
@@ -4877,10 +5156,25 @@ bool load_recipe_file(const std::wstring& path, uint32_t& added) {
   bool ok = std::fread(&h, sizeof(h), 1, f) == 1 && std::memcmp(h.magic, kRecipeMagic, 8) == 0 &&
             h.version == kRecipeVersion && h.record_bytes == sizeof(RecipeRecord);
   RecipeRecord rec;
-  while (ok && std::fread(&rec, sizeof(rec), 1, f) == 1)
-    if (rec.r.inputs <= kRecipeMaxInputs && add_record(rec.r, rec.stage)) ++added;
+  std::vector<RecipeRecord> good;
+  size_t damaged = 0, got = 0;
+  while (ok && (got = std::fread(&rec, 1, sizeof(rec), f)) == sizeof(rec)) {
+    if (!ge::shader_file::RecordWhole(reinterpret_cast<const uint8_t*>(&rec), sizeof(rec), plausible_recipe(rec))) {
+      ++damaged;
+      continue;
+    }
+    good.push_back(rec);
+    if (add_record(rec.r, rec.stage)) ++added;
+  }
   std::fclose(f);
-  return ok;
+  if (!ok || (!damaged && !got)) return ok;
+  // Written again without them (a cut-off last record would shift all that follow).
+  REXKRNL_WARN("GENATIVE pipeline list: {} damaged records left out, {} kept", damaged + (got ? 1 : 0), good.size());
+  f = _wfopen(path.c_str(), L"wb");
+  if (!f) return false;
+  ok = std::fwrite(&h, sizeof(h), 1, f) == 1 &&
+       (good.empty() || std::fwrite(good.data(), sizeof(rec), good.size(), f) == good.size());
+  return std::fclose(f) == 0 && ok;
 }
 
 // The release's list (native_pipelines.txt, tools/export_pipeline_recipes.py):
@@ -4944,9 +5238,7 @@ void record_recipe(const PipeRecipe& r, uint32_t stage) {
       p.user_file_ok = true;
     }
   }
-  RecipeRecord rec;
-  rec.r = r;
-  rec.stage = stage;
+  const RecipeRecord rec = make_record(r, stage);
   std::fwrite(&rec, sizeof(rec), 1, p.record);
   std::fflush(p.record);
   ++p.recorded;
@@ -4972,22 +5264,9 @@ RenderShader* worker_shader(uint64_t hash, bool vertex) {
     if (const auto it = p.modules.find(id); it != p.modules.end()) return it->second.get();
   }
   std::vector<uint8_t> code;
-  const std::wstring& dir = ge::native_shaders::CacheDir();
   auto read = [&] {
-    wchar_t name[64];
-    for (const wchar_t* kind : {vertex ? L"vs." : L"ps.", L""}) {
-      swprintf(name, 64, L"\\%016llX.%ls%ls", static_cast<unsigned long long>(hash), kind,
-               ge::native_shaders::FinalExtension());
-      FILE* f = _wfopen((dir + name).c_str(), L"rb");
-      if (!f) continue;
-      std::fseek(f, 0, SEEK_END);
-      code.resize(size_t(std::max(0L, std::ftell(f))));
-      std::fseek(f, 0, SEEK_SET);
-      const bool ok = !code.empty() && std::fread(code.data(), 1, code.size(), f) == code.size();
-      std::fclose(f);
-      if (ok) return true;
-    }
-    return false;
+    uint32_t cb_bytes = 4096;
+    return ge::native_shaders::ReadCached(hash, vertex, code, cb_bytes);
   };
   // On a new install a stage's recipes reach the workers before the load has
   // sent their shaders to translation (load_watch_run): give each shader up to
@@ -5053,7 +5332,7 @@ void prebuild_worker() {
       }
       if (go) {
         PipeDescStorage s;
-        pipe = g.device->createGraphicsPipeline(recipe_desc(job->r, vs, ps, job->msaa, s));
+        pipe = g.device->createGraphicsPipeline(recipe_desc(job->r, vs, ps, job->msaa, s, job->fade_layer));
         if (!pipeline_valid(pipe.get())) pipe.reset();
         std::lock_guard lock(p.m);
         --p.busy;
@@ -5085,14 +5364,17 @@ void prebuild_stop() {
   p.done.wait_for(lock, std::chrono::seconds(3), [&] { return p.busy == 0; });
 }
 
-void hand_to_workers(const PipeRecipe& r) {
+uint64_t fade_pipe_key(const PipeRecipe& r) { return recipe_id(r) ^ 0xFADE1A7E4FADE1A7ull; }
+
+void hand_to_workers(const PipeRecipe& r, bool fade_layer = false) {
   Prebuild& p = prebuild();
-  const uint64_t key = pipe_key(r, g.msaa.sampleCount);
+  const uint64_t key = fade_layer ? fade_pipe_key(r) : pipe_key(r, g.msaa.sampleCount);
   if (g.pipelines.count(key) || !p.handed.insert(key).second) return;
   auto job = std::make_shared<PipeJob>();
   job->r = r;
   job->msaa = g.msaa;
   job->key = key;
+  job->fade_layer = fade_layer;
   {
     std::lock_guard lock(p.m);
     if (p.stopping) return;
@@ -5261,6 +5543,8 @@ RenderPipeline* pipeline_for(RenderShader* vs, RenderShader* ps, uint64_t vs_has
   ++prebuild().game_thread_builds;
   if (!pipeline_valid(p.get())) {
     REXKRNL_WARN("GENATIVE pipeline {:016X} failed to create; its draws are skipped", key);
+    ge::native_shaders::Refused(vs_hash, true);
+    ge::native_shaders::Refused(ps_hash, false);
     p.reset();
   } else {
     record_recipe(r, stage);
@@ -5269,6 +5553,221 @@ RenderPipeline* pipeline_for(RenderShader* vs, RenderShader* ps, uint64_t vs_has
   e.pipeline = std::move(p);
   e.stage = stage;
   return e.pipeline.get();
+}
+
+// --- fading bodies ------------------------------------------------------------
+//
+// The game draws fading bodies and objects (alpha below 255) first, into a picture
+// of their own: colour, depth, and the alpha in stencil. When the scene is done it
+// lays that picture over it, tested against the scene's depth. Smoke, glass and
+// other blended draws write no depth, so a body behind them landed on top of them.
+// Here every blended draw of the scene goes into the bodies' picture as well, tested
+// against the bodies' own depth: what is in front of a body covers it there, what is
+// behind it does not. Laid over the scene, alpha * (front over body) + (1 - alpha) *
+// (front over the rest) is exactly front over (the body over the rest).
+// Costs nothing in a frame without fading bodies.
+constexpr uint32_t kFadeColorTexture = 0x82F0DF0Cu, kFadeDepthTexture = 0x82F0DD60u;  // sub_82099FC0's resolves
+
+// The bodies' depth was resolved (sub_82099FC0, before the scene).
+void fade_begin(uint32_t depth_dest, ResolvedTexture& depth) {
+  Native::FadeLayer& f = g.fade;
+  f.color_dest = g32(kFadeColorTexture);
+  f.depth_dest = depth_dest;
+  f.filled = f.shown = false;
+  // Nothing else is drawn before it in a frame.
+  f.bodies = g.draws != 0 && g.depth_written && g_depth_copy && !f.failed && f.color_dest &&
+             REXCVAR_GET(gpu_native_fades_in_order);
+  if (f.bodies) depth.depth_used_frame = g.frames + 1;  // copied before the scene's first clear or draw
+}
+
+constexpr char kFadeFillVs[] = R"(
+float4 main(uint id : SV_VertexID) : SV_Position {
+  return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.5, 1.0);
+}
+)";
+constexpr char kFadeFillPs[] = R"(
+Texture2D<float4> color : register(t0);
+Texture2D<float> depth : register(t1);
+struct Out { float4 color : SV_Target0; float depth : SV_Depth; };
+Out main(float4 pos : SV_Position) {
+  Out o;
+  o.color = color.Load(int3(pos.xy, 0));
+  o.depth = DEPTH(depth.Load(int3(pos.xy, 0)));
+  return o;
+}
+)";
+
+bool fade_ensure() {
+  Native::FadeLayer& f = g.fade;
+  if (f.fill) return true;
+  if (f.failed) return false;
+  f.failed = true;  // until it is up
+  RenderDescriptorSetBuilder sb;
+  sb.begin();
+  sb.addTexture(0);
+  sb.addTexture(1);
+  sb.end();
+  RenderPipelineLayoutBuilder lb;
+  lb.begin();
+  lb.addDescriptorSet(sb);
+  lb.end();
+  f.layout = lb.create(g.device.get());
+  const RenderShaderFormat format = g_vulkan ? RenderShaderFormat::SPIRV : RenderShaderFormat::DXIL;
+  std::vector<uint8_t> code;
+  std::string errors;
+  if (!ge::native_shaders::CompileDxil(kFadeFillVs, L"vs_6_0", code, errors)) {
+    REXKRNL_WARN("GENATIVE fading bodies: {}", errors.substr(0, 300));
+    return false;
+  }
+  f.vs = g.device->createShader(code.data(), code.size(), "main", format);
+  const std::string ps = (g_reversed_z ? "#define DEPTH(d) (1.0 - (d))\n" : "#define DEPTH(d) (d)\n") + std::string(kFadeFillPs);
+  if (!ge::native_shaders::CompileDxil(ps, L"ps_6_0", code, errors)) {
+    REXKRNL_WARN("GENATIVE fading bodies: {}", errors.substr(0, 300));
+    return false;
+  }
+  f.ps = g.device->createShader(code.data(), code.size(), "main", format);
+  RenderGraphicsPipelineDesc d;
+  d.pipelineLayout = f.layout.get();
+  d.vertexShader = f.vs.get();
+  d.pixelShader = f.ps.get();
+  d.renderTargetFormat[0] = kSceneFormat;
+  d.renderTargetBlend[0] = RenderBlendDesc::Copy();
+  d.renderTargetCount = 1;
+  d.depthTargetFormat = kFadeDepthFormat;
+  d.depthEnabled = d.depthWriteEnabled = true;
+  d.depthFunction = RenderComparisonFunction::ALWAYS;
+  f.fill = g.device->createGraphicsPipeline(d);
+  if (!pipeline_valid(f.fill.get())) {
+    f.fill.reset();
+    REXKRNL_WARN("GENATIVE fading bodies: no pipeline, smoke will not cover them");
+    return false;
+  }
+  f.color = g.device->createTexture(RenderTextureDesc::ColorTarget(g_scene_w, g_scene_h, kSceneFormat));
+  f.depth = g.device->createTexture(RenderTextureDesc::DepthTarget(g_scene_w, g_scene_h, kFadeDepthFormat));
+  const RenderTexture* c = f.color.get();
+  f.fb = g.device->createFramebuffer(RenderFramebufferDesc(&c, 1, f.depth.get()));
+  f.failed = false;
+  return true;
+}
+
+// The bodies' resolved colour and depth into the layer (rects: only there).
+void fade_fill(const RenderRect* rects, uint32_t count) {
+  Native::FadeLayer& f = g.fade;
+  const auto c = g.resolved.find(f.color_dest), d = g.resolved.find(f.depth_dest);
+  if (c == g.resolved.end() || !c->second.texture || d == g.resolved.end() || !fade_ensure()) {
+    f.bodies = false;
+    return;
+  }
+  if (!f.slot) {
+    f.slot = alloc_texture_slot();
+    set_texture_slot(f.slot, f.color.get());
+  }
+  if (!f.slot) { f.bodies = false; return; }  // the table is full
+  if (d->second.depth_pending) copy_pending_depth(f.depth_dest, d->second);
+  if (!d->second.texture || d->second.span != 0) { f.bodies = false; return; }
+  if (!f.set || f.set_color != c->second.texture.get() || f.set_depth != d->second.texture.get() ||
+      f.set_made != d->second.made) {
+    f.set_made = d->second.made;
+    if (f.set) g.retired_sets.push_back({g.frames, std::move(f.set)});
+    RenderDescriptorSetBuilder sb;
+    sb.begin();
+    sb.addTexture(0);
+    sb.addTexture(1);
+    sb.end();
+    f.set = sb.create(g.device.get());
+    f.set_color = c->second.texture.get();
+    f.set_depth = d->second.texture.get();
+    f.set->setTexture(0, f.set_color, RenderTextureLayout::SHADER_READ);
+    f.set->setTexture(1, f.set_depth, RenderTextureLayout::SHADER_READ);
+  }
+  g.cmd->barriers(RenderBarrierStage::GRAPHICS, {RenderTextureBarrier(f.color.get(), RenderTextureLayout::COLOR_WRITE),
+                                                 RenderTextureBarrier(f.depth.get(), RenderTextureLayout::DEPTH_WRITE)});
+  g.cmd->setFramebuffer(f.fb.get());
+  const RenderViewport viewport(0.0f, 0.0f, float(g_scene_w), float(g_scene_h));
+  g.cmd->setViewports(&viewport, 1);
+  g.cmd->setGraphicsPipelineLayout(f.layout.get());
+  g.cmd->setPipeline(f.fill.get());
+  g.cmd->setGraphicsDescriptorSet(f.set.get(), 0);
+  const RenderRect whole(0, 0, g_scene_w, g_scene_h);
+  for (uint32_t i = 0; i < (count ? count : 1u); ++i) {
+    g.cmd->setScissors(count ? &rects[i] : &whole, 1);
+    g.cmd->drawInstanced(3, 1, 0, 0);
+  }
+  f.filled = true;
+  NTRACE("fading bodies: their picture filled ({} areas)", count);
+  g.layout_bound = false;  // the next draw sets its own again
+  g.bound_fb = nullptr;
+  bind_target();
+}
+
+// The scene's depth was cleared there: what the layer holds from before the clear
+// (the sky's clouds, drawn first) is behind everything.
+void fade_depth_cleared(bool whole, const std::vector<RenderRect>& rects) {
+  if (!g.fade.bodies || !g.fade.filled) return;
+  if (whole) g.fade.filled = false;  // filled again at the next see-through draw
+  else if (!rects.empty()) fade_fill(rects.data(), uint32_t(rects.size()));
+}
+
+bool see_through(const DrawState& st) {
+  return st.blend && !(st.src == 1 && st.dst == 0) && (st.write_mask & 7) != 0;
+}
+
+// Before a draw's own state is set: the layer is made ready if the draw will go into it.
+void fade_before_draw() {
+  Native::FadeLayer& f = g.fade;
+  if (!f.bodies) return;
+  for (uint32_t s = 0; s < 4; ++s)
+    if (g_textures[s] == f.color_dest) {  // the bodies are laid over the scene now
+      f.bodies = false;
+      if (!f.filled) return;
+      g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(f.color.get(), RenderTextureLayout::SHADER_READ));
+      f.shown = true;
+      return;
+    }
+  if (g.bound_scene && !f.filled && see_through(g_draw_state)) fade_fill(nullptr, 0);
+}
+
+// The draw just made, again into the bodies' picture (its buffers and constants are still set).
+void fade_draw(RenderShader* vs, RenderShader* ps, uint64_t vs_hash, uint64_t ps_hash, const std::vector<Element>& els,
+               RenderPrimitiveTopology topo, uint32_t icount) {
+  Native::FadeLayer& f = g.fade;
+  if (!f.bodies || !f.filled || !g.bound_scene || !see_through(g_draw_state)) return;
+  PipeRecipe r = make_recipe(vs_hash, ps_hash, els, topo, true, g_draw_state);
+  const uint64_t key = fade_pipe_key(r);
+  auto it = g.pipelines.find(key);
+  if (it == g.pipelines.end()) {
+    Prebuild& p = prebuild();
+    const bool asked = !f.asked.insert(key).second;
+    // Asked for and no longer with the workers: they could not build it (its shaders were not
+    // translated yet, as on a new install), so it is built here, as the scene's own draws are.
+    if (p.ready && !(asked && !p.handed.count(key))) {
+      // Built on the workers: the draw joins a few frames later instead of holding this one up. The
+      // stage's other see-through pipelines follow at once.
+      if (!asked) hand_to_workers(r, true);
+      if (f.asked_stage != p.stage) {
+        f.asked_stage = p.stage;
+        if (const auto known = p.by_stage.find(p.stage); known != p.by_stage.end())
+          for (uint32_t index : known->second) {
+            const PipeRecipe& k = p.recipes[index];
+            if (k.scene && k.blend && !(k.src == 1 && k.dst == 0) && (k.write_mask & 7) && p.live_vs.count(k.vs) &&
+                p.live_ps.count(k.ps) && f.asked.insert(fade_pipe_key(k)).second)
+              hand_to_workers(k, true);
+          }
+      }
+      return;
+    }
+    PipeDescStorage s;
+    std::unique_ptr<RenderPipeline> made = g.device->createGraphicsPipeline(recipe_desc(r, vs, ps, g.msaa, s, true));
+    if (!pipeline_valid(made.get())) made.reset();
+    it = g.pipelines.try_emplace(key).first;
+    it->second.pipeline = std::move(made);
+  }
+  if (!it->second.pipeline) return;
+  NTRACE("fading bodies: draw goes into their picture too");
+  g.cmd->setFramebuffer(f.fb.get());
+  g.cmd->setPipeline(it->second.pipeline.get());
+  g.cmd->drawIndexedInstanced(icount, 1, 0, 0, 0);
+  g.cmd->setFramebuffer(g.scene_fb.get());
 }
 
 // One draw. indices == nullptr: non-indexed, `count` vertices from `first`.
@@ -5567,6 +6066,7 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
   }
   g_draw_state = read_state(dev);
   bind_target();
+  fade_before_draw();
   g.draws_since_resolve = true;
   if (g.bound_scene && ((g_draw_state.z_enable && g_draw_state.z_write) || g_draw_state.writes_stencil())) {
     depth_will_change();
@@ -5696,6 +6196,7 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
   RenderIndexBufferView ib(iref, icount * (narrow ? 2 : 4), narrow ? RenderFormat::R16_UINT : RenderFormat::R32_UINT);
   g.cmd->setIndexBuffer(&ib);
   g.cmd->drawIndexedInstanced(icount, 1, 0, 0, 0);
+  if (g.fade.bodies) fade_draw(vs, ps, vsh.hash, g.shaders[g32(dev + kDevPixelShader)].hash, els, topo, icount);
   if (g.prof_active)
     prof_mark(fmt::format("draw#{} prim {} idx {} verts {} vs {:016X} ps {:016X} blend {}", g.draws, prim, icount, vcount,
                           g.shaders[vs_obj].hash, g.shaders[g32(dev + kDevPixelShader)].hash, g_draw_state.blend));
@@ -5770,6 +6271,17 @@ void note_present() {
   const double now = now_ms();
   g_last_present_ms.store(now);
   g_present_count.fetch_add(1);
+  if (const int at = REXCVAR_GET(gpu_native_test_remove); g_vulkan && at > 0 && g_present_count.load() >= uint64_t(at)) {
+    // Test: a lost Vulkan device. The game's thread waits for good for a frame that never ends, as after a
+    // refused submit; the watchdog has to restart the game.
+    REXKRNL_WARN("GENATIVE test: acting as if the graphics device was lost (Vulkan)");
+    rex::FlushLogging();
+    VkDevice dev = static_cast<VulkanDevice*>(g.device.get())->vk;
+    VkFenceCreateInfo info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence never = VK_NULL_HANDLE;
+    plume::VulkanDeviceLost = true;
+    if (vkCreateFence(dev, &info, nullptr, &never) == VK_SUCCESS) vkWaitForFences(dev, 1, &never, VK_TRUE, UINT64_MAX);
+  }
   if (g.pace_last_present > 0) g.present_intervals.push_back(now - g.pace_last_present);
   g.pace_last_present = now;
   g.pace_wait_sum += g.pace_waited_ms;
@@ -7314,6 +7826,19 @@ void present_frame() {
   }
   screenshot_write();
   if (have_image) {
+    // Teammate Names: which moment each picture shows.
+    if (scheduled) {
+      const double fixed = REXCVAR_GET(gpu_native_interp_alpha);
+      for (uint32_t i = 0; i < npics; ++i)
+        if (pics[i].k != UINT32_MAX)
+          ge::names::Picture(pics[i].k, pics[i].real ? 1.0f : fixed > 0.0 ? float(std::min(fixed, 1.0)) : pics[i].alpha);
+    } else {
+#if GE_NATIVE_D3D12
+      ge::names::Picture(g.out.vk ? vk_frame : via_thread ? real_k : g.out.next, 1.0f);
+#else
+      ge::names::Picture(vk_frame, 1.0f);
+#endif
+    }
     if (!scheduled) moment = pace_present(!via_thread);
     // (gpu_native_interp_debug 1, a test: blended pictures only.)
     const bool show_real = REXCVAR_GET(gpu_native_interp_debug) != 1 || interp_made_n == 0;
@@ -7381,6 +7906,7 @@ void present_frame() {
   // (What the next frame checks before blending: this frame's last submission.)
   g_interp.last_fence = !g_interp.on ? nullptr : interp_made_n ? g_interp.fences[g.slot][last_sub].get() : g.fence;
   g_interp.present_end_ms = now_ms();
+  ge::names::FrameDone();
   interp_frame_done(hide);
   // Next frame records into the next slot once the GPU is done with the frame
   // that used it last (kFrames frames ago): the game thread doesn't wait for
@@ -7495,6 +8021,20 @@ void present_frame() {
       it = g.index_cache.erase(it);
     }
   }
+  ++g.stage_frames;
+  const uint32_t camera = g32(0x82F1F920u);
+  const bool scene = (camera >= 1 && camera <= 3) || camera == 7;  // the opening, the closing scene
+  if (!scene) ++g.play_frames;
+  else if (REXCVAR_GET(gpu_native_level_start_frames) > 0) g.play_frames = 0;
+  if (g.play_frames <= 120 && g.skip_reason[6]) {
+    ++g.late_frames;
+    g.late_draws += g.skip_reason[6];
+    g.late_last = g.stage_frames;
+    if (g.late_frames <= 40) REXKRNL_INFO("GENATIVE late textures: frame {} camera {} draws {}", g.stage_frames, camera, g.skip_reason[6]);
+  }
+  if (g.play_frames == 120 && !scene && g.textures_stage != 90)
+    REXKRNL_INFO("GENATIVE stage {}: from its start to 2 s of play ({} frames), {} left out {} draws whose texture was not "
+                 "ready (the last at {})", g.textures_stage, g.stage_frames, g.late_frames, g.late_draws, g.late_last);
   g.last_pipe_ms = g.pipe_ms; g.last_tex_ms = g.tex_ms; g.last_pipe_n = g.pipe_n; g.last_tex_n = g.tex_n;
   g.pipe_ms = g.tex_ms = 0; g.pipe_n = g.tex_n = 0; g.tex_requests = 0;
   if ((g.frames % 600) == 599) {
@@ -7562,10 +8102,10 @@ RWTexture2D<float> dst : register(u1);
   dst.GetDimensions(w, h);
   if (id.x >= w || id.y >= h) return;
 #ifdef MSAA
-  dst[id.xy] = src.Load(int2(id.xy), 0);
+  dst[id.xy] = DEPTH(src.Load(int2(id.xy), 0));
   const uint2 s = src_stencil.Load(int2(id.xy), 0);
 #else
-  dst[id.xy] = src.Load(int3(id.xy, 0));
+  dst[id.xy] = DEPTH(src.Load(int3(id.xy, 0)));
   const uint2 s = src_stencil.Load(int3(id.xy, 0));
 #endif
 #ifdef STENCIL_IN_Y
@@ -7595,6 +8135,7 @@ bool ensure_depth_pass() {
   std::string source = kDepthCopyShader;
   if (g.msaa.sampleCount > 1) source = "#define MSAA 1\n" + source;
   if (!g_vulkan) source = "#define STENCIL_IN_Y 1\n" + source;
+  source = (g_reversed_z ? "#define DEPTH(d) (1.0 - (d))\n" : "#define DEPTH(d) (d)\n") + source;
   std::vector<uint8_t> dxil;
   std::string errors;
   if (!ge::native_shaders::CompileDxil(source, L"cs_6_0", dxil, errors)) {
@@ -7638,6 +8179,7 @@ void native_depth_resolve(uint32_t dest) {
   // The texture the game reads the stencil through has the same base address.
   g.stencil_alias[g32(dest + 28 + 4) & 0xFFFFF000u] = dest;
   r.written_frame = g.frames + 1;
+  if (dest == g32(kFadeDepthTexture)) fade_begin(dest, r);
   if (!g.depth_written || !g_depth_copy) {  // every texel is the clear value
     const float value = g.depth_clear;
     const uint64_t content = std::bit_cast<uint32_t>(value) | (uint64_t(g.stencil_clear) << 32);
@@ -7645,6 +8187,7 @@ void native_depth_resolve(uint32_t dest) {
     r.depth_pending = false;
     if (r.texture && r.span == 1 && r.content == content) return;
     upload_1x1(r.texture, r.slot, RenderFormat::R32_FLOAT, &value);
+    ++r.made;
     const uint8_t s = uint8_t(g.stencil_clear);
     const uint8_t sb[4] = {s, s, s, s};
     upload_1x1(r.stencil, r.stencil_slot, RenderFormat::R8G8B8A8_UNORM, sb);
@@ -7661,6 +8204,7 @@ void native_depth_resolve(uint32_t dest) {
     if (r.stencil) g.retired_textures.push_back({g.frames, std::move(r.stencil), r.stencil_slot});
     r.texture = g.device->createTexture(RenderTextureDesc::Texture2D(g_scene_w, g_scene_h, 1, RenderFormat::R32_FLOAT,
                                                                     kStorageTexture));
+    ++r.made;
     r.slot = alloc_texture_slot();
     r.stencil = g.device->createTexture(RenderTextureDesc::Texture2D(g_scene_w, g_scene_h, 1,
                                                                     RenderFormat::R8G8B8A8_UNORM,
@@ -8053,8 +8597,13 @@ bool clear_rects(uint32_t dev, uint32_t count, uint32_t rects_at, std::vector<Re
 }
 
 // D3DDevice_Clear(pDevice, Count, pRects, Flags, Color, Z, Stencil).
+// Another player's view (ge::g_hidden_view) is off screen: its clears would wipe this
+// PC's depth before the fading bodies are laid over the scene, which then showed through
+// walls and trees in co-op.
 extern "C" REX_FUNC(sub_821974B8) {
-  if (NATIVE_ON() && ensure_device()) {
+  if (NATIVE_ON() && ge::g_hidden_view && REXCVAR_GET(ge_lan_hide_fades)) {
+    NTRACE("hidden-view clear dropped (flags {:X})", ctx.r6.u32);
+  } else if (NATIVE_ON() && ensure_device()) {
     begin_frame();
     bind_target();
     const bool starts_picture = !g.draws_since_resolve;
@@ -8067,10 +8616,13 @@ extern "C" REX_FUNC(sub_821974B8) {
     // A new picture that covers part of the screen: the rest is what the last
     // resolve cleared it to (Letterbox's bars), not the old picture.
     if (starts_picture && !whole && g.bound_scene && g.resolve_clear_set) {
+// Another player's view (ge::g_hidden_view) is off screen: its clears would wipe this
+// PC's depth before the fading bodies are laid over the scene, which then showed through
+// walls and trees in co-op.
       const float* k = g.resolve_clear;
       g.cmd->clearColor(0, RenderColor(k[0], k[1], k[2], k[3]));
       depth_will_change();
-      g.cmd->clearDepthStencil(true, true, g.resolve_clear_z, 0);
+      g.cmd->clearDepthStencil(true, true, host_depth(g.resolve_clear_z), 0);
       g.depth_written = true;
       ++g.depth_gen;
     }
@@ -8082,7 +8634,7 @@ extern "C" REX_FUNC(sub_821974B8) {
     }
     if ((flags & 0x30) && g.bound_scene && (whole || rn != 0)) {
       depth_will_change();
-      g.cmd->clearDepthStencil(true, true, float(ctx.f1.f64), ctx.r9.u32 & 0xFF, rp, rn);
+      g.cmd->clearDepthStencil(true, true, host_depth(float(ctx.f1.f64)), ctx.r9.u32 & 0xFF, rp, rn);
       if (whole) {
         g.depth_clear = float(ctx.f1.f64);
         g.stencil_clear = ctx.r9.u32 & 0xFF;
@@ -8091,6 +8643,7 @@ extern "C" REX_FUNC(sub_821974B8) {
         g.depth_written = true;  // not one value everywhere any more
       }
       ++g.depth_gen;
+      fade_depth_cleared(whole, rects);
     }
     prof_mark(fmt::format("clear {:X}", flags));
     NTRACE("clear flags {:X} color {:08X} z {} rects given {}: {}", flags, c, ctx.f1.f64, ctx.r4.u32,
@@ -8134,9 +8687,8 @@ void frame_stats(double interval_ms, double swap_ms) {
   static std::vector<double> intervals;
   static double swap_total = 0, swap_max = 0;
   const int32_t every = REXCVAR_GET(gpu_native_frame_stats);
-  if (every <= 0) return;
-  if (interval_ms > 0) intervals.push_back(interval_ms);
-  if (interval_ms > double(REXCVAR_GET(gpu_native_long_frame_ms)))
+  // (A quarter of a second is a freeze a player sees: always in the log, with where its time went.)
+  if (interval_ms > (every <= 0 ? 250.0 : double(REXCVAR_GET(gpu_native_long_frame_ms))))
     REXKRNL_INFO("GENATIVE long frame {:.1f} ms (swap {:.1f}; present: acquire {:.1f} submit {:.1f} present {:.1f} "
                  "fence {:.1f}): {} pipelines {:.1f} ms, {} textures {:.1f} ms; draws: "
                  "parse {:.1f} indices {:.1f} decode {:.1f} total {:.1f} ms; vertex cache {} hits {} misses; texture decode {:.1f} "
@@ -8145,6 +8697,8 @@ void frame_stats(double interval_ms, double swap_ms) {
                  swap_ms, g.present_ms[0], g.present_ms[1], g.present_ms[2], g.present_ms[3], g.last_pipe_n, g.last_pipe_ms, g.last_tex_n, g.last_tex_ms, g.last_sect[0], g.last_sect[1],
                  g.last_sect[2], g.last_sect[4], g.last_vcache_hits, g.last_vcache_misses, g.last_tex_decode_ms,
                  g.last_tex_mip_ms, g.last_vdecode_ms, g.last_flushes, g.last_flush_ms, g.last_alloc_ms, g.last_hash_ms);
+  if (every <= 0) return;
+  if (interval_ms > 0) intervals.push_back(interval_ms);
   swap_total += swap_ms;
   swap_max = std::max(swap_max, swap_ms);
   if (intervals.size() < size_t(every)) return;
@@ -8236,9 +8790,13 @@ void renderdoc_tick() {}
 
 // The game's per-frame copy of its graphics setting into the render flag (see
 // ModeWarm): inverted while a hidden warm-up frame is drawn.
+// Then what Graphics 1 or 2 stands for: that look, and maybe a pack over it.
 extern "C" REX_FUNC(sub_82099708) {
   __imp__sub_82099708(ctx, base);
   if (NATIVE_ON() && g_mode_warm.left > 0) base[kRenderModeFlag] ^= 1;
+  const int shown = base[kRenderModeFlag] ? 1 : 0;
+  g_packs.shown = shown;
+  base[kRenderModeFlag] = ge::texpack::Current()->slot[shown].classic ? 1 : 0;
 }
 
 extern "C" REX_FUNC(sub_821996F8) {

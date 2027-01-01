@@ -136,7 +136,8 @@ while time.time() - t < 240 and not T.over() and h.u32(0x82F1F920) != 7 and g.u3
         T.say('end Bond FELL at', me, 'cameras %d/%d match %d/%d' % (h.u32(0x82F1F920), g.u32(0x82F1F920), h.u32(0x830878DC), g.u32(0x830878DC)))
         i = next((i for i in range(len(TR) - 1, -1, -1) if TR[i][1][1] > -2600), 0)
         print('    TRACE before the fall (clock, Bond, Trevelyan):'); [print('     ', r) for r in TR[max(0, i - 45):i + 4]]
-        FELL.append(me); T.shot('fell%d' % len(FELL)); T.wait(lambda: dead(END), 15); T.say('dead', dead(END), 'the other one', dead(1 - END))
+        FELL.append(me); T.shot('fell%d' % len(FELL)); T.god(END, False)  # god mode kept him alive at the bottom for good; a player dies there
+        T.wait(lambda: dead(END), 15); T.say('dead', dead(END), 'the other one', dead(1 - END))
         if alive_bond(END): T.god(END, True); T.gun(END); down(END)
         continue
     if me[1] > -1900:  # back up top: down again when he is below or gone, else after him here

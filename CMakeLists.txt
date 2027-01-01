@@ -39,6 +39,9 @@ set(GE_SOURCES
     src/ge_hooks.cpp
     src/ge_menu.cpp
     src/ge_postfx.cpp
+    src/ge_speedrun.cpp
+    src/ge_names.cpp
+    src/ge_report.cpp
     src/ge_username.cpp
     src/ge_ce_patches.cpp
     src/ge_native_menu.cpp
@@ -46,7 +49,17 @@ set(GE_SOURCES
     src/ge_hit_fixes.cpp
     src/ge_bullet_holes.cpp
     src/ge_cradle_heli.cpp
+    src/ge_held_guns.cpp
+    src/ge_plastique.cpp
+    src/ge_caius_crates.cpp
+    src/ge_level_art.cpp
+    src/ge_sharper.cpp
+    src/ge_satellite.cpp
+    src/ge_title_logo.cpp
+    src/ge_door_sounds.cpp
+    src/ge_picture_edges.cpp
     src/ge_cloud_colour.cpp
+    src/ge_monitor_screens.cpp
     src/ge_level_doorways.cpp
     src/ge_setup.cpp
     src/ge_coop.cpp
@@ -55,8 +68,16 @@ set(GE_SOURCES
     src/ge_coop_impair.cpp
     src/ge_coop_rules.cpp
     src/ge_coop_spectate.cpp
+    src/ge_coop_score.cpp
     src/ge_mp_players.cpp
+    src/ge_lan_packets.cpp
+    src/ge_host_change.cpp
     src/ge_mp_spawns.cpp
+    src/ge_music_player.cpp
+    src/ge_custom_music.cpp
+    src/ge_texture_packs.cpp
+    src/ge_texture_files.cpp
+    src/ge_new_art.cpp
 )
 # The native renderer (Plume, XenosRecomp, Microsoft's shader compiler), the
 # GPU detection behind Render Scale "Auto" and the LAN adapter names / firewall
@@ -156,6 +177,10 @@ if(APPLE)
             set_target_properties(${_ge_target} PROPERTIES INCLUDE_DIRECTORIES "${_ge_dirs}")
         endif()
     endforeach()
+    # xxHash (src/ge_texture_decode.h); elsewhere XenosRecomp's comes with the native renderer.
+    if(REXSDK_DIR AND EXISTS "${REXSDK_DIR}/thirdparty/xxHash/xxhash.h")
+        target_include_directories(ge PRIVATE "${REXSDK_DIR}/thirdparty/xxHash")
+    endif()
 endif()
 
 # x86-64-v2 (SSE4.2) so pre-2013 CPUs without AVX2 run it too (issue #22);
@@ -208,7 +233,7 @@ if(WIN32)
     # catch a bad page: without asynchronous exceptions clang only catches faults
     # raised in a called function, so a fault in the block itself (a texture
     # naming unmapped memory) ended the game.
-    set_property(SOURCE src/ge_native_gpu.cpp src/ge_native_probe.cpp APPEND PROPERTY COMPILE_OPTIONS -fasync-exceptions)
+    set_property(SOURCE src/ge_native_gpu.cpp src/ge_native_probe.cpp src/ge_report.cpp APPEND PROPERTY COMPILE_OPTIONS -fasync-exceptions)
     target_compile_definitions(ge_plume PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(ge_plume PRIVATE -w)
     target_link_libraries(ge_plume PUBLIC d3d12 dxgi dxguid d3dcompiler)

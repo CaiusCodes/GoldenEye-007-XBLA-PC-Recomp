@@ -41,6 +41,9 @@ out/
 ge.toml
 !/packaging/ge.toml
 /userdata/
+/music/
+/texture-packs/
+/texture-dump/
 /logs/
 *.log
 *.dmp

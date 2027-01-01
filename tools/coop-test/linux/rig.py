@@ -89,7 +89,7 @@ class Game:
 
 
 def players(g):
-    return [g.u32(0x82F1FA98 + 4 * i) for i in range(4)]
+    return [g.u32(0x830CC800 + 4 * i) for i in range(4)]
 
 
 def attach(folder, pid, pipe_name='pipe.txt'):

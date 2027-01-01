@@ -934,9 +934,14 @@ constexpr uint32_t kTabFloats = 0x8272C6C0u;
 constexpr uint32_t kTabFloatsSize = 0x50;
 }  // namespace
 
+namespace ge { void DrawReadyMarks(PPCContext& ctx, uint8_t* base); }  // ge_native_menu.cpp
 extern "C" REX_FUNC(sub_820F5978) {
   g_tab_page = 0;
-  if (!Large()) return __imp__sub_820F5978(ctx, base);
+  if (!Large()) {
+    __imp__sub_820F5978(ctx, base);
+    ge::DrawReadyMarks(ctx, base);
+    return;
+  }
   uint8_t kept[kTabFloatsSize];
   std::memcpy(kept, base + kTabFloats, sizeof kept);
   auto set = [&](uint32_t at, float v) { ST32(base, at, std::bit_cast<uint32_t>(v)); };
@@ -957,6 +962,7 @@ extern "C" REX_FUNC(sub_820F5978) {
   }
   g_tab_page = 0;
   std::memcpy(base + kTabFloats, kept, sizeof kept);
+  ge::DrawReadyMarks(ctx, base);
 }
 // On to the next player (r3 = the list's place, on the stack) without a tab.
 bool ge_mp_tab_other_page(PPCRegister& r31, PPCRegister& r3, PPCRegister& r1) {

@@ -13,9 +13,9 @@
 // view in turn (the scene, HUD and overlay loops of the level frame) and the
 // native renderer drops the draws of the views that are not this PC's
 // (ge_hooks.cpp ge_view_turn_begin); spectating keeps the teammate's view and
-// drops this PC's, so the teammate's screen flashes come with it. Its gun is
-// not drawn: a player's gun model is set up on that player's own PC only
-// (player+2312, +2320, read by the gun's drawing at sub_820A37F8). The game
+// drops this PC's, so the teammate's screen flashes come with it. Its gun
+// is drawn too: its model gets memory of its own (GiveStartKit in
+// ge_coop_rules.cpp). The game
 // places a view that is not this PC's off screen (y 1000 at player+2310,
 // sub_820B2EE8), which the 360 clips (and the old renderer, gpu_native off),
 // so each turn of the two views swaps their places on screen
@@ -115,6 +115,10 @@ const char* const kModeNames[] = {"first person", "third person", "free camera"}
 const char* const kModeTitles[] = {"First person", "Third person", "Free camera"};
 constexpr uint32_t kViewRect = 2304;  // player: view size (2 halves), then its x and y on screen
 
+// Player: the crosshair on screen, x and y, twice. The gun in the hand points at it, so with the view's place swapped
+// and not the crosshair's, a teammate's gun was drawn far below the picture.
+constexpr uint32_t kAimPoint[4] = {4256, 4260, 4276, 4280};
+
 struct Vec {
   float x = 0, y = 0, z = 0;
 };
@@ -140,6 +144,7 @@ struct State {
   // First person: the view turn whose place on screen is swapped.
   uint32_t turn_player = 0;
   uint8_t turn_saved[8] = {};
+  uint8_t turn_aim[4][4] = {};
   // FP listener swap / external camera listener (sub_821445C0).
   bool listener_swapped = false, listener_moved = false;
   uint32_t saved_view_me = 0, saved_view_target = 0;
@@ -152,6 +157,13 @@ std::atomic<float> g_mouse_dx{0.f}, g_mouse_dy{0.f};
 std::mutex g_hint_mutex;
 std::string g_hint_title, g_hint_line;
 bool g_hint_on = false;
+
+// The view's turn is over: its place on screen, and its crosshair's, as they were.
+void EndTurn(uint8_t* base) {
+  std::memcpy(base + g.turn_player + kViewRect, g.turn_saved, 8);
+  for (uint32_t k = 0; k < 4; ++k) std::memcpy(base + g.turn_player + kAimPoint[k], g.turn_aim[k], 4);
+  g.turn_player = 0;
+}
 
 uint32_t Player(uint8_t* base, int i) { return i >= 0 && i < 4 ? LD32(base, kPlayerTable + 4 * i) : 0; }
 bool IsLocal(uint8_t* base, uint32_t p) { return p != 0 && int32_t(LD32(base, p + kViewport)) >= 0; }
@@ -532,8 +544,7 @@ void SpectateDeathEnd(uint8_t* base, uint32_t player, bool restore) {
 // of this Bond's view and the teammate's for the turn.
 bool SpectateHideView(uint8_t* base, uint32_t player, bool hidden) {
   if (g.turn_player != 0) {  // a turn that did not reach its end
-    std::memcpy(base + g.turn_player + kViewRect, g.turn_saved, 8);
-    g.turn_player = 0;
+    EndTurn(base);
   }
   if (!g.active || !OwnViewMode()) return hidden;
   const uint32_t mine = Player(base, g.me), t = Player(base, g.target);
@@ -541,14 +552,20 @@ bool SpectateHideView(uint8_t* base, uint32_t player, bool hidden) {
     const uint32_t other = player == mine ? t : mine;
     std::memcpy(g.turn_saved, base + player + kViewRect, 8);
     std::memcpy(base + player + kViewRect, base + other + kViewRect, 8);
+    for (uint32_t k = 0; k < 4; ++k) {
+      std::memcpy(g.turn_aim[k], base + player + kAimPoint[k], 4);
+      const uint32_t at = 4 + 2 * (k & 1);  // the view's x or y on screen, big endian halves
+      const int moved = int16_t(base[player + kViewRect + at] << 8 | base[player + kViewRect + at + 1]) -
+                        int16_t(g.turn_saved[at] << 8 | g.turn_saved[at + 1]);
+      STF(base, player + kAimPoint[k], LDF(base, player + kAimPoint[k]) + float(moved));
+    }
     g.turn_player = player;
   }
   return player != t;
 }
 void SpectateTurnEnd(uint8_t* base) {
   if (g.turn_player == 0) return;
-  std::memcpy(base + g.turn_player + kViewRect, g.turn_saved, 8);
-  g.turn_player = 0;
+  EndTurn(base);
 }
 
 int SpectateShownPlayer(uint8_t* base) {
@@ -656,16 +673,29 @@ extern "C" REX_FUNC(sub_820BF968) {
 // The multiplayer overlay of the current player (sub_8213C680: the radar, the
 // death screen's "press start" box): left out while this Bond spectates.
 extern "C" REX_FUNC(sub_8213C680) {
+  if (LD32(base, 0x830878DCu) != 11) ge::coop::ScoreDeathLine(ctx, base);
+  // The match's menu (Back, Tab): kills and deaths, also for one who watches.
+  if (LD32(base, 0x830878DCu) != 11 && ge::coop::ScoreTable(ctx, base)) return;
   if (ge::coop::g_net && ge::coop::SpectateIsMe(base, LD32(base, kCurrentPlayer))) return;
   // The match's scores (always 0 in a mission) for the second before the
   // report comes up: a solo mission has no such screen (2026-12-23).
   if (ge::coop::g_net && LD32(base, 0x830878DCu) == 11 && ge::coop::DebriefComing()) return;
+  if (ge::coop::ScoreTable(ctx, base)) return;  // the match is over without a report
   __imp__sub_8213C680(ctx, base);
+}
+
+namespace ge { void RepeatDoorSounds(PPCContext& ctx, uint8_t* base); }  // ge_door_sounds.cpp
+namespace ge::music {  // ge_custom_music.cpp
+void SoundsBegin(PPCContext& ctx, uint8_t* base);
+void SoundsEnd(uint8_t* base);
 }
 
 // The sound listeners (sub_821445C0).
 extern "C" REX_FUNC(sub_821445C0) {
+  ge::RepeatDoorSounds(ctx, base);
   if (ge::coop::g_net) ge::coop::SpectateListenerBegin(base);
+  ge::music::SoundsBegin(ctx, base);
   __imp__sub_821445C0(ctx, base);
+  ge::music::SoundsEnd(base);
   if (ge::coop::g_net) ge::coop::SpectateListenerEnd(base);
 }

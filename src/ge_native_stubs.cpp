@@ -17,6 +17,7 @@
 #include "ge_lan_diagnostics.h"
 #include "ge_init.h"  // PPCRegister
 #include "ge_native_shaders.h"
+#include "ge_texture_packs.h"
 
 // GE_NATIVE_STUBS: the native renderer isn't built here (macOS). Linux builds it
 // (ge_native_gpu.cpp and friends) and uses only the display stand-ins below;
@@ -158,3 +159,12 @@ void NativeRefreshTextures(uint32_t, uint32_t) {}
 #endif
 
 }  // namespace ge
+
+#if GE_NATIVE_STUBS
+// What Graphics 1 or 2 stands for (ge_native_gpu.cpp elsewhere): its look only, no pack here.
+extern "C" REX_FUNC(sub_82099708) {
+  __imp__sub_82099708(ctx, base);
+  constexpr uint32_t kRenderModeFlag = 0x82F0DF11u;
+  base[kRenderModeFlag] = ge::texpack::Current()->slot[base[kRenderModeFlag] ? 1 : 0].classic ? 1 : 0;
+}
+#endif

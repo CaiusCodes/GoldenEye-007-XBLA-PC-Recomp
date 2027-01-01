@@ -49,11 +49,11 @@ def gun(who, w=5):
 
 WATCH = {'on': True}
 def text_watch(x, name):
-    """Thread: every new text in the four message lines (100 characters per player at 0x82F1F480) and the players' ticks left (player+4740) on one PC."""
+    """Thread: every new text in the four message lines (100 characters per player at 0x830CCC80) and the players' ticks left (player+4740) on one PC."""
     last, run = None, None
     while WATCH['on']:
         try:
-            b = x.read(0x82F1F480, 808); t = [b[202 * i:202 * i + 200].decode('utf-16-be', 'replace').split('\0')[0].strip() for i in range(4)]; n = [x.s32(player(x, i) + 4740) for i in (0, 1)]; r = [v >= 0 for v in n]
+            b = x.read(0x830CCC80, 808); t = [b[202 * i:202 * i + 200].decode('utf-16-be', 'replace').split('\0')[0].strip() for i in range(4)]; n = [x.s32(player(x, i) + 4740) for i in (0, 1)]; r = [v >= 0 for v in n]
         except Exception: continue
         if t != last or r != run: say('   TEXT %s PC lines %s ticks %s (current player %d)' % (name, t[:2] + [v for v in t[2:] if v], n, x.u32(0x82F1FC70)))
         last, run = t, r

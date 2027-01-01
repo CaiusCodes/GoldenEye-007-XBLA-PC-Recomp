@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "ge_init.h"  // PPCContext + generated function decls
@@ -44,12 +45,15 @@ struct LobbyChoice {
   int difficulty = 0;
   int respawns = -1;           // respawns per Bond: -1 unlimited
   bool shared_pickups = true;  // one copy of each pickup for every PC (false: each PC has its own)
+  bool friendly_fire = false;  // the Bonds hurt each other (never with an older host: it doesn't send it)
 };
 LobbyChoice ReadLobbyChoice(PPCContext& ctx, uint8_t* base);
 
 // This stage is an online co-op mission (a System Link match running a solo
 // mission). Set by the stage start in ge_coop.cpp.
 extern bool g_net;
+// How often a kind of log line is written: n times, 50 times as often while bugs are recorded (ge_report.cpp).
+int LogLimit(int n);
 
 // Online co-op: this PC shows the host's guards instead of running its own.
 bool NetIsClient();
@@ -89,6 +93,8 @@ bool NetClientSeesGuard(uint32_t prop);
 bool NetClientSeesRoom(uint32_t room);
 // hitpart kBlastPart: run over or blown up (sub_82129610), vec where from, weapon the damage in thousandths.
 constexpr int32_t kBlastPart = 1000;
+// A hit on a Bond (friendly fire): prop the player hit, vec the damage and its direction (host floats).
+constexpr int32_t kBondPart = 1001;
 void NetClientHit(uint8_t* base, uint32_t prop, int32_t hitpart, uint32_t vec, int32_t weapon, int32_t isplayer);
 
 // Host: a guard was removed (sub_8211DE90: dead body faded, or the level
@@ -155,7 +161,10 @@ enum GuardEventKind : uint8_t {
   kEvObjectToPad = 7,  // not a guard: a script put an object (prop) on a pad, a its number (10000 on: a bound pad)
   kEvGiveObject = 9,   // not a guard: a guard's script gives an object (prop) to a Bond, a the player
   kEvSceneCommand = 8,  // a guard's script's command for the picture in a closing scene: a, b its bytes, c their number
+  kEvCry = 10,        // a guard that was hit cries out: a the client that hit it (it heard it already) or -1, b when
+  kEvThud = 11,       // a dying guard's body hits the floor: a -1, b when
 };
+extern int g_hit_shooter;  // host: the client whose hit is being applied, else -1
 void NetHostGuardEvent(uint8_t* base, uint32_t chr, GuardEventKind kind, int32_t a, int32_t b, int32_t c);
 // A hat shot off: how it flies (HatThrow's bits, ge_coop.cpp), chosen by the host. The next drop of that hat uses it.
 void PlanHat(uint32_t hat, uint32_t bits);
@@ -225,8 +234,12 @@ void TankLocalAfterTick(PPCContext& ctx, uint8_t* base);  // this PC's Bond got 
 // is (heard in the last half second), and the object tick's copy of where that
 // PC has it (prop matches: true once applied).
 bool NetTankDrivenElsewhere();
+bool NetDrivesTank(int player);  // another PC's Bond, in the tank now
+// This PC's Bond while he reads his watch in online co-op, else 0.
+uint32_t WatchReader(uint8_t* base);
+int ThisPcBond(uint8_t* base);
 bool NetApplyTank(PPCContext& ctx, uint8_t* base, uint32_t prop);
-void NetHostSceneCommand(uint8_t* base, uint32_t chr, uint32_t command);  // host: at a guard's script's command
+bool NetHostSceneCommand(uint8_t* base, uint32_t chr, uint32_t command);  // host: at a guard's script's command; true: sent
 void NetHostObjectToPad(uint8_t* base, uint32_t prop, int32_t pad);  // host: a script moved a level object
 bool NetPlayerPresent(uint8_t* base, int player);  // host: this PC's own Bond, or a client that still answers
 bool NetClientHostLost(uint8_t* base);  // client: the host has been silent 20 s; ends the mission once
@@ -306,5 +319,25 @@ uint32_t KeyFlags(uint8_t* base, uint32_t prop);
 uint32_t NetKeysHeld(uint8_t* base);
 // The host: guards this player's Bond has killed in this mission.
 uint32_t BondKills(int player);
+
+// ge_coop_score.cpp: "X died" on every PC, and the match menu's table of guard
+// kills and deaths.
+void ScoreStageStart();
+void ScoreFrame(PPCContext& ctx, uint8_t* base);  // once per level frame
+void ScoreDeathLine(PPCContext& ctx, uint8_t* base);  // "X died" for a Bond who is down
+bool ScoreTable(PPCContext& ctx, uint8_t* base);  // drawn in place of the match's menu: true
+std::string BondName(const uint8_t* base, int player);
+uint32_t BondDeaths(int player);  // as this PC saw them
+// The numbers to show: the host's own, on a client the ones it sent. False: no
+// kills known (an older host), deaths as this PC saw them.
+bool NetScore(uint32_t (&kills)[4], uint32_t (&deaths)[4]);
+
+// Friendly fire (the host's lobby choice): the Bonds' shots and blasts hurt each other.
+bool FriendlyFire();
+// That Bond is down, or came back less than 3 seconds ago: his teammates' shots and blasts do nothing to him.
+bool SafeFromMates(uint8_t* base, int player);
+// The shooter's PC found that its Bond's shot hit another PC's Bond (sub_820BED38's
+// arguments): on to that Bond's PC, by way of the host.
+void NetBondShot(uint8_t* base, int player, double amount, double dir1, double dir2);
 
 }  // namespace ge::coop

@@ -1,9 +1,9 @@
 // ge - native PC settings pages inside the game's own Help & Options menu.
 //
 // Help & Options (menu 33) normally lists five rows from a table of text ids at
-// 0x8272C344. We give it eleven:
-//   How to Play | Controls | Display | Graphics | Audio | Gameplay | LAN Play |
-//   Check for Updates | Run Setup Again | Credits | Done
+// 0x8272C344. We give it twelve:
+//   How to Play | Controls | Display | Graphics | Audio | Gameplay |
+//   Speedrun | LAN Play | Check for Updates | Run Setup Again | Credits | Done
 // (Run Setup Again only where there is a launcher to open), and Controls shows a
 // second list on the same menu:
 //   Keyboard & Mouse | Gamepad Controls | Gamepad Sticks | Done
@@ -23,6 +23,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +39,7 @@
 #include "ge_mp_players.h"
 #include "ge_coop.h"  // the co-op lobby choice (ReadLobbyChoice)
 #include "ge_gpu_detect.h"
+#include "ge_speedrun.h"
 #include "ge_init.h"  // PPCRegister/PPCContext + generated function decls
 
 #include <rex/cvar.h>
@@ -69,7 +71,9 @@
 #include <mutex>
 
 #include "ge_lan_adapters.h"  // LAN Play's LAN Address
+#include "ge_texture_packs.h"
 #if defined(_WIN32)
+#include "ge_update_cleanup.h"
 #include "ge_update.h"      // Check for Updates (WinHTTP; the launcher exe installs)
 #else
 #include "ge_update_posix.h"  // Check for Updates (ge_update.py; GoldenEye 007.sh installs)
@@ -85,8 +89,10 @@ std::string TakeWheelNotch();      // ge_hooks.cpp: "WheelUp"/"WheelDown" since 
 void ApplyPlayerName(const std::string& name);  // ge_hooks.cpp
 void ApplyUpscaling();                          // below
 std::wstring LauncherPath();                    // ge_hooks.cpp
+void CleanUpAfterUpdate();
 void RunSetupAgain();                           // ge_hooks.cpp
-void PersistSettings();                         // below
+void PersistSettings();                         // below: asks for a save
+void FinishSaving();                            // below: waits for it
 uint32_t CapturePadButtons();                   // ge_hooks.cpp
 bool GameKeysHaveFocus();                       // ge_hooks.cpp
 }
@@ -146,7 +152,7 @@ bool EnsureGuestBlocks(uint8_t* base) {
   if (g_string_block) return true;
   auto* mem = rex::system::kernel_state()->memory();
   g_string_block = mem->SystemHeapAlloc(kCustomCount * kCustomChars * 2);
-  g_help_table = mem->SystemHeapAlloc(16 * 4);  // Help & Options rows (eleven at most)
+  g_help_table = mem->SystemHeapAlloc(16 * 4);  // Help & Options rows (twelve at most)
   if (!g_string_block || !g_help_table) return false;
   std::memset(base + g_string_block, 0, kCustomCount * kCustomChars * 2);
   return true;
@@ -183,18 +189,29 @@ enum : uint32_t {
   kTxtSetup,
   kTxtHoldCrouch,
   kTxtGraphics,
-  kTxtFirstDynamic = kCustomBase + 17,  // page labels and values, rewritten per frame
+  kTxtSpeedrun,
+  kTxtFirstDynamic = kCustomBase + 18,  // page labels and values, rewritten per frame
 };
 
 // ------------------------------------------------------------ callbacks ---
 std::function<void(bool)> g_request_fullscreen;
-std::function<void()> g_persist;
+std::function<void()> g_persist;  // asks for a save (SetNativeMenuCallbacks)
+std::function<void()> g_save_now;
+// Never destroyed: the saving thread still waits on them when the program ends.
+std::mutex& g_save_mutex = *new std::mutex;  // for the lines below
+std::condition_variable& g_save_wake = *new std::condition_variable;
+std::condition_variable& g_save_done = *new std::condition_variable;
+bool g_save_wanted = false, g_saving = false;
 std::function<void()> g_restart;
 std::function<void(int, int)> g_window_size;
 
 // ---------------------------------------------------------------- pages ---
-enum class Page { None, Keyboard, Display, PostFx, Online, Bindings1, Bindings2, Update, Gamepad, Graphics, Setup };
+enum class Page { None, Keyboard, Display, PostFx, Online, Bindings1, Bindings2, Update, Gamepad, Graphics, TexturePacks,
+                  Setup, Crosshair, Speedrun, SpeedrunBests, SpeedrunRuns, SpeedrunSplits, SpeedrunRecent, SpeedrunReset };
 Page g_page = Page::None;
+int g_speedrun_difficulty = 0;  // the Best Times page
+int g_speedrun_first = 0;       // its first mission
+bool g_speedrun_reset_failed = false;
 bool g_leave_page = false;  // a Done row asked to go back to Help & Options
 
 enum class RowKind { Toggle, Choice, Slider, Action, Text, Key, Label };
@@ -214,6 +231,7 @@ struct Row {
   std::function<std::string()> value;   // Label / custom value text
   int max_len = 15;                     // Text
   bool off = false;                     // does nothing now: drawn faint, not selectable
+  float bar = -1;                       // Label: a progress bar this full (0..1) in place of the text
 };
 
 std::string GetS(const char* cvar) { return rex::cvar::GetFlagByName(cvar); }
@@ -415,6 +433,7 @@ constexpr float kRowSpacing = 24.0f;
 constexpr int kRowsAtFullSpacing = 10;  // more rows are drawn closer, so the last stays on screen
 constexpr float kSliderW = 60.0f;  // short enough for the value to fit the 4:3 page
 constexpr float kSliderH = 12.0f;
+constexpr float kBarW = kValueX + kSliderW - kLabelX;  // a progress bar, from the labels to where the sliders end
 
 // LAN Play's Player Name row: "<" and ">" either side of the name step
 // through the same name list as the player card. The ">" stays where a
@@ -596,6 +615,25 @@ bool UpdateIsSafeNow() {
   return LD32(base, 0x82423E00u) == 90u && !rex::kernel::xam::GeNetworkGameActive();
 }
 
+}  // namespace
+
+// At start, after an update: its leftovers go once the update window has closed.
+void ge::CleanUpAfterUpdate() {
+#if defined(_WIN32)
+  const std::filesystem::path root = std::filesystem::path(ge::LauncherPath()).parent_path();
+  if (root.empty() || update::FinishUpdate(root)) return;
+  std::thread([root] {
+    for (int i = 0; i < 60; ++i) {
+      Sleep(1000);
+      if (!update::FinishUpdate(root)) continue;
+      REXLOG_INFO("[update] cleared up after the update");
+      return;
+    }
+  }).detach();
+#endif
+}
+
+namespace {
 // Opens the launcher's update window and ends the game (settings saved first).
 void StartUpdater() {
   if (!UpdateIsSafeNow()) {
@@ -607,6 +645,7 @@ void StartUpdater() {
   const std::wstring launcher = ge::LauncherPath();
   if (launcher.empty()) return;
   ge::PersistSettings();
+  ge::FinishSaving();
   const std::wstring folder = std::filesystem::path(launcher).parent_path().wstring();
   std::wstring command = L"\"" + launcher + L"\" --update";
   STARTUPINFOW startup = {sizeof(startup)};
@@ -629,6 +668,7 @@ void StartUpdater() {
   const std::string script = ge::update_posix::UpdaterScript();
   if (script.empty()) return;
   ge::PersistSettings();
+  ge::FinishSaving();
   if (!ge::update_posix::StartUpdate(script)) {
     REXLOG_ERROR("[update] could not start {} --update (errno {})", script, errno);
     std::lock_guard<std::mutex> lock(g_update_mutex);
@@ -711,6 +751,49 @@ void BuildUpdatePage(std::vector<Row>& rows) {
       AddAction(rows, "Done", [] { LeaveUpdatePage(); });
       break;
   }
+}
+
+// Speedrun pages: the next missions, `count` at a time, then the first again.
+void AddMoreMissions(std::vector<Row>& rows, int count, int all) {
+  const int next = g_speedrun_first + count < all ? g_speedrun_first + count : 0;
+  AddAction(rows, next ? "More Missions" : "First Missions", [next] { g_speedrun_first = next; });
+}
+
+std::string Thousands(uint32_t n) {
+  std::string s = std::to_string(n);
+  for (int i = static_cast<int>(s.size()) - 3; i > 0; i -= 3) s.insert(static_cast<size_t>(i), ",");
+  return s;
+}
+
+// Dump All Textures, and below it how far it is (by size, as the big ones take longest) or how
+// it ended (a line that is always
+// there, so the rows under it stay in place).
+void AddDumpAllRows(std::vector<Row>& rows) {
+  using ge::texpack::DumpAllState;
+  const DumpAllState s = ge::texpack::DumpAll();
+  if (s.what == DumpAllState::kRunning || s.what == DumpAllState::kStopping) {
+    AddAction(rows, s.what == DumpAllState::kStopping ? "Cancelling..." : "Cancel Dumping", [] { ge::texpack::StopDumpAll(); }, [s] {
+      return std::string(s.total ? "" : "Looking for textures");
+    });
+    Row bar{RowKind::Label, ""};
+    bar.bar = std::clamp(s.part, 0.0f, 1.0f);
+    bar.value = [part = bar.bar] { return std::to_string(static_cast<int>(part * 100)) + "%"; };
+    rows.push_back(std::move(bar));
+    return;
+  }
+  AddAction(rows, "Dump All Textures", [] { ge::texpack::StartDumpAll(); });
+  const std::string saved = Thousands(s.saved) + (s.saved == 1 ? " texture saved" : " textures saved");
+  std::string text;
+  switch (s.what) {
+    case DumpAllState::kDone:
+      text = s.saved ? "Done: " + saved : "Done: all " + Thousands(s.total) + " were there already";
+      if (s.unread) text = "Done: " + Thousands(s.saved) + " saved, " + Thousands(s.unread) + " not readable";
+      break;
+    case DumpAllState::kStopped: text = "Cancelled: " + saved; break;
+    case DumpAllState::kFailed: text = s.problem; break;
+    default: break;
+  }
+  rows.push_back(Row{RowKind::Label, text});
 }
 
 std::vector<Row> BuildPage(Page page) {
@@ -908,6 +991,9 @@ std::vector<Row> BuildPage(Page page) {
           }
         };
       }
+      // Weapon FOV (ge_hooks.cpp, ge_wide_watch_hands): the gun and hands only.
+      AddChoice(rows, "Weapon FOV:", "ge_weapon_fov",
+                {{"60 (Default)", "60"}, {"65", "65"}, {"70", "70"}, {"75", "75"}, {"80", "80"}});
       rows.push_back(Row{RowKind::Toggle, "Show FPS:", "ge_show_fps"});
       AddAction(rows, "Brightness & Colour", [] { g_page = Page::PostFx; });
       AddAction(rows, "Done", [] { g_leave_page = true; });
@@ -958,11 +1044,48 @@ std::vector<Row> BuildPage(Page page) {
       } else
         AddChoice(rows, "Anti-Aliasing:", "swap_post_effect",
                   {{"OFF", "none"}, {"FXAA", "fxaa"}, {"FXAA Extreme", "fxaa_extreme"}});
+      AddAction(rows, "Texture Packs", [] { g_page = Page::TexturePacks; });
       AddAction(rows, "Done", [] {
         RestartIfRenderScaleChanged();
         g_leave_page = true;
       });
       break;
+    case Page::TexturePacks: {
+      // What Toggle Graphics switches between (ge_texture_packs.h). The values
+      // start on the third row, below the crest picture.
+      rows.push_back(Row{RowKind::Label, "TEXTURE PACKS"});
+      rows.push_back(Row{RowKind::Label, ""});
+      static constexpr const char* kSlotRows[] = {"Graphics 1:", "Graphics 2:"};
+      for (int slot = 0; slot < 2; ++slot) {
+        AddAction(
+            rows, kSlotRows[slot],
+            [slot] {
+              // The packs as they are in the folder now: one just put there is found.
+              const std::vector<std::string> all = ge::texpack::Choices();
+              const auto at = std::find(all.begin(), all.end(), ge::texpack::Chosen(slot));
+              ge::texpack::Choose(slot, at == all.end() || at + 1 == all.end() ? all.front() : *(at + 1));
+            },
+            [slot] {
+              std::string name;
+              for (const unsigned char c : ge::texpack::Chosen(slot))
+                if (c < 0x80) name += static_cast<char>(c);
+              if (name.size() > 20) name = name.substr(0, 18) + "...";
+              const auto now = ge::texpack::Current();
+              const bool own = name == "Remastered" || name == "Classic";
+              return own || now->slot[slot].pack ? name : name + " (missing)";
+            });
+      }
+      if (g_renderer_active != 1)
+        AddTextLines(rows, "Packs are drawn by the new renderer only (gpu_native in ge.toml).");
+      AddAction(rows, "Texture Pack Folder:", [] { ge::texpack::OpenPacksFolder(); }, [] { return std::string("Open"); });
+      AddAction(
+          rows, "Dump Textures:", [] { ge::texpack::SetDumping(!ge::texpack::Dumping()); },
+          [] { return std::string(ge::texpack::Dumping() ? "While you play" : "Off"); });
+      AddDumpAllRows(rows);
+      AddAction(rows, "Dump Folder:", [] { ge::texpack::OpenDumpFolder(); }, [] { return std::string("Open"); });
+      AddAction(rows, "Done", [] { g_page = Page::Graphics; });
+      break;
+    }
     case Page::PostFx:
       // (The heading keeps Brightness's number clear of the crest picture.)
       rows.push_back(Row{RowKind::Label, "BRIGHTNESS & COLOUR"});
@@ -983,6 +1106,107 @@ std::vector<Row> BuildPage(Page page) {
           };
       AddAction(rows, "Done", [] { g_page = Page::Display; });
       break;
+    case Page::Crosshair: {
+      // Opened from Gameplay. ge_postfx.cpp draws the crosshair and, while this page is
+      // up, a sample of it below the rows (CrosshairPageOpen).
+      rows.push_back(Row{RowKind::Label, "CROSSHAIR"});
+      AddChoice(rows, "Shape:", "ge_crosshair", {{"Off", "off"}, {"Dot", "dot"}, {"Cross", "cross"}, {"Circle", "circle"}});
+      AddChoice(rows, "Colour:", "ge_crosshair_color",
+                {{"White", "white"}, {"Green", "green"}, {"Red", "red"}, {"Yellow", "yellow"}, {"Cyan", "cyan"},
+                 {"Pink", "pink"}, {"Orange", "orange"}});
+      AddSlider(rows, "Size:", "ge_crosshair_size", 0.5f, 3.0f, 0.1f);
+      AddSlider(rows, "Thickness:", "ge_crosshair_thickness", 0.5f, 3.0f, 0.1f);
+      rows.push_back(Row{RowKind::Toggle, "Dark Outline:", "ge_crosshair_outline"});
+      const std::string shape = GetS("ge_crosshair");
+      if (shape == "dot") rows[4].off = true;  // a dot has no lines
+      if (shape == "off")
+        for (size_t i = 2; i < rows.size(); ++i) rows[i].off = true;
+      AddAction(rows, "Done", [] { g_page = Page::None; });  // Gameplay
+      break;
+    }
+    case Page::Speedrun:
+      // The values start on the third row, clear of the crest (as on LAN Play).
+      rows.push_back(Row{RowKind::Label, "SPEEDRUN"});
+      rows.push_back(Row{RowKind::Label, ""});
+      AddChoice(rows, "Show:", "ge_speedrun_show", {{"Off", "off"}, {"Timer", "timer"}, {"Timer and Best", "best"}, {"Full Run", "run"}});
+      AddChoice(rows, "Size:", "ge_speedrun_size", {{"Small", "small"}, {"Medium", "medium"}, {"Large", "large"}});
+      if (GetS("ge_speedrun_show") == "off") rows.back().off = true;
+      AddChoice(rows, "Compare Run With:", "ge_speedrun_compare", {{"Best Run", "run"}, {"Best Missions", "missions"}});
+      if (GetS("ge_speedrun_show") != "run") rows.back().off = true;
+      AddAction(rows, "Best Times", [] {
+        g_page = Page::SpeedrunBests;
+        g_speedrun_first = 0;
+      });
+      AddAction(rows, "Full Runs", [] { g_page = Page::SpeedrunRuns; });
+      AddAction(rows, "Recent Times", [] { g_page = Page::SpeedrunRecent; });
+      AddAction(rows, "Reset All Times", [] {
+        g_page = Page::SpeedrunReset;
+        g_speedrun_reset_failed = false;
+      });
+      if (!ge::speedrun::AnyTimes()) rows.back().off = true;
+      AddAction(rows, "Done", [] { g_leave_page = true; });
+      break;
+    case Page::SpeedrunBests: {
+      // Seven missions at a time, the values clear of the crest. Hundredths: ours;
+      // whole seconds: the save's.
+      rows.push_back(Row{RowKind::Label, GetB("ge_fast_forward_run") ? "BEST TIMES, FASTER RUN" : "BEST TIMES"});
+      rows.push_back(Row{RowKind::Label, ""});
+      AddAction(rows, "Difficulty:", [] { g_speedrun_difficulty = (g_speedrun_difficulty + 1) % 3; },
+                [] { return std::string(ge::speedrun::DifficultyName(g_speedrun_difficulty)); });
+      for (int m = g_speedrun_first; m < std::min(g_speedrun_first + 7, ge::speedrun::kMissions); ++m)
+        rows.push_back(Row{RowKind::Label, ge::speedrun::MissionName(m), nullptr, {}, 0, 1, 0.1f, nullptr,
+                           [m] { return ge::speedrun::BestText(m, g_speedrun_difficulty); }});
+      AddMoreMissions(rows, 7, ge::speedrun::kMissions);
+      AddAction(rows, "Done", [] { g_page = Page::Speedrun; });
+      break;
+    }
+    case Page::SpeedrunRuns: {
+      rows.push_back(Row{RowKind::Label, GetB("ge_fast_forward_run") ? "FULL RUNS, FASTER RUN" : "FULL RUNS"});
+      rows.push_back(Row{RowKind::Label, ""});
+      AddAction(rows, "Difficulty:", [] { g_speedrun_difficulty = (g_speedrun_difficulty + 1) % 3; },
+                [] { return std::string(ge::speedrun::DifficultyName(g_speedrun_difficulty)); });
+      const ge::speedrun::FullRun best = ge::speedrun::BestRun(g_speedrun_difficulty);
+      const std::pair<const char*, std::string> lines[] = {{"Best Run:", best.total}, {"Real Time:", best.real},
+                                                           {"Date:", best.when}, {"Best Missions:", best.together}};
+      for (const auto& [label, value] : lines)
+        rows.push_back(Row{RowKind::Label, label, nullptr, {}, 0, 1, 0.1f, nullptr, [v = value] { return v; }});
+      AddAction(rows, "Best Run by Mission", [] {
+        g_page = Page::SpeedrunSplits;
+        g_speedrun_first = 0;
+      });
+      if (best.total == "-") rows.back().off = true;
+      AddAction(rows, "Done", [] { g_page = Page::Speedrun; });
+      break;
+    }
+    case Page::SpeedrunSplits:
+      rows.push_back(Row{RowKind::Label, "BEST RUN BY MISSION"});
+      rows.push_back(Row{RowKind::Label, ""});
+      for (int m = g_speedrun_first; m < g_speedrun_first + 6; ++m)
+        rows.push_back(Row{RowKind::Label, ge::speedrun::MissionName(m), nullptr, {}, 0, 1, 0.1f, nullptr,
+                           [m] { return ge::speedrun::RunSplitText(m, g_speedrun_difficulty); }});
+      AddMoreMissions(rows, 6, ge::speedrun::kRunMissions);
+      AddAction(rows, "Done", [] { g_page = Page::SpeedrunRuns; });
+      break;
+    case Page::SpeedrunRecent: {
+      rows.push_back(Row{RowKind::Label, "RECENT TIMES"});
+      rows.push_back(Row{RowKind::Label, ""});
+      const auto times = ge::speedrun::RecentTimes(7);
+      if (times.empty()) AddTextLines(rows, "None yet. A mission's time is kept here when you complete it.");
+      for (const auto& t : times)
+        rows.push_back(Row{RowKind::Label, t.what, nullptr, {}, 0, 1, 0.1f, nullptr, [v = t.time] { return v; }});
+      AddAction(rows, "Done", [] { g_page = Page::Speedrun; });
+      break;
+    }
+    case Page::SpeedrunReset:
+      rows.push_back(Row{RowKind::Label, "RESET ALL TIMES"});
+      AddTextLines(rows, "Forget every best and recent time of the speedrun timer? The game's own save is not touched.");
+      AddAction(rows, "Reset All Times", [] {
+        g_speedrun_reset_failed = !ge::speedrun::ResetTimes();
+        if (!g_speedrun_reset_failed) g_page = Page::Speedrun;
+      });
+      AddAction(rows, "Keep Them", [] { g_page = Page::Speedrun; });
+      if (g_speedrun_reset_failed) AddTextLines(rows, "The files could not be moved, so all times are kept. Another program may be using them.");
+      break;
     case Page::Online: {
       // No Online Server Play / Server Address / Server Port rows (#22): they
       // routed System Link through a relay server (GoldeneyeServer) that was
@@ -999,6 +1223,7 @@ std::vector<Row> BuildPage(Page page) {
       AddAction(rows, "LAN Address:", [] { CycleLanAddress(); }, [] { return LanAddressText(); });
       rows.push_back(Row{RowKind::Label, "This PC's Address:", nullptr, {}, 0, 1, 0.1f, nullptr,
                          [] { return AddressInUseText(); }});
+      rows.push_back(Row{RowKind::Toggle, "Teammate Names:", "ge_coop_names"});
       AddAction(rows, "Done", [] {
         RestartIfNetAddressChanged();
         g_leave_page = true;
@@ -1014,6 +1239,7 @@ std::vector<Row> BuildPage(Page page) {
       AddTextLines(rows, "The game closes and setup opens. Your saves and settings are kept.");
       AddAction(rows, "Close and Run Setup", [] {
         ge::PersistSettings();
+        ge::FinishSaving();
         ge::RunSetupAgain();
       });
       AddAction(rows, "Not Now", [] { g_leave_page = true; });
@@ -1074,11 +1300,11 @@ uint32_t LookupText(PPCContext& ctx, uint8_t* base, uint32_t id) {
   return ctx.r3.u32;
 }
 
-void MeasureText(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t str, int& w, int& h) {
+void MeasureText(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t str, int& w, int& h, float scale = 0.0f) {
   ctx.r3.u64 = sp + 0x100;
   ctx.r4.u64 = LD32(base, kFontPtr);
   ctx.r5.u64 = str;
-  ctx.f1.f64 = LDF32(base, kTextScale);
+  ctx.f1.f64 = scale != 0.0f ? scale : LDF32(base, kTextScale);
   ctx.r6.u64 = sp + 0x110;
   ctx.r7.u64 = sp + 0x114;
   sub_8209BD50(ctx, base);
@@ -1324,6 +1550,9 @@ void DrawPage(PPCContext& ctx, uint8_t* base) {
   if (!EnsureGuestBlocks(base)) return;
   GuestFrame frame(ctx);
   if (g_page == Page::Display) ReadLetterbox(ctx, base);
+  static Page last_drawn = Page::None;
+  if (g_page == Page::SpeedrunBests && last_drawn != g_page) ge::speedrun::ReadSaveBests(ctx, base);
+  last_drawn = g_page;
   const std::vector<Row> rows = BuildPage(g_page);
   SetRowCount(rows.size());
   const uint32_t sp = frame.sp;
@@ -1354,7 +1583,11 @@ void DrawPage(PPCContext& ctx, uint8_t* base) {
       DrawText(ctx, base, sp, LookupText(ctx, base, kTxtFirstDynamic + 120), kNameArrowLeftX, y, 255);
       DrawText(ctx, base, sp, LookupText(ctx, base, kTxtFirstDynamic + 121), kNameArrowRightX, y, 255);
     }
-    if (r.kind == RowKind::Slider) {
+    if (r.bar >= 0) {
+      DrawBox(ctx, base, 60, kLabelX, y + 2, kLabelX + kBarW, y + 2 + kSliderH);
+      DrawBox(ctx, base, 200, kLabelX, y + 2, kLabelX + kBarW * r.bar, y + 2 + kSliderH);
+      DrawText(ctx, base, sp, LookupText(ctx, base, value_id), kLabelX + kBarW + 10, y, alpha);
+    } else if (r.kind == RowKind::Slider) {
       const float t = std::clamp((GetF(r.cvar) - r.min) / (r.max - r.min), 0.0f, 1.0f);
       DrawBox(ctx, base, r.off ? 30 : 60, kValueX, y + 2, kValueX + kSliderW, y + 2 + kSliderH);
       DrawBox(ctx, base, r.off ? 80 : 200, kValueX, y + 2, kValueX + kSliderW * t, y + 2 + kSliderH);
@@ -1428,7 +1661,10 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
 
   if (ButtonPressed(ctx, base, kBackMask) || (on_tab && ButtonPressed(ctx, base, kSelectMask))) {
     const Page parent = g_page == Page::PostFx                                     ? Page::Display
+                        : g_page == Page::TexturePacks                             ? Page::Graphics
                         : (g_page >= Page::Bindings1 && g_page <= Page::Bindings2) ? Page::Keyboard
+                        : g_page == Page::SpeedrunSplits                           ? Page::SpeedrunRuns
+                        : g_page >= Page::SpeedrunBests                            ? Page::Speedrun
                                                                                    : Page::None;
     PlaySelectSound(ctx, base);
     if (g_page == Page::Update) {
@@ -1436,7 +1672,7 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
       g_leave_page = false;
       return true;
     }
-    if (parent != Page::None) {
+    if (parent != Page::None || g_page == Page::Crosshair) {  // (Crosshair: back to Gameplay)
       g_page = parent;
       return false;
     }
@@ -1505,11 +1741,40 @@ namespace ge {
 void SetNativeMenuCallbacks(std::function<void(bool)> fullscreen, std::function<void()> persist,
                             std::function<void()> restart) {
   g_request_fullscreen = std::move(fullscreen);
-  g_persist = std::move(persist);
+  // The menus only ask for a save: the file is written, read back and renamed on a thread of its
+  // own. A virus scanner can hold each of those for a third of a second.
+  g_save_now = std::move(persist);
+  g_persist = [] {
+    std::lock_guard lock(g_save_mutex);
+    g_save_wanted = true;
+    static const bool started = [] {
+      std::thread([] {
+        std::unique_lock lock(g_save_mutex);
+        for (;;) {
+          g_save_wake.wait(lock, [] { return g_save_wanted; });
+          g_save_wanted = false;
+          g_saving = true;
+          lock.unlock();
+          if (g_save_now) g_save_now();
+          lock.lock();
+          g_saving = false;
+          g_save_done.notify_all();
+        }
+      }).detach();
+      return true;
+    }();
+    (void)started;
+    g_save_wake.notify_one();
+  };
   g_restart = std::move(restart);
 }
 void PersistSettings() {
   if (g_persist) g_persist();
+}
+// Before the program ends: a save that was asked for is written first (at most two seconds).
+void FinishSaving() {
+  std::unique_lock lock(g_save_mutex);
+  g_save_done.wait_for(lock, std::chrono::seconds(2), [] { return !g_save_wanted && !g_saving; });
 }
 void SetActiveRenderer(bool native) { g_renderer_active = native ? 1 : 0; }
 // The renderer is fixed for the run (gpu_native may change in the menu: it
@@ -1545,13 +1810,14 @@ bool ge_str_lookup(PPCRegister& r3) {
 // Controls come back to this menu, and so to Controls; its Done, B or PREVIOUS
 // goes to the main list, and only from there does back leave Help & Options.
 namespace {
-enum class HelpRow { HowTo, Controls, Display, Graphics, Audio, Gameplay, Lan, Update, Setup, Credits, Done,
+enum class HelpRow { HowTo, Controls, Display, Graphics, Audio, Gameplay, Speedrun, Lan, Update, Setup, Credits, Done,
                      Keyboard, GamepadControls, GamepadSticks };
 bool g_help_controls = false;  // the Controls list is up
 const std::vector<HelpRow>& HelpList() {
   static const std::vector<HelpRow> main = [] {
     std::vector<HelpRow> rows{HelpRow::HowTo, HelpRow::Controls, HelpRow::Display, HelpRow::Graphics,
-                              HelpRow::Audio, HelpRow::Gameplay, HelpRow::Lan, HelpRow::Update};
+                              HelpRow::Audio, HelpRow::Gameplay, HelpRow::Speedrun, HelpRow::Lan,
+                              HelpRow::Update};
     if (!ge::LauncherPath().empty()) rows.push_back(HelpRow::Setup);  // no launcher: nothing to run
     rows.push_back(HelpRow::Credits);
     rows.push_back(HelpRow::Done);
@@ -1570,6 +1836,7 @@ uint32_t HelpText(HelpRow row) {
     case HelpRow::Graphics: return kTxtGraphics;
     case HelpRow::Audio: return kTxtAudio;
     case HelpRow::Gameplay: return kTxtGameplay;
+    case HelpRow::Speedrun: return kTxtSpeedrun;
     case HelpRow::Lan: return kTxtOnline;
     case HelpRow::Update: return kTxtUpdates;
     case HelpRow::Setup: return kTxtSetup;
@@ -1596,15 +1863,16 @@ void PrepareHelpTable(uint8_t* base) {
   SetCustomText(base, kTxtGraphics, "Graphics");
   SetCustomText(base, kTxtAudio, "Audio");
   SetCustomText(base, kTxtGameplay, "Gameplay");
+  SetCustomText(base, kTxtSpeedrun, "Speedrun");
   SetCustomText(base, kTxtOnline, "LAN Play");
   SetCustomText(base, kTxtUpdates, "Check for Updates");
   SetCustomText(base, kTxtSetup, "Run Setup Again");
   const std::vector<HelpRow>& rows = HelpList();
   for (size_t i = 0; i < rows.size(); ++i) ST32(base, g_help_table + static_cast<uint32_t>(i) * 4, HelpText(rows[i]));
   // The main list needs a tighter, higher column than the original five rows
-  // (98 + 10 * 20 = 298); Controls keeps the original places.
+  // (98 + 11 * 18 = 296); Controls keeps the original places.
   STF32(base, kHelpY0, g_help_controls ? 112.0f : 98.0f);
-  STF32(base, kHelpSpacing, g_help_controls ? 24.0f : 20.0f);
+  STF32(base, kHelpSpacing, g_help_controls ? 24.0f : 18.0f);
   // Gamepad Controls (only opened from here) has a sixth row, Vibration: its
   // rows go 18 apart instead of 20, so the last stays clear of the screen's
   // bottom edge (205 + 5 * 18 = 295). Its draw and hover both read this.
@@ -1659,6 +1927,7 @@ void ge_help_route(PPCRegister& r9) {
     case HelpRow::GamepadSticks: g_page = Page::Gamepad; r9.u64 = kPage; break;
     case HelpRow::Display: g_page = Page::Display; r9.u64 = kPage; break;
     case HelpRow::Graphics: g_page = Page::Graphics; r9.u64 = kPage; break;
+    case HelpRow::Speedrun: g_page = Page::Speedrun; r9.u64 = kPage; break;
     case HelpRow::Lan: g_page = Page::Online; r9.u64 = kPage; break;
     case HelpRow::Setup: g_page = Page::Setup; r9.u64 = kPage; break;
     case HelpRow::Update:
@@ -1726,54 +1995,62 @@ bool ge_other_update(PPCRegister& r25) {
 // The game draws rows 0-1 (Music and Sound Effects volume bars) and rows 2-7 in
 // a loop (sub_820FE1B8 from 0x820FE53C): y = 122 + 23 * row, label/value texts
 // from the row table. Help & Options opens this page twice:
-//   - Audio: the game's own volume bars, then three rows of ours below
+//   - Audio: the game's own volume bars, then five rows of ours below
 //     them (the game's rows 2-7 are not drawn, and their hover and select are
 //     dropped): Speakers (audio_speakers: Surround / Stereo / Mono), Bass in
 //     Stereo (audio_stereo_bass) and Mute in Background (audio_mute_unfocused),
-//     all in the SDK's SDL audio driver and all live.
+//     all in the SDK's SDL audio driver, then Custom Music (ge_custom_music) and
+//     Music Folder (ge_custom_music.cpp). All live.
 //   - Gameplay: the volume bars are not drawn (ge_other_draw) and the rows below
-//     them move up into their place, at the game's own row spacing: Centre Dot
-//     (ge_center_dot, a white dot at the centre of the screen when not aiming),
+//     them move up into their place: Crosshair
+//     (ge_crosshair, shown when not aiming; opens a page of its own),
 //     the game's rows 2-5 (some under shorter names), Camera Bob (ge_view_bob,
 //     ge_hooks.cpp), Weapon Sway (ge_gun_sway, ge_hooks.cpp), Hold to Crouch
-//     (ge_hold_crouch) and Faster Pause (ge_fast_pause, both ge_hooks.cpp),
+//     (ge_hold_crouch), Faster Pause (ge_fast_pause), Faster Forward Run
+//     (ge_fast_forward_run) and Skip Intro (ge_skip_intro, all ge_hooks.cpp),
 //     each one setting for mouse or keyboard and controller. The game's row 6 (Screen Letterbox) is on Display, and
 //     its row 7 (Screen Ratio, set from the window shape) is gone.
 //     The rows are hovered by our own cursor test (ge_other_hover keeps the
 //     game's hover off the volume bars), and ge_other_row_select maps a chosen
 //     row back to the game's row.
+namespace ge::music { void OpenFolder(); }  // ge_custom_music.cpp
 // Saved, so that it still counts after a restart.
 REXCVAR_DEFINE_BOOL(ge_vsync_off_for_rate, false, "Video",
                     "Set by the game: the Frame Rate row turned V-Sync off, and turns it on again with the rate");
 REXCVAR_DEFINE_BOOL(ge_center_dot, false, "Controls",
-                    "Show a white dot at the centre of the screen when not aiming");
+                    "Older versions' Centre Dot: read once at start, then kept as ge_crosshair = \"dot\"");
 namespace {
 constexpr uint32_t kOtherText = 0x8272C500;   // 16 bytes a row: label id, value ids
 constexpr uint32_t kOtherPos = 0x8272C580;    // label x, value x, first y, row spacing, row 0 y
 constexpr uint32_t kOtherHover = 0x8272C4FC;  // hovered row (the game's, or our screen position)
-constexpr int kCenterDotRow = 2;              // screen positions of our rows
+constexpr int kCrosshairRow = 2;              // screen positions of our rows
 constexpr int kCameraBobRow = 7;
 constexpr int kWeaponSwayRow = 8;
 constexpr int kHoldCrouchRow = 9;
 constexpr int kFastPauseRow = 10;
-constexpr int kOtherLastRow = kFastPauseRow;
+constexpr int kForwardRunRow = 11;
+constexpr int kSkipIntroRow = 12;
+constexpr int kOtherLastRow = kSkipIntroRow;
 
 // The game's row shown at a screen position (-1: one of ours).
 int OtherGameRow(int pos) {
-  if (pos > kCenterDotRow && pos < kCameraBobRow) return pos - 1;  // rows 2..5
+  if (pos > kCrosshairRow && pos < kCameraBobRow) return pos - 1;  // rows 2..5
   return -1;
 }
-// Rows from where Music Volume's label is (row 0), a game row spacing apart.
-float OtherRowY(uint8_t* base, int pos) {
-  const float y0 = LDF32(base, kOtherPos + 16);
-  const float step = LDF32(base, kOtherPos + 12);
-  return y0 + step * static_cast<float>(pos - 2);
+// Rows from where Music Volume's label is (row 0), a little closer together than
+// what fills the page down to the other pages' last row.
+float OtherRowStep(uint8_t* base) {
+  const float room = kRowY0 + kRowSpacing * (kRowsAtFullSpacing - 1) - LDF32(base, kOtherPos + 16);
+  return std::min(LDF32(base, kOtherPos + 12), 0.9f * room / static_cast<float>(kOtherLastRow - 2));
 }
-// The row of ours under the crosshair (2..10), or -1 (off the rows, or on the
+float OtherRowY(uint8_t* base, int pos) {
+  return LDF32(base, kOtherPos + 16) + OtherRowStep(base) * static_cast<float>(pos - 2);
+}
+// The row under the crosshair (2..kOtherLastRow), or -1 (off the rows, or on the
 // PREVIOUS tab).
 int OtherHoverRow(uint8_t* base) {
   if (LD32(base, kPrevTab) != 0) return -1;
-  const float step = LDF32(base, kOtherPos + 12);
+  const float step = OtherRowStep(base);
   const float cy = LDF32(base, kCursorY);
   for (int pos = 2; pos <= kOtherLastRow; ++pos) {
     if (InRowBand(cy, OtherRowY(base, pos), step)) return pos;
@@ -1797,16 +2074,25 @@ uint32_t OtherRowValue(PPCContext& ctx, uint8_t* base, int row) {
   return ctx.r3.u32;
 }
 
+// The crosshair's shapes: ge_crosshair's values and their names.
+constexpr const char* kCrosshairShapes[][2] = {{"off", "Off"}, {"dot", "Dot"}, {"cross", "Cross"}, {"circle", "Circle"}};
+int CrosshairShape() {
+  const std::string shape = GetS("ge_crosshair");
+  for (int i = 1; i < 4; ++i)
+    if (shape == kCrosshairShapes[i][0]) return i;
+  return 0;
+}
+
 // The game's ON / OFF texts (its own toggle rows').
 uint32_t OnOffText(uint8_t* base, bool on) { return LD32(base, kOtherText + 2 * 16 + 4 + (on ? 4 : 0)); }
 
 // Audio: our rows under the volume bars (each bar is a label line and
 // a bar line, so the first free row is 4 rows below Music Volume's label).
-constexpr int kAudioRowCount = 3;  // Speakers, Bass in Stereo, Mute in Background
+constexpr int kAudioRowCount = 5;  // Speakers, Bass in Stereo, Mute in Background, Custom Music, Music Folder
 float AudioRowY(uint8_t* base, int i) {
   return LDF32(base, kOtherPos + 16) + LDF32(base, kOtherPos + 12) * static_cast<float>(4 + i);
 }
-// The audio row under the crosshair (0..2), or -1.
+// The audio row under the crosshair (0..4), or -1.
 int AudioHoverRow(uint8_t* base) {
   if (LD32(base, kPrevTab) != 0) return -1;
   const float step = LDF32(base, kOtherPos + 12);
@@ -1826,13 +2112,19 @@ void DrawAudioRows(PPCContext& ctx, uint8_t* base, uint32_t sp) {
   SetCustomText(base, kTxtFirstDynamic + 128, kSpeakers[SpeakersValue()]);
   SetCustomText(base, kTxtFirstDynamic + 129, "Bass in Stereo:");
   SetCustomText(base, kTxtFirstDynamic + 130, "Mute in Background:");
+  SetCustomText(base, kTxtFirstDynamic + 133, "Custom Music:");
+  SetCustomText(base, kTxtFirstDynamic + 134, "Music Folder:");
+  SetCustomText(base, kTxtFirstDynamic + 135, "Open");
+  static const uint32_t kLabels[] = {127, 129, 130, 133, 134};
   const int hover_now = AudioHoverRow(base);
   for (int i = 0; i < kAudioRowCount; ++i) {
     const float y = AudioRowY(base, i);
-    const uint32_t label_id = kTxtFirstDynamic + (i == 0 ? 127 : i == 1 ? 129 : 130);
+    const uint32_t label_id = kTxtFirstDynamic + kLabels[i];
     const uint32_t value_id = i == 0   ? kTxtFirstDynamic + 128
                               : i == 1 ? OnOffText(base, GetB("audio_stereo_bass"))
-                                       : OnOffText(base, GetB("audio_mute_unfocused"));
+                              : i == 2 ? OnOffText(base, GetB("audio_mute_unfocused"))
+                              : i == 3 ? OnOffText(base, GetB("ge_custom_music"))
+                                       : kTxtFirstDynamic + 135;
     const uint32_t label = LookupText(ctx, base, label_id);
     if (i == hover_now) {
       int w = 0, h = 0;
@@ -1867,7 +2159,8 @@ void ge_other_rows_draw() {
     const uint32_t sp = frame.sp;
     const float label_x = LDF32(base, kOtherPos);
     const float value_x = LDF32(base, kOtherPos + 4);
-    SetCustomText(base, kTxtFirstDynamic + 122, "Centre Dot:");
+    SetCustomText(base, kTxtFirstDynamic + 122, "Crosshair:");
+    SetCustomText(base, kTxtFirstDynamic + 135, kCrosshairShapes[CrosshairShape()][1]);
     SetCustomText(base, kTxtFirstDynamic + 123, "Aiming Crosshair:");
     SetCustomText(base, kTxtFirstDynamic + 119, "Aiming Border:");
     SetCustomText(base, kTxtFirstDynamic + 118, "Camera Roll:");
@@ -1875,14 +2168,16 @@ void ge_other_rows_draw() {
     SetCustomText(base, kTxtFirstDynamic + 125, "Weapon Sway:");
     SetCustomText(base, kTxtHoldCrouch, "Hold to Crouch:");
     SetCustomText(base, kTxtFirstDynamic + 131, "Faster Pause:");
+    SetCustomText(base, kTxtFirstDynamic + 132, "Faster Forward Run:");
+    SetCustomText(base, kTxtFirstDynamic + 133, "Skip Intro:");
     const int hover_now = OtherHoverRow(base);
     for (int pos = 2; pos <= kOtherLastRow; ++pos) {
       const float y = OtherRowY(base, pos);
       uint32_t label_id, value_id = 0;
       const int row = OtherGameRow(pos);
-      if (pos == kCenterDotRow) {
+      if (pos == kCrosshairRow) {
         label_id = kTxtFirstDynamic + 122;
-        value_id = OnOffText(base, REXCVAR_GET(ge_center_dot));
+        value_id = CrosshairShape() == 0 ? OnOffText(base, false) : kTxtFirstDynamic + 135;
       } else if (pos == kCameraBobRow) {
         label_id = kTxtFirstDynamic + 124;
         value_id = OnOffText(base, GetB("ge_view_bob"));
@@ -1895,6 +2190,12 @@ void ge_other_rows_draw() {
       } else if (pos == kFastPauseRow) {
         label_id = kTxtFirstDynamic + 131;
         value_id = OnOffText(base, GetB("ge_fast_pause"));
+      } else if (pos == kForwardRunRow) {
+        label_id = kTxtFirstDynamic + 132;
+        value_id = OnOffText(base, GetB("ge_fast_forward_run"));
+      } else if (pos == kSkipIntroRow) {
+        label_id = kTxtFirstDynamic + 133;
+        value_id = OnOffText(base, GetB("ge_skip_intro"));
       } else {
         const uint32_t entry = kOtherText + static_cast<uint32_t>(row) * 16u;
         const uint32_t value = std::min<uint32_t>(OtherRowValue(*ctx, base, row), 2u);
@@ -1925,7 +2226,7 @@ void ge_other_rows_draw() {
 // a volume bar is dragged while select is held over row 0 or 1. Other Settings
 // has no bars, so the hovered row is ours (or none); on Audio the
 // game's rows 2-7 are never hovered, and our audio rows below the bars are
-// hovered as rows 2-4. On the PREVIOUS tab the game keeps
+// hovered as rows 2-6. On the PREVIOUS tab the game keeps
 // the last row it hovered (lit up); both pages hover nothing there instead.
 // (While select is held the game works out neither, so a bar being dragged
 // keeps its row.)
@@ -1947,9 +2248,9 @@ void ge_other_hover() {
 }
 
 // A row was chosen (r11 = the hovered row): on Other Settings the row is the
-// one under the crosshair. Centre Dot, Camera Bob, Weapon Sway, Hold to
-// Crouch and Faster Pause toggle here; the game's rows are passed on as their
-// own row numbers.
+// one under the crosshair. Crosshair opens its page; Camera Bob, Weapon Sway, Hold to
+// Crouch, Faster Pause, Faster Forward Run and Skip Intro toggle here;
+// the game's rows are passed on as their own row numbers.
 void ge_other_row_select(PPCRegister& r11) {
   if (g_other_mode == OtherMode::Audio) {
     if (r11.s32 == 0 || r11.s32 == 1) return;  // the volume bars: the game's
@@ -1957,8 +2258,12 @@ void ge_other_row_select(PPCRegister& r11) {
     const int audio = AudioHoverRow(base);
     if (audio == 0) {
       SetS("audio_speakers", std::to_string((SpeakersValue() + 1) % 3));
+    } else if (audio == 4) {
+      ge::music::OpenFolder();
     } else if (audio > 0) {
-      const char* cvar = audio == 1 ? "audio_stereo_bass" : "audio_mute_unfocused";
+      const char* cvar = audio == 1   ? "audio_stereo_bass"
+                         : audio == 2 ? "audio_mute_unfocused"
+                                      : "ge_custom_music";
       SetS(cvar, GetB(cvar) ? "false" : "true");
     }
     if (audio >= 0) {
@@ -1978,13 +2283,20 @@ void ge_other_row_select(PPCRegister& r11) {
     r11.u64 = 0xFFFFFFFFu;
     return;
   }
-  if (pos == kCenterDotRow || pos >= kCameraBobRow) {
-    const char* cvar = pos == kCenterDotRow    ? "ge_center_dot"
-                       : pos == kCameraBobRow  ? "ge_view_bob"
+  if (pos == kCrosshairRow || pos >= kCameraBobRow) {
+    const char* cvar = pos == kCameraBobRow    ? "ge_view_bob"
                        : pos == kWeaponSwayRow ? "ge_gun_sway"
                        : pos == kHoldCrouchRow ? "ge_hold_crouch"
-                                               : "ge_fast_pause";
-    SetS(cvar, GetB(cvar) ? "false" : "true");
+                       : pos == kFastPauseRow  ? "ge_fast_pause"
+                       : pos == kForwardRunRow ? "ge_fast_forward_run"
+                                               : "ge_skip_intro";
+    if (pos == kCrosshairRow) {
+      g_page = Page::Crosshair;
+      g_hover = -1;
+      g_slider_row = -1;
+    } else {
+      SetS(cvar, GetB(cvar) ? "false" : "true");
+    }
     const PPCContext saved = *ctx;
     {
       GuestFrame frame(*ctx);
@@ -2082,18 +2394,29 @@ void ge_pad_settings_select(PPCRegister& r11) {
   r11.u64 = 0xFFFFFFFFu;
 }
 
-// --- Watch Options tab: Centre Dot -------------------------------------
+// The Crosshair page is on the screen (its sample is drawn then).
+namespace ge {
+bool CrosshairPageOpen() {
+  if (g_page != Page::Crosshair) return false;
+  auto* ks = rex::system::kernel_state();
+  if (!ks || !ks->memory()) return false;
+  uint8_t* base = ks->memory()->virtual_membase();
+  return LD32(base, 0x82423E00u) == 90u && LD32(base, 0x8272B35Cu) == 35u;
+}
+}  // namespace ge
+
+// --- Watch Options tab: Crosshair --------------------------------------
 // The tab (draw sub_820C61A8) draws rows 1..9 (selection = draw row + 2) from a
 // table of 8-byte entries {label, value 0, value 1, value 2} (u16 text ids) at
 // 0x824245E8, shows each row's value (sub_820C5B28 getters) and passes the
 // highlighted row to sub_820C5BA0, which reads left/right/A and changes it.
-// Centre Dot goes in as draw row 3, above Show Aim Crosshair: the game's
+// Crosshair (its shape) goes in as draw row 3, above Show Aim Crosshair: the game's
 // rows 3..7 move down one place (their table entries, values and input are
 // shifted by one), and rows 8/9 (Screen Letterbox, Screen Ratio) are not drawn.
 namespace {
 constexpr uint32_t kWatchOptTable = 0x824245E8;
 constexpr uint32_t kWatchTab = 0x82F1F970;
-constexpr int kWatchDotRow = 3;   // draw row of Centre Dot (selection 5)
+constexpr int kWatchDotRow = 3;   // draw row of Crosshair (selection 5)
 constexpr int kWatchLastRow = 8;  // last draw row shown (the game's row 7)
 
 void WatchToggleSound(PPCContext& ctx, uint8_t* base) {
@@ -2109,7 +2432,7 @@ void WatchToggleSound(PPCContext& ctx, uint8_t* base) {
 
 // The value shown on a draw row.
 uint32_t WatchRowValue(int row, uint32_t profile, uint32_t value) {
-  if (row == kWatchDotRow) return REXCVAR_GET(ge_center_dot) ? 1u : 0u;
+  if (row == kWatchDotRow) return CrosshairShape() != 0 ? 1u : 0u;
   if (row < kWatchDotRow || row > kWatchLastRow) return value;
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   const PPCContext saved = *ctx;
@@ -2129,7 +2452,7 @@ uint32_t WatchRowValue(int row, uint32_t profile, uint32_t value) {
 namespace ge {
 // Called as the tab draws row 2: lay out rows 3..8 in the table (from the
 // game's own entries, saved the first time).
-void WatchCenterDotRow(uint8_t* base) {
+void WatchCrosshairRow(uint8_t* base) {
   static uint16_t original[10][4];
   static bool saved = false;
   if (!saved) {
@@ -2138,14 +2461,17 @@ void WatchCenterDotRow(uint8_t* base) {
         original[r][i] = LD16(base, kWatchOptTable + r * 8u + i * 2u);
     saved = true;
   }
-  if (!SetGameText(base, 0xF0F2u, "centre dot")) return;  // lower case = small caps
+  // The row offers "off" and the shape in use (or a dot); left and right step
+  // through the shapes. Lower case = small caps.
+  if (!SetGameText(base, 0xF0F2u, "crosshair")) return;
+  SetGameText(base, 0xF0F3u, kCrosshairShapes[std::max(1, CrosshairShape())][0]);
   for (int row = kWatchDotRow; row <= kWatchLastRow; ++row) {
     uint16_t want[4];
     if (row == kWatchDotRow) {
-      // Camera Roll's OFF / ON texts (row 7).
+      // Camera Roll's OFF text (row 7).
       want[0] = 0xF0F2u;
       want[1] = original[7][1];
-      want[2] = original[7][2];
+      want[2] = 0xF0F3u;
       want[3] = 0;
     } else {
       for (int i = 0; i < 4; ++i) want[i] = original[row - 1][i];
@@ -2166,7 +2492,7 @@ void ge_watch_value_row(PPCRegister& r3, PPCRegister& r27, PPCRegister& r17) {
   r3.u64 = WatchRowValue(r27.s32, r17.u32, r3.u32);
 }
 
-// Entry of sub_820C5BA0 (r4 = highlighted draw row): Centre Dot's input is
+// Entry of sub_820C5BA0 (r4 = highlighted draw row): Crosshair's input is
 // handled here; the game's rows below it are passed on as their own rows.
 bool ge_watch_dot_input(PPCRegister& r4) {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
@@ -2191,13 +2517,13 @@ bool ge_watch_dot_input(PPCRegister& r4) {
       if (right) sub_820C3388(*ctx, base); else sub_820C3320(*ctx, base);
       return ctx->r3.s32 != 0;
     };
-    const bool on = REXCVAR_GET(ge_center_dot);
-    bool want = on;
-    if (pressed(514) || stick(false)) want = false;     // left: OFF
-    else if (pressed(257) || stick(true)) want = true;  // right: ON
-    else if (pressed(0x8000)) want = !on;               // A: toggle
-    if (want != on) {
-      SetS("ge_center_dot", want ? "true" : "false");
+    const int shape = CrosshairShape();
+    int want = shape;
+    if (pressed(514) || stick(false)) want = std::max(0, shape - 1);      // left: towards OFF
+    else if (pressed(257) || stick(true)) want = std::min(3, shape + 1);  // right
+    else if (pressed(0x8000)) want = (shape + 1) % 4;                     // A: the next one, round again
+    if (want != shape) {
+      SetS("ge_crosshair", kCrosshairShapes[want][0]);
       WatchToggleSound(*ctx, base);
     }
   }
@@ -2677,13 +3003,16 @@ REXCVAR_DEFINE_BOOL(ge_boot_cover, true, "Transient",
 REXCVAR_DEFINE_BOOL(ge_hide_button_icons, false, "Transient",
                     "No controller is connected: the renderer blanks the A / B button icons");
 
-// Called every controller poll: once a second, look for a connected gamepad and
-// tell the renderer (which blanks the menus' A / B icons when there is none).
-void ge_controller_tick() {
-  static int countdown = 0;
-  if (--countdown > 0) return;
-  countdown = 60;
+// Testing aid: a file named fakepad.txt beside the exe stands for a controller.
+static bool FakePad() {
+  std::error_code ec;
+  return std::filesystem::exists(rex::filesystem::GetExecutableFolder() / "fakepad.txt", ec);
+}
 #if defined(_WIN32)
+// Whether a gamepad is connected, looked up once a second: -1 not known yet. On a thread of its own,
+// as XInput and the file check ask Windows, and the game would stand still for as long as it took.
+static std::atomic<int> g_gamepad{-1};
+static void GamepadWatch() {
   typedef DWORD(WINAPI * GetStateFn)(DWORD, void*);
   static GetStateFn get_state = [] {
     HMODULE m = LoadLibraryW(L"xinput1_4.dll");
@@ -2691,17 +3020,34 @@ void ge_controller_tick() {
     return m ? reinterpret_cast<GetStateFn>(GetProcAddress(m, "XInputGetState")) : nullptr;
   }();
   if (!get_state) return;  // cannot tell: leave the icons alone
-  bool connected = false;
-  alignas(8) unsigned char state[16] = {};
-  for (DWORD i = 0; i < 4 && !connected; ++i) connected = get_state(i, state) == ERROR_SUCCESS;
-#else
-  bool connected = SDL_HasGamepad();
-#endif
-  // Testing aid: a file named fakepad.txt beside the exe stands for a controller.
-  if (!connected) {
-    std::error_code ec;
-    connected = std::filesystem::exists(rex::filesystem::GetExecutableFolder() / "fakepad.txt", ec);
+  for (;;) {
+    bool connected = false;
+    alignas(8) unsigned char state[16] = {};
+    for (DWORD i = 0; i < 4 && !connected; ++i) connected = get_state(i, state) == ERROR_SUCCESS;
+    g_gamepad = (connected || FakePad()) ? 1 : 0;
+    Sleep(1000);
   }
+}
+#endif
+
+// Called every controller poll: once a second, tell the renderer whether a gamepad is
+// connected (it blanks the menus' A / B icons when there is none).
+void ge_controller_tick() {
+#if defined(_WIN32)
+  static const bool started = [] {
+    std::thread(GamepadWatch).detach();
+    return true;
+  }();
+  (void)started;
+  const int known = g_gamepad.load(std::memory_order_relaxed);
+  if (known < 0) return;
+  const bool connected = known == 1;
+#else
+  static int countdown = 0;
+  if (--countdown > 0) return;
+  countdown = 60;
+  const bool connected = SDL_HasGamepad() || FakePad();
+#endif
   static int last = -1;
   if (last == static_cast<int>(connected)) return;
   last = static_cast<int>(connected);
@@ -3076,7 +3422,8 @@ void TestEnterText(const std::string& text) {
 //   - Joining players start not ready. Start (Enter), or the READY tab drawn
 //     where the host has START, toggles it. A player's ready flag is the
 //     player's synced byte (player+1232, value at +12), so every machine sees it.
-//   - Each name tab shows READY, NOT READY or HOST beside the name.
+//   - Each name tab shows READY, NOT READY or HOST beside the name, here and on
+//     the other pages with the names (the host's settings, the player cards).
 //   - The host's START works anywhere on the tab, or with Start anywhere on the
 //     page, but only once every joining player is ready. It marks the host
 //     ready as before, but the session's start (sub_8217FAF0) is held back for
@@ -3107,6 +3454,7 @@ constexpr uint64_t kCountdownMs = 3000;
 bool g_client_ready = false;      // this machine's joining player is ready
 uint64_t g_countdown_ms = 0;      // host: when its countdown began (0 = none)
 uint64_t g_countdown_seen_ms = 0; // joining player: when the countdown bit appeared
+uint64_t g_start_refused_ms = 0;  // host: when START was last pressed with somebody not ready
 int g_match_track = -1;           // index into the random-music list for the starting match, -1 = random
 bool g_track_sent = false;        // host: the track is in its shared number (cleared before the start)
 constexpr uint32_t kTrackVar = 1804u;               // host player's shared number carrying the track + 1
@@ -3132,7 +3480,31 @@ uint32_t HostPlayer(PPCContext& ctx, uint8_t* base) {  // as the "Waiting for %s
   sub_82151C30(ctx, base);
   return ctx.r3.u32 ? LD32(base, ctx.r3.u32 + 20u) : 0;
 }
+bool InNetSession(PPCContext& ctx, uint8_t* base);  // below
 bool PlayerReady(uint8_t* base, uint32_t player) { return base[player + 1232u + 12u] != 0; }
+
+// Host, after a change of the co-op choice: every guest's READY goes off on its
+// own PC (UpdateCoopSeen), and until that has arrived the READY seen here is for
+// the choice before. A player who was ready counts again once seen not ready, or
+// after kOldGuestMs: v0.9.11 leaves its READY on. One who was not may have pressed
+// it just before the change reached him: not for kReadySettleMs.
+constexpr uint64_t kReadySettleMs = 1500, kOldGuestMs = 3000;
+struct ReadyWait {
+  uint32_t player = 0;
+  bool was_ready = false;
+  uint64_t until = 0;
+};
+std::array<ReadyWait, ge::mp::kMaxPlayers> g_ready_wait{};
+
+bool ReadyCounts(uint8_t* base, uint32_t player) {
+  const bool ready = PlayerReady(base, player);
+  for (ReadyWait& w : g_ready_wait) {
+    if (w.player != player || GetTickCount64() >= w.until) continue;
+    if (!ready && w.was_ready) w.until = 0;  // the change has reached him
+    return false;
+  }
+  return ready;
+}
 
 // Joining players (players of the other machines than the host's) not ready yet.
 int PlayersNotReady(PPCContext& ctx, uint8_t* base) {
@@ -3143,12 +3515,17 @@ int PlayersNotReady(PPCContext& ctx, uint8_t* base) {
     const uint32_t p = SlotPlayer(ctx, base, slot);
     if (!p || p == host_player) continue;
     if (host && LocalPlayer(base, p)) continue;  // a second player on the host's machine
-    if (!PlayerReady(base, p)) ++count;
+    if (!ReadyCounts(base, p)) ++count;
   }
   return count;
 }
 
+bool CoopLobbyPage(PPCContext& ctx, uint8_t* base, bool& host);  // below
+bool OnCoopStart(uint8_t* base);                                 // below
+bool g_coop_lobby_page = false;  // the lobby (31) is up as the co-op lobby, with START on the page itself
+
 bool OnStartTab(uint8_t* base) {  // the tab at the page's right edge (menu units)
+  if (g_coop_lobby_page) return false;
   const float cx = LDF32(base, kCursorX), cy = LDF32(base, kCursorY);
   return cx >= 383.0f && cy >= 42.0f && cy <= 128.0f;
 }
@@ -3349,6 +3726,15 @@ bool ge_lobby_name_back(PPCRegister& r3) {
   return back;
 }
 
+// May the host's START be pressed yet (sub_820F3640, asked only there)? The game
+// said no for the first 5 seconds of the lobby page: joining players were always
+// ready, and START began the match at once. Now it waits for their READY and
+// counts down, so a press counts from the start.
+extern "C" REX_FUNC(sub_820F3640) {
+  (void)base;
+  ctx.r3.u64 = 1;
+}
+
 // The START handling's start (0x821072C0, before `li r3,1; bl 0x8217D900`):
 // enough players and select pressed. True skips the immediate start; the
 // countdown starts instead, once every joining player is ready.
@@ -3357,6 +3743,7 @@ bool ge_lobby_start_request() {
   if (g_countdown_ms) return true;
   const int waiting = PlayersNotReady(*ctx, base);
   if (waiting > 0) {
+    g_start_refused_ms = GetTickCount64();
     REXKRNL_INFO("GELOBBY START: {} player(s) not ready", waiting);
     return true;
   }
@@ -3436,15 +3823,54 @@ void ge_lobby_tab_label(PPCRegister& r3) {
   if (g_ready_tab_label && g_string_block) r3.u64 = CustomTextAddr(kTextReadyTab);
 }
 
-// Draw, after the status line (0x821078B0): the joining player's
-// READY tab, and READY / NOT READY / HOST on the name tabs.
+// Draw, after the name tabs of any page that has them (sub_820F5978, in
+// ge_mp_players.cpp): READY / NOT READY / HOST on each name. The host sits on
+// the match's settings page (29) while the others get ready in the lobby (31),
+// so the marks are on every page with the names, not in the lobby alone.
+namespace ge {
+void DrawReadyMarks(PPCContext& ctx, uint8_t* base) {
+  if (!EnsureGuestBlocks(base)) return;
+  const PPCContext saved = ctx;
+  {
+    GuestFrame frame(ctx);
+    sub_8215FC88(ctx, base);
+    if (ctx.r3.u32 == 4 && InNetSession(ctx, base)) {
+      SetCustomText(base, kTextReadyMark, "READY");
+      SetCustomText(base, kTextHostMark, "HOST");
+      SetCustomText(base, kTextNotReadyMark, "NOT READY");
+      const uint32_t host_player = HostPlayer(ctx, base);
+      // Name tabs (menu units): two columns, two rows; the mark sits at the
+      // left end of the tab, in small letters level with the name, leaving room
+      // for long names.
+      static const float kTabX[2] = {64.0f, 218.0f};
+      static const float kTabY[2] = {47.5f, 69.5f};  // centred on the names
+      for (uint32_t slot = 0; slot < ge::mp::kMaxPlayers; ++slot) {
+        const uint32_t p = SlotPlayer(ctx, base, slot);
+        if (!p) continue;
+        uint32_t id = kTextNotReadyMark, color = 0xC83232FFu;  // the status line's red
+        if (p == host_player) {
+          id = kTextHostMark, color = 0x5A4A2AFFu;
+        } else if (ReadyCounts(base, p)) {
+          id = kTextReadyMark, color = 0x2E7D32FFu;
+        }
+        const float y = ge::mp::Large() ? kTabY[0] - ge::mp::kTabUp + ge::mp::kTabRow * (slot >> 1) : kTabY[(slot >> 1) & 1];
+        DrawSmallText(ctx, base, frame.sp, LookupText(ctx, base, id), kTabX[slot & 1], y, color, 6.0f);
+      }
+    }
+  }
+  ctx = saved;
+}
+}  // namespace ge
+
+namespace {
+void DrawCoopStart(PPCContext& ctx, uint8_t* base, uint32_t sp, bool host);  // below
+}
+// Draw, after the status line (0x821078B0): the joining player's READY tab, or
+// the co-op lobby's START / READY button.
 void ge_lobby_draw_extras() {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   if (!EnsureGuestBlocks(base)) return;
   SetCustomText(base, kTextReadyTab, g_client_ready ? "NOT READY" : "READY");
-  SetCustomText(base, kTextReadyMark, "READY");
-  SetCustomText(base, kTextHostMark, "HOST");
-  SetCustomText(base, kTextNotReadyMark, "NOT READY");
   SetCustomText(base, kTextLayoutHint, "Split requires 2 local players.");
   const PPCContext saved = *ctx;
   {
@@ -3452,33 +3878,14 @@ void ge_lobby_draw_extras() {
     sub_8215FC88(*ctx, base);
     const bool lobby = ctx->r3.u32 == 4;
     const bool host = lobby && IsHost(*ctx, base);
-    if (lobby && !host && CanStart(*ctx, base)) {
+    if (g_coop_lobby_page) {
+      DrawCoopStart(*ctx, base, frame.sp, host);
+    } else if (lobby && !host && CanStart(*ctx, base)) {
       g_ready_tab_label = true;
       sub_820EACD8(*ctx, base);  // the START tab, labelled READY
       g_ready_tab_label = false;
     }
-    if (lobby) {
-      const uint32_t host_player = HostPlayer(*ctx, base);
-      // Name tabs (menu units): two columns, two rows; the mark sits at the
-      // left end of the tab, in small letters level with the name, leaving room
-      // for long names.
-      static const float kTabX[2] = {64.0f, 218.0f};
-      static const float kTabY[2] = {47.5f, 69.5f};  // centred on the names
-      for (uint32_t slot = 0; slot < ge::mp::kMaxPlayers; ++slot) {
-        const uint32_t p = SlotPlayer(*ctx, base, slot);
-        if (!p) continue;
-        uint32_t id = 0, color = 0;
-        if (p == host_player) {
-          id = kTextHostMark, color = 0x5A4A2AFFu;
-        } else if (PlayerReady(base, p)) {
-          id = kTextReadyMark, color = 0x2E7D32FFu;
-        } else {
-          id = kTextNotReadyMark, color = 0xC83232FFu;  // the status line's red
-        }
-        if (!id) continue;
-        const float y = ge::mp::Large() ? kTabY[0] - ge::mp::kTabUp + ge::mp::kTabRow * (slot >> 1) : kTabY[(slot >> 1) & 1];
-        DrawSmallText(*ctx, base, frame.sp, LookupText(*ctx, base, id), kTabX[slot & 1], y, color, 6.0f);
-      }
+    if (lobby && !g_coop_lobby_page) {
       // Under "Screen Layout:": the layouts only split the screen between
       // players at this PC; the other PCs' players are never shown here.
       DrawSmallText(*ctx, base, frame.sp, LookupText(*ctx, base, kTextLayoutHint), kLayoutHintX, kLayoutHintY,
@@ -3593,19 +4000,26 @@ extern "C" REX_FUNC(sub_82144920) {
 // same rows with r4 = 0, read-only).
 //
 // Co-op is the last choice on the host's Scenario list (menu 20, below). With it
-// picked, the page shows Max Players, Scenario: Co-op (Experimental), Mission (the
-// 20 solo missions: select or right for the next, left for the one before),
-// Difficulty, Respawns and Pickups, in place of Game Length, Level, Weapons and
-// the match options, which a co-op mission does not use. Scenario opens the list
-// again; any other choice there turns co-op off. To the game itself co-op is
-// Normal with No Limit, so no match clock or kill limit can end a mission.
+// picked there is one page for everything, the lobby (31): the settings page
+// passes on to it at once, and a mission comes back to it. The host changes the
+// settings there: Max Players, Scenario, Mission (the 20 solo missions: select or
+// right for the next, left for the one before), Difficulty, Respawns, Pickups and
+// Friendly Fire, in place of Game Length, Level, Weapons and the match options,
+// which a co-op mission does not use. Everybody else sees the same page and can
+// only ready up. START (the others: READY) is at the page's bottom right, grey
+// until everybody is ready; Start on a pad and Enter press it from anywhere.
+// Scenario opens the list again; any other choice there turns co-op off and goes
+// to the settings page. To the game itself co-op is Normal with No Limit, so no
+// match clock or kill limit can end a mission.
 //
 // The other PCs learn the choice from the host's player in the match: its
 // shared number (player+1804, value at +12, set with sub_82177480), the one
 // that carries the match music during the LAN lobby's countdown (above). While
 // co-op is on it holds 0x4000 | respawns << 9 | mission << 4 | separate
-// pickups << 2 | difficulty (respawns: the index in kCoopRespawns, 0 =
-// unlimited; 0 in a field is the default, as before those rows). Music track numbers
+// pickups << 2 | friendly fire << 3 | difficulty (respawns: the index in
+// kCoopRespawns, 0 = unlimited; 0 in a field is the default, as before those
+// rows. Friendly fire is the other way round: v0.9.11 sends 0 there and has none,
+// and leaves the bit alone when it comes). Music track numbers
 // are under 1000 and a co-op match sends none (each mission has its own music),
 // so the two never meet. The stage start reads it on every PC (ge_coop.cpp).
 namespace {
@@ -3631,6 +4045,7 @@ constexpr CoopRespawns kCoopRespawns[] = {{"Unlimited", -1}, {"None", 0}, {"1", 
                                           {"3", 3},          {"5", 5},    {"10", 10}};
 constexpr int kCoopRespawnCount = static_cast<int>(sizeof(kCoopRespawns) / sizeof(kCoopRespawns[0]));
 constexpr const char* kCoopPickups[] = {"Shared", "Separate"};
+constexpr const char* kCoopFriendlyFire[] = {"Off", "On"};
 constexpr uint32_t kCoopVarTag = 0x4000u, kCoopVarTagMask = 0xF000u;
 constexpr uint32_t kMatchMaxPlayers = 0x82F61080u;  // synced to the other PCs by the lobby
 constexpr uint32_t kMatchScenario = 0x82F61084u;
@@ -3654,9 +4069,19 @@ bool g_coop_on = false;  // the host's choice (kept for the next match)
 int g_coop_mission = 0, g_coop_difficulty = 0;
 int g_coop_respawns = 0;            // index in kCoopRespawns
 bool g_coop_separate_pickups = false;
+bool g_coop_friendly_fire = true;
 uint32_t g_coop_seen = 0;  // the host's shared number as this PC last read it
+uint32_t g_coop_last = 0;      // ... the last co-op choice in it, kept through a mission (g_coop_seen is not)
+bool g_coop_session = false;   // joining player: this session is a co-op one, also in a mission's debrief
+uint32_t g_host_choice = 0;    // host: the choice as last published, kept through a mission
+bool g_host_gone = false;      // the host of a co-op lobby went away: this PC has left it too
+constexpr uint32_t kTextHostGone = 0xF0C9u;
+constexpr uint32_t kSessionState = 0x8307C848u;   // 0 none, 4 in a session (sub_8215FC88)
+constexpr uint32_t kSessionLeave = 0x8307C858u;   // leave at the end of this network update (see ge_host_change.cpp)
+constexpr uint32_t kSessionLost = 0x82F61020u;    // byte: the LAN pages go back to Multiplayer Modes (sub_820FFC30)
+constexpr uint32_t kMessageLost = 14u;            // the game's message "Lost connection to match"
 
-enum CoopAction { kActNone, kActMaxPlayers, kActScenario, kActMission, kActDifficulty, kActRespawns, kActPickups };
+enum CoopAction { kActNone, kActMaxPlayers, kActScenario, kActMission, kActDifficulty, kActRespawns, kActPickups, kActFriendlyFire };
 struct CoopRow {
   std::string label;   // empty: the game's own text kTxtMaxPlayers
   std::string value;
@@ -3666,6 +4091,7 @@ struct CoopRow {
 uint32_t CoopVarValue() {
   return g_coop_on ? kCoopVarTag | static_cast<uint32_t>(g_coop_respawns) << 9 |
                          static_cast<uint32_t>(g_coop_mission) << 4 | (g_coop_separate_pickups ? 4u : 0u) |
+                         (g_coop_friendly_fire ? 8u : 0u) |
                          static_cast<uint32_t>(g_coop_difficulty)
                    : 0u;
 }
@@ -3674,6 +4100,7 @@ int CoopVarMission(uint32_t v) { return std::clamp(static_cast<int>((v >> 4) & 0
 int CoopVarDifficulty(uint32_t v) { return std::clamp(static_cast<int>(v & 0x3), 0, kCoopDifficultyCount - 1); }
 int CoopVarRespawns(uint32_t v) { return std::clamp(static_cast<int>((v >> 9) & 0x7), 0, kCoopRespawnCount - 1); }
 bool CoopVarSeparatePickups(uint32_t v) { return (v & 4u) != 0; }
+bool CoopVarFriendlyFire(uint32_t v) { return (v & 8u) != 0; }
 
 bool InNetSession(PPCContext& ctx, uint8_t* base) {
   sub_82160588(ctx, base);
@@ -3701,10 +4128,23 @@ void UpdateCoopSeen(PPCContext& ctx, uint8_t* base) {
   const uint32_t read = LD32(base, hp + kTrackVar + 12u);
   if (read == 0 && CoopVarOn(g_coop_seen) && host_ready_ms != 0 && now - host_ready_ms < kStartResetMs) return;
   if (read != g_coop_seen && (CoopVarOn(read) || CoopVarOn(g_coop_seen))) {
-    REXKRNL_INFO("GECOOP lobby: the host's choice is now co-op {} ({}, {}, respawns {}, pickups {})",
+    REXKRNL_INFO("GECOOP lobby: the host's choice is now co-op {} ({}, {}, respawns {}, pickups {}, friendly fire {})",
                  CoopVarOn(read) ? "on" : "off", kCoopMissions[CoopVarMission(read)].name,
                  kCoopDifficulties[CoopVarDifficulty(read)], kCoopRespawns[CoopVarRespawns(read)].name,
-                 kCoopPickups[CoopVarSeparatePickups(read) ? 1 : 0]);
+                 kCoopPickups[CoopVarSeparatePickups(read) ? 1 : 0], kCoopFriendlyFire[CoopVarFriendlyFire(read) ? 1 : 0]);
+  }
+  if (CoopVarOn(read)) {
+    // Ready for another mission than this one. (The first choice read after a
+    // mission is no change if it is the same one.)
+    if (read != g_coop_last && g_client_ready) {
+      g_client_ready = false;
+      REXKRNL_INFO("GECOOP lobby: the host's choice changed, this player is not ready any more");
+    }
+    g_coop_last = read;
+    g_coop_session = true;
+  } else if (CoopVarOn(g_coop_seen)) {
+    g_coop_last = 0;
+    g_coop_session = false;
   }
   g_coop_seen = read;
 }
@@ -3723,20 +4163,15 @@ std::vector<CoopRow> BuildCoopRows(bool editable, uint32_t v, uint32_t max_playe
   const std::string difficulty = kCoopDifficulties[CoopVarDifficulty(v)];
   const std::string respawns = kCoopRespawns[CoopVarRespawns(v)].name;
   const std::string pickups = kCoopPickups[CoopVarSeparatePickups(v) ? 1 : 0];
-  if (editable) {
-    rows.push_back({"", std::to_string(max_players), kActMaxPlayers});
-    rows.push_back({"Scenario:", kCoopScenarioShort, kActScenario});
-    rows.push_back({"Mission:", mission, kActMission});
-    rows.push_back({"Difficulty:", difficulty, kActDifficulty});
-    rows.push_back({"Respawns:", respawns, kActRespawns});
-    rows.push_back({"Pickups:", pickups, kActPickups});
-  } else {
-    rows.push_back({"Scenario:", kCoopScenarioShort, kActNone});
-    rows.push_back({"Mission:", mission, kActNone});
-    rows.push_back({"Difficulty:", difficulty, kActNone});
-    rows.push_back({"Respawns:", respawns, kActNone});
-    rows.push_back({"Pickups:", pickups, kActNone});
-  }
+  rows.push_back({"", std::to_string(max_players), kActMaxPlayers});
+  rows.push_back({"Scenario:", kCoopScenarioShort, kActScenario});
+  rows.push_back({"Mission:", mission, kActMission});
+  rows.push_back({"Difficulty:", difficulty, kActDifficulty});
+  rows.push_back({"Respawns:", respawns, kActRespawns});
+  rows.push_back({"Pickups:", pickups, kActPickups});
+  rows.push_back({"Friendly Fire:", kCoopFriendlyFire[CoopVarFriendlyFire(v) ? 1 : 0], kActFriendlyFire});
+  if (!editable)
+    for (CoopRow& r : rows) r.action = kActNone;
   return rows;
 }
 
@@ -3788,9 +4223,37 @@ void DrawCoopRows(PPCContext& ctx, uint8_t* base, const std::vector<CoopRow>& ro
   }
 }
 
+// Host: the choice is another one than before. The guests' READY was for that
+// one (ReadyCounts), and so was a countdown.
+void CheckChoiceChanged(PPCContext& ctx, uint8_t* base) {
+  const uint32_t want = CoopVarValue();
+  if (want == g_host_choice) return;
+  g_host_choice = want;
+  if (!CoopVarOn(want)) return;
+  const PPCContext saved = ctx;
+  {
+    GuestFrame frame(ctx);
+    const uint64_t now = GetTickCount64();
+    const uint32_t host_player = HostPlayer(ctx, base);
+    int ready = 0;
+    for (uint32_t slot = 0; slot < ge::mp::kMaxPlayers; ++slot) {
+      const uint32_t p = SlotPlayer(ctx, base, slot);
+      g_ready_wait[slot] = {};
+      if (!p || p == host_player) continue;
+      const bool was = PlayerReady(base, p);
+      g_ready_wait[slot] = {p, was, now + (was ? kOldGuestMs : kReadySettleMs)};
+      if (was) ++ready;
+    }
+    if (ready > 0) REXKRNL_INFO("GECOOP lobby: the choice changed, {} ready player(s) have to ready up again", ready);
+    if (g_countdown_ms) CancelCountdown(ctx, base, "the co-op choice changed");
+  }
+  ctx = saved;
+}
+
 // The host's shared number, which the other PCs read (left alone while co-op
 // is off). A match resets it: the lobby after one sets it again.
 void PublishCoopChoice(PPCContext& ctx, uint8_t* base) {
+  CheckChoiceChanged(ctx, base);
   bool ok = false;
   const uint32_t cur = ReadHostVar(ctx, base, ok);
   const uint32_t want = CoopVarValue();
@@ -3800,9 +4263,10 @@ void PublishCoopChoice(PPCContext& ctx, uint8_t* base) {
     // it): log the range with what now reads back.
     const uint32_t hp = HostPlayer(ctx, base);
     const uint32_t desc = hp ? LD32(base, hp + kTrackVar + 20u) : 0u;
-    REXKRNL_INFO("GECOOP lobby: co-op {} ({}, {}, respawns {}, pickups {}): sent {:04X}, reads {:04X} (range {}..{})",
+    REXKRNL_INFO("GECOOP lobby: co-op {} ({}, {}, respawns {}, pickups {}, friendly fire {}): sent {:04X}, reads {:04X} (range {}..{})",
                  g_coop_on ? "on" : "off", kCoopMissions[g_coop_mission].name, kCoopDifficulties[g_coop_difficulty],
-                 kCoopRespawns[g_coop_respawns].name, kCoopPickups[g_coop_separate_pickups ? 1 : 0], want,
+                 kCoopRespawns[g_coop_respawns].name, kCoopPickups[g_coop_separate_pickups ? 1 : 0],
+                 kCoopFriendlyFire[g_coop_friendly_fire ? 1 : 0], want,
                  hp ? LD32(base, hp + kTrackVar + 12u) : 0u, desc ? int32_t(LD32(base, desc + 32u)) : 0,
                  desc ? int32_t(LD32(base, desc + 36u)) : 0);
   }
@@ -3866,6 +4330,13 @@ void MaxPlayersTick(uint8_t* base) { ge::mp::MenuTick(base, g_coop_on); }
 // whichever of its pages is open.
 void LobbyNetTick(uint8_t* base, uint32_t menu) {
   if (LD32(base, 0x82423E00u) != 90u) return;
+  if (LD32(base, kSessionState) == 0) {  // in no session: nothing of the last one counts for the next
+    g_coop_seen = g_coop_last = g_host_choice = 0;
+    g_coop_session = false;
+    g_ready_wait.fill({});
+  } else if (LD32(base, kSessionLeave) == 0) {
+    g_host_gone = false;  // in another one
+  }
   const bool lobby = menu == 31u || menu == 37u;
   if (!lobby && !g_countdown_ms) return;
   PPCContext* ctx; uint8_t* b; getcb(ctx, b); (void)b;
@@ -3891,12 +4362,39 @@ void LobbyNetTick(uint8_t* base, uint32_t menu) {
   }
   *ctx = saved;
 }
+
+// The host of this session is gone and the game is about to make another PC its
+// host (ge_host_change.cpp). True: it was a co-op lobby (or the debrief before
+// it), which ends with its host; this PC leaves it, and says why.
+bool CoopLobbyHostGone(uint8_t* base) {
+  const bool coop = g_coop_session || CoopVarOn(g_coop_seen);
+  if (!coop || LD32(base, 0x82423E00u) != 90u) {  // in a mission the host is replaced, and the lobby after it is the new host's
+    g_coop_session = false;
+    g_coop_last = 0;
+    return false;
+  }
+  g_host_gone = true;
+  if (EnsureGuestBlocks(base)) SetCustomText(base, kTextHostGone, "The host has left");
+  return true;
+}
 }  // namespace ge
+
+// The text of a network message (r3 = its number; shown for 4 seconds over any
+// menu by sub_820F4610): what became of the connection is known here.
+extern "C" REX_FUNC(sub_820F31C8) {
+  if (ctx.r3.u32 == kMessageLost && g_host_gone && g_string_block) {
+    ctx.r3.u64 = kTextHostGone;
+    return;
+  }
+  __imp__sub_820F31C8(ctx, base);
+}
+
 extern "C" REX_FUNC(sub_82100E00) {
   const PPCContext entry = ctx;
-  const bool editable = (ctx.r4.u32 & 0xFFu) != 0;
+  const bool settings_page = (ctx.r4.u32 & 0xFFu) != 0;
   const bool net = InNetSession(ctx, base);
   const bool host = net && IsHost(ctx, base);
+  const bool editable = settings_page || (host && g_coop_on);  // the co-op lobby is the host's settings page too
   uint32_t v = 0;
   if (host) {
     v = CoopVarValue();
@@ -3919,69 +4417,226 @@ extern "C" REX_FUNC(sub_82100E00) {
   ctx = entry;
 }
 
-// The settings page's update. On the host the co-op rows take select (and
-// left / right) where they are; with co-op on, select anywhere in the rows
-// stays with them (the game's rows there are not shown). The page's own update
-// then skips that frame, so it does not act on the same press.
+// ---------------------------------------------------------- the co-op lobby ---
+namespace ge::coop { extern bool g_swallow_buttons; }  // ge_coop.cpp: the game's page sees no button this frame
+namespace {
+constexpr uint32_t kMenuLobby = 31u;
+constexpr uint32_t kTxtCoopStart = 0xF0CAu, kTxtCoopStartNote = 0xF0CBu;
+constexpr uint32_t kPopPages = 0x82F61014u, kPopTo = 0x82F61018u, kPopOver = 0x82F6101Cu;  // back: how many pages, else where
+constexpr uint32_t kLayoutShown = 0x82F60AD8u;  // four bytes: which screen layouts the page offers
+// The button: the page's bottom right corner (menu units).
+constexpr float kStartX0 = 262.0f, kStartX1 = 380.0f, kStartY0 = 284.0f, kStartY1 = 310.0f;
+constexpr float kStartNoteY = 263.0f;
+constexpr uint64_t kStartNoteMs = 3500, kLeaveAskMs = 3500;
+bool g_coop_start_hover = false;
+bool g_coop_page_was = false;    // host: the co-op lobby was up (co-op turned off: back to the settings page)
+uint64_t g_leave_asked_ms = 0;   // host: Back pressed once with others here
+
+bool CoopLobbyPage(PPCContext& ctx, uint8_t* base, bool& host) {
+  host = false;
+  if (!InNetSession(ctx, base)) return false;
+  sub_8215FC88(ctx, base);
+  if (ctx.r3.u32 != 4) return false;  // still connecting
+  host = IsHost(ctx, base);
+  if (!host) UpdateCoopSeen(ctx, base);
+  return host ? g_coop_on : CoopVarOn(g_coop_seen);
+}
+bool OnCoopStart(uint8_t* base) {
+  const float x = LDF32(base, kCursorX), y = LDF32(base, kCursorY);
+  return x >= kStartX0 && x <= kStartX1 && y >= kStartY0 && y <= kStartY1;
+}
+
+// START on the host, READY on the others.
+void DrawCoopStart(PPCContext& ctx, uint8_t* base, uint32_t sp, bool host) {
+  const bool counting = CountdownSeconds(ctx, base, host) > 0;
+  const bool enough = CanStart(ctx, base);
+  const bool lit = host ? counting || (enough && PlayersNotReady(ctx, base) == 0) : !counting;
+  SetCustomText(base, kTxtCoopStart, host ? "START" : g_client_ready ? "CANCEL READY" : "READY");
+  const uint32_t text = LookupText(ctx, base, kTxtCoopStart);
+  int w = 0, h = 0;
+  MeasureText(ctx, base, sp, text, w, h);
+  DrawBox(ctx, base, lit ? (g_coop_start_hover ? 110 : 60) : 25, kStartX0, kStartY0, kStartX1, kStartY1);
+  const uint32_t edge = lit ? 200 : 60;
+  DrawBox(ctx, base, edge, kStartX0, kStartY0, kStartX1, kStartY0 + 1.0f);
+  DrawBox(ctx, base, edge, kStartX0, kStartY1 - 1.0f, kStartX1, kStartY1);
+  DrawBox(ctx, base, edge, kStartX0, kStartY0, kStartX0 + 1.0f, kStartY1);
+  DrawBox(ctx, base, edge, kStartX1 - 1.0f, kStartY0, kStartX1, kStartY1);
+  DrawText(ctx, base, sp, text, (kStartX0 + kStartX1 - static_cast<float>(w)) * 0.5f, kStartY0 + 6.0f, lit ? 255u : 90u);
+  // What a press that did nothing was about, over the button for a moment.
+  const uint64_t now = GetTickCount64();
+  std::string note;
+  if (host && g_leave_asked_ms != 0 && now - g_leave_asked_ms < kLeaveAskMs)
+    note = "Press Back again to close the lobby";
+  else if (host && !counting && g_start_refused_ms != 0 && now - g_start_refused_ms < kStartNoteMs && !lit)
+    note = enough ? "Waiting for players to be ready" : "Waiting for more players";
+  if (note.empty()) return;
+  SetCustomText(base, kTxtCoopStartNote, note);
+  const uint32_t line = LookupText(ctx, base, kTxtCoopStartNote);
+  const float size = LDF32(base, 0x8272C7D8u);  // the status line's
+  MeasureText(ctx, base, sp, line, w, h, size);
+  const float x = kStartX1 - 6.0f - static_cast<float>(w);
+  DrawBox(ctx, base, 215, x - 5.0f, kStartNoteY - 3.0f, kStartX1, kStartNoteY + static_cast<float>(h) + 3.0f);
+  DrawSmallText(ctx, base, sp, line, x, kStartNoteY, 0xF0E8D0FFu, size);
+}
+
+void ChangeCoopRow(PPCContext& ctx, uint8_t* base, CoopAction action, int dir, bool select) {
+  switch (action) {
+    case kActScenario:  // left and right do nothing here
+      if (!select) return;
+      ST32(base, kMenuRequest, kMenuScenario);
+      break;
+    case kActMaxPlayers: {
+      const uint32_t n = LD32(base, kMatchMaxPlayers);
+      const uint32_t least = std::clamp(LD32(base, kPlayersHere), 2u, 4u);  // not below who is here
+      ST32(base, kMatchMaxPlayers, dir > 0 ? (n >= 4 ? least : n + 1) : (n <= least ? 4 : n - 1));
+      break;
+    }
+    case kActMission:
+      g_coop_mission = (g_coop_mission + dir + kCoopMissionCount) % kCoopMissionCount;
+      break;
+    case kActDifficulty:
+      g_coop_difficulty = (g_coop_difficulty + dir + kCoopDifficultyCount) % kCoopDifficultyCount;
+      break;
+    case kActRespawns:
+      g_coop_respawns = (g_coop_respawns + dir + kCoopRespawnCount) % kCoopRespawnCount;
+      break;
+    case kActPickups:
+      g_coop_separate_pickups = !g_coop_separate_pickups;
+      break;
+    case kActFriendlyFire:
+      g_coop_friendly_fire = !g_coop_friendly_fire;
+      break;
+    case kActNone:
+      return;
+  }
+  PlaySelectSound(ctx, base);
+}
+
+// Back on the host: ends the match for everybody, as Back on the settings page
+// does (0x82100978), so it asks when others are here.
+void LeaveCoopLobby(PPCContext& ctx, uint8_t* base) {
+  if (g_countdown_ms) {
+    CancelCountdown(ctx, base, "Back pressed");
+    PlaySelectSound(ctx, base);
+    return;
+  }
+  const uint64_t now = GetTickCount64();
+  if (LD32(base, kPlayersHere) > 1 && (g_leave_asked_ms == 0 || now - g_leave_asked_ms > kLeaveAskMs)) {
+    g_leave_asked_ms = now;
+    PlaySelectSound(ctx, base);
+    return;
+  }
+  g_leave_asked_ms = 0;
+  g_coop_page_was = false;
+  REXKRNL_INFO("GECOOP lobby: the host closes it");
+  sub_82160DE0(ctx, base);
+  sub_82160588(ctx, base);
+  ST32(base, kPopPages, 2);  // the settings page and this one
+  ST32(base, kPopTo, ctx.r3.u32 == 2 ? 38u : 28u);
+}
+
+// A press the co-op lobby takes itself. False: the game's page may have it (the
+// names open a player card, PREVIOUS and Back leave a match someone joined).
+bool CoopLobbyInput(PPCContext& ctx, uint8_t* base, bool host) {
+  const bool select = ButtonPressed(ctx, base, kSelectMask);
+  const bool start = ButtonPressed(ctx, base, kStartMask);
+  const bool back = ButtonPressed(ctx, base, kBackMask) && !select;
+  g_coop_start_hover = OnCoopStart(base);
+  if (start || (select && g_coop_start_hover)) {
+    g_leave_asked_ms = 0;
+    if (!host) {
+      ToggleClientReady(ctx, base);
+    } else if (!CanStart(ctx, base)) {
+      g_start_refused_ms = GetTickCount64();
+      PlaySelectSound(ctx, base);
+    } else {
+      ge_lobby_start_request();
+      PlaySelectSound(ctx, base);
+    }
+    return true;
+  }
+  const bool previous = select && OnPreviousTab(base);
+  if (back || previous) {
+    if (host) LeaveCoopLobby(ctx, base);
+    return host;
+  }
+  if (select || !host) {
+    sub_820EB5E8(ctx, base);  // the cursor is on the names
+    if ((ctx.r3.u32 & 0xFFu) != 0) return false;
+  }
+  if (!host || g_countdown_ms) return true;
+  const std::vector<CoopRow> rows = BuildCoopRows(true, CoopVarValue(), LD32(base, kMatchMaxPlayers), 0);
+  const int row = CoopRowAtCursor(base, true, static_cast<int>(rows.size()));
+  if (row < 0) return true;
+  const int step = select ? 1 : ButtonPressed(ctx, base, 0x0202) ? -1 : ButtonPressed(ctx, base, 0x0101) ? 1 : 0;
+  if (step != 0) ChangeCoopRow(ctx, base, rows[row].action, step, select);
+  return true;
+}
+}  // namespace
+
+// The lobby's update (menu 31).
+extern "C" REX_FUNC(sub_82106F50) {
+  // The host went away while this PC was in the debrief: the page's start has
+  // cleared the mark that takes it back to Multiplayer Modes.
+  if (g_host_gone && LD32(base, kSessionState) == 0) base[kSessionLost] = 1;
+  const PPCContext entry = ctx;
+  bool host = false;
+  const bool coop = CoopLobbyPage(ctx, base, host);
+  g_coop_lobby_page = coop;
+  if (!coop) {
+    if (host && g_coop_page_was) {  // another scenario picked on the list opened from here
+      g_coop_page_was = false;
+      ST32(base, kPopPages, 1);
+      ST32(base, kPopTo, 29);
+      ST32(base, kPopOver, 29);
+    }
+    ctx = entry;
+    __imp__sub_82106F50(ctx, base);
+    return;
+  }
+  g_coop_page_was = host;
+  if (host) KeepCoopMatchRules(ctx, base);
+  const bool taken = CoopLobbyInput(ctx, base, host);
+  if (host) PublishCoopChoice(ctx, base);
+  ge::coop::g_swallow_buttons = taken;
+  ctx = entry;
+  __imp__sub_82106F50(ctx, base);
+  ge::coop::g_swallow_buttons = false;
+  ST32(base, kTabHover, 0);  // no START on the folder's tab
+}
+
+// Its draw: no START tab and no screen layouts (one player at each PC), the rows
+// from sub_82100E00 above and the button from ge_lobby_draw_extras.
+extern "C" REX_FUNC(sub_82107690) {
+  if (!g_coop_lobby_page) return __imp__sub_82107690(ctx, base);
+  const uint32_t layouts = LD32(base, kLayoutShown);
+  ST32(base, kLayoutShown, 0);
+  __imp__sub_82107690(ctx, base);
+  ST32(base, kLayoutShown, layouts);
+}
+extern "C" REX_FUNC(sub_820EACD8) {
+  if (g_coop_lobby_page && LD32(base, 0x8272B35Cu) == kMenuLobby) return;
+  __imp__sub_820EACD8(ctx, base);
+}
+
+// The settings page's update (menu 29). With co-op on, the lobby is the page.
 extern "C" REX_FUNC(sub_82100738) {
   const PPCContext entry = ctx;
-  const bool net = InNetSession(ctx, base);
-  const bool host = net && IsHost(ctx, base);
-  if (!host) {
-    ctx = entry;
-    __imp__sub_82100738(ctx, base);
-    return;
+  bool host = false;
+  const bool coop = CoopLobbyPage(ctx, base, host) && host;
+  g_coop_page_was = false;
+  if (coop) {
+    KeepCoopMatchRules(ctx, base);
+    PublishCoopChoice(ctx, base);
   }
-  if (g_coop_on) KeepCoopMatchRules(ctx, base);
-  PublishCoopChoice(ctx, base);
-  const std::vector<CoopRow> rows = BuildCoopRows(true, CoopVarValue(), LD32(base, kMatchMaxPlayers), 0);
-  const int row = CoopRowAtCursor(base, g_coop_on, static_cast<int>(rows.size()));
-  const float x = LDF32(base, kCursorX), y = LDF32(base, kCursorY);
-  const bool in_rows = g_coop_on && x <= kLobbyRowsRight && y >= kLobbyRowsTop;
-  int step = 0;
-  bool select = false;
-  if (in_rows) {
-    select = ButtonPressed(ctx, base, kSelectMask);
-    if (row >= 0 && !select) step = ButtonPressed(ctx, base, 0x0202) ? -1 : ButtonPressed(ctx, base, 0x0101) ? 1 : 0;
-  }
-  if (!select && step == 0) {
-    ctx = entry;
-    __imp__sub_82100738(ctx, base);
-    if (g_coop_on) ST32(base, kLobbyHover, 0xFFFFFFFFu);  // no game row lit under ours
-    ctx = entry;
-    return;
-  }
-  if (row >= 0) {
-    const int dir = step != 0 ? step : 1;
-    switch (rows[row].action) {
-      case kActScenario:  // left and right do nothing here
-        if (select) ST32(base, kMenuRequest, kMenuScenario);
-        break;
-      case kActMaxPlayers: {
-        const uint32_t n = LD32(base, kMatchMaxPlayers);
-        const uint32_t least = std::clamp(LD32(base, kPlayersHere), 2u, 4u);  // not below who is here
-        ST32(base, kMatchMaxPlayers, dir > 0 ? (n >= 4 ? least : n + 1) : (n <= least ? 4 : n - 1));
-        break;
-      }
-      case kActMission:
-        g_coop_mission = (g_coop_mission + dir + kCoopMissionCount) % kCoopMissionCount;
-        break;
-      case kActDifficulty:
-        g_coop_difficulty = (g_coop_difficulty + dir + kCoopDifficultyCount) % kCoopDifficultyCount;
-        break;
-      case kActRespawns:
-        g_coop_respawns = (g_coop_respawns + dir + kCoopRespawnCount) % kCoopRespawnCount;
-        break;
-      case kActPickups:
-        g_coop_separate_pickups = !g_coop_separate_pickups;
-        break;
-      case kActNone:
-        break;
-    }
-    if (rows[row].action != kActNone && (select || rows[row].action != kActScenario)) PlaySelectSound(ctx, base);
-  }
-  ST32(base, kLobbyHover, 0xFFFFFFFFu);
+  ge::coop::g_swallow_buttons = coop;
   ctx = entry;
+  __imp__sub_82100738(ctx, base);
+  ge::coop::g_swallow_buttons = false;
+  if (coop) {
+    ST32(base, kLobbyHover, 0xFFFFFFFFu);
+    ST32(base, kMenuRequest, kMenuLobby);
+  }
 }
 
 // The Scenario list (menu 20: draw sub_820FA7F0, update sub_82104AD0): seven
@@ -4074,6 +4729,17 @@ void ScenarioListUpdate(PPCContext& ctx, uint8_t* base, void (*game_update)(PPCC
 }
 }  // namespace ge
 
+namespace ge {
+// This mission and its difficulty, for the match menu's table (ge_coop_score.cpp).
+std::string CoopStageTitle(uint8_t* base) {
+  const uint32_t stage = LD32(base, 0x82423E00u), difficulty = LD32(base, 0x82F1E724u);
+  for (const CoopMission& m : kCoopMissions)
+    if (m.stage == stage)
+      return std::string(m.name) + (difficulty < kCoopDifficultyCount ? std::string(" - ") + kCoopDifficulties[difficulty] : "");
+  return "Co-op";
+}
+}  // namespace ge
+
 namespace ge::coop {
 LobbyChoice ReadLobbyChoice(PPCContext& ctx, uint8_t* base) {
   const PPCContext entry = ctx;
@@ -4096,6 +4762,8 @@ LobbyChoice ReadLobbyChoice(PPCContext& ctx, uint8_t* base) {
     c.difficulty = CoopVarDifficulty(v);
     c.respawns = kCoopRespawns[CoopVarRespawns(v)].count;
     c.shared_pickups = !CoopVarSeparatePickups(v);
+    c.friendly_fire = CoopVarFriendlyFire(v);
+    g_coop_session = c.on;
   }
   ctx = entry;
   return c;

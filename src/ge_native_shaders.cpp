@@ -3,6 +3,7 @@
 // Native renderer shader translation on the player's PC. See ge_native_shaders.h.
 
 #include "ge_native_shaders.h"
+#include "ge_shader_file.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -58,7 +59,8 @@ namespace {
 // Bumped whenever a translated shader changes: XenosRecomp fixes or patch_hlsl.
 // 2: bool-conditioned exec blocks (cexec bN) honour their condition.
 // 3: pixel shader inputs interpolated at the centroid under MSAA (centroid_inputs).
-constexpr int kTranslationVersion = 3;
+// 4: depth kept the other way round, worked out from w (precise_depth).
+constexpr int kTranslationVersion = 4;
 
 // XenosRecomp's shared definitions, prepended to every translated shader.
 constexpr char kShaderCommon[] =
@@ -173,6 +175,29 @@ void centroid_inputs(std::string& text) {
   }
 }
 
+// Depth the other way round (1 near, 0 far; g_reversed_z in ge_native_gpu.cpp).
+// c19 = on, near / (far - near), near * far / (far - near), tolerance. A vertex
+// on the game's projection gets its depth straight from w, which keeps the
+// digits 1 - near / w loses far away; anything else (menus, other projections,
+// a deliberate depth offset) keeps its own depth, turned round.
+void precise_depth(std::string& text) {
+  const std::string pos = "oPos.xy = oPos.xy * g_NativePosScale + g_NativePosOffset * oPos.w;";
+  for (size_t at = text.find(pos); at != std::string::npos; at = text.find(pos, at + pos.size()))
+    text.insert(at + pos.size(),
+                " if (g_NativeDepth.x != 0.0) { precise const float ge_off = (oPos.w - oPos.z) + (g_NativeDepth.y * oPos.w - "
+                "g_NativeDepth.z); oPos.z = abs(ge_off) <= g_NativeDepth.w * abs(oPos.w) ? g_NativeDepth.z - "
+                "g_NativeDepth.y * oPos.w : oPos.w - oPos.z; }");
+  // Pixel shaders that write depth themselves: turned round at every exit.
+  const std::string out = "out float oDepth : SV_Depth";
+  if (text.find(out) == std::string::npos) return;
+  replace_once(text, out, "out float ge_depth : SV_Depth");
+  text.insert(0, "static float oDepth = 0.0;\n");  // (main carries attributes on Direct3D 12: nothing fits right before it)
+  const std::string leave = "ge_depth = g_NativeDepth.x != 0.0 ? 1.0 - oDepth : oDepth; ";
+  for (size_t at = text.find("return;"); at != std::string::npos; at = text.find("return;", at + leave.size() + 7))
+    text.insert(at, "{ " + leave), text.insert(at + leave.size() + 9, " }");
+  text.insert(text.rfind('}'), "\t" + leave + "\n");
+}
+
 // The HLSL the renderer needs, as native/translate_shaders.ps1 makes it: the
 // spec constants and position scale/offset come from the shared constants
 // (c17.y, c18), alpha test is always compiled in (threshold 0 = off).
@@ -186,16 +211,19 @@ std::string patch_hlsl(std::string text, bool spirv) {
                  "#define g_NativeSpecConstants vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 276)\n"
                  "#define g_NativePosScale vk::RawBufferLoad<float2>(g_PushConstants.SharedConstants + 288)\n"
                  "#define g_NativePosOffset vk::RawBufferLoad<float2>(g_PushConstants.SharedConstants + 296)\n"
+                 "#define g_NativeDepth vk::RawBufferLoad<float4>(g_PushConstants.SharedConstants + 304)\n"
                  "#define g_SpecConstants() g_NativeSpecConstants");
     replace_once(text, "oPos.xy += g_HalfPixelOffset * oPos.w;",
                  "oPos.xy = oPos.xy * g_NativePosScale + g_NativePosOffset * oPos.w;");
+    precise_depth(text);
     return text;
   }
   replace_once(text, "float g_AlphaThreshold : packoffset(c17.x);",
                "float g_AlphaThreshold : packoffset(c17.x); \\\n    uint g_NativeSpecConstants : packoffset(c17.y); \\\n"
-               "    float2 g_NativePosScale : packoffset(c18.x); \\\n    float2 g_NativePosOffset : packoffset(c18.z);");
+               "    float2 g_NativePosScale : packoffset(c18.x); \\\n    float2 g_NativePosOffset : packoffset(c18.z); \\\n    float4 g_NativeDepth : packoffset(c19.x);");
   replace_once(text, "oPos.xy += g_HalfPixelOffset * oPos.w;",
                "oPos.xy = oPos.xy * g_NativePosScale + g_NativePosOffset * oPos.w;");
+  precise_depth(text);
   return text + "\nuint g_SpecConstants() { return g_NativeSpecConstants; }\n";
 }
 
@@ -304,6 +332,7 @@ struct Pool {
   std::condition_variable work, finished;
   std::deque<std::shared_ptr<Job>> queue;
   std::unordered_map<uint64_t, std::shared_ptr<Job>> jobs;  // queued, running or done
+  std::unordered_set<uint64_t> damaged;                     // cached files that can't be used: translated again
   bool started = false;
 
   void start() {
@@ -360,8 +389,10 @@ struct Pool {
       REXKRNL_WARN("GENATIVE shader {:016X}: compile failed: {}", job.hash, errors.substr(0, 400));
       return false;
     }
-    const std::string cb = std::to_string(cb_bytes(hlsl, vertex));
+    const uint32_t reads = cb_bytes(hlsl, vertex);
+    const std::string cb = std::to_string(reads), check = shader_file::CheckLine(dxil, reads);
     if (!write_file(file_name(job.hash, vertex, L"cbsize"), cb.data(), cb.size()) ||
+        !write_file(file_name(job.hash, vertex, job.spirv ? L"check.spv" : L"check.dxil"), check.data(), check.size()) ||
         !write_file(file_name(job.hash, vertex, job.spirv ? L"final.spv" : L"final.dxil"), dxil.data(), dxil.size()))
       return false;
     REXKRNL_INFO("GENATIVE shader {:016X} ({}) translated in {:.0f} ms", job.hash, vertex ? "vs" : "ps",
@@ -405,7 +436,7 @@ void Request(uint64_t hash, std::vector<uint8_t> container) {
     std::lock_guard lock(p.mutex);
     const uint64_t key = hash ^ (g_spirv.load() ? 0x5350495256ull : 0);
     if (p.jobs.count(key)) return;
-    if (file_exists(file_name(hash, vertex, FinalExtension()))) return;
+    if (!p.damaged.count(key) && file_exists(file_name(hash, vertex, FinalExtension()))) return;
     auto job = std::make_shared<Job>();
     job->hash = hash;
     job->spirv = g_spirv.load();
@@ -415,6 +446,51 @@ void Request(uint64_t hash, std::vector<uint8_t> container) {
     p.start();
   }
   p.work.notify_one();
+}
+
+bool ReadCached(uint64_t hash, bool vertex, std::vector<uint8_t>& code, uint32_t& cb_bytes) {
+  auto read = [](const std::wstring& path, std::vector<uint8_t>& out) {
+    FILE* f = open_file(path, L"rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    out.resize(size_t(std::max(0L, std::ftell(f))));
+    std::fseek(f, 0, SEEK_SET);
+    out.resize(std::fread(out.data(), 1, out.size(), f));
+    std::fclose(f);
+    return true;
+  };
+  const bool spirv = g_spirv.load();
+  if (!read(file_name(hash, vertex, FinalExtension()), code)) return false;
+  std::vector<uint8_t> text;
+  if (read(file_name(hash, vertex, L"cbsize"), text)) {
+    unsigned v = 0;
+    if (std::sscanf(std::string(text.begin(), text.end()).c_str(), "%u", &v) == 1) cb_bytes = std::min<uint32_t>(v, cb_bytes);
+  }
+  std::string check;
+  if (read(file_name(hash, vertex, spirv ? L"check.spv" : L"check.dxil"), text)) check = " " + std::string(text.begin(), text.end());
+  uint32_t checked = cb_bytes;
+  if (shader_file::Whole(code, spirv, check, checked)) {
+    cb_bytes = std::min(checked, cb_bytes);
+    return true;
+  }
+  // Request translates it again, over the damaged file.
+  Pool& p = pool();
+  bool first;
+  {
+    std::lock_guard lock(p.mutex);
+    first = p.damaged.insert(hash ^ (spirv ? 0x5350495256ull : 0)).second;
+  }
+  if (first) REXKRNL_WARN("GENATIVE shader {:016X}: its file in the cache is damaged, translating it again", hash);
+  return false;
+}
+
+void Refused(uint64_t hash, bool vertex) {
+  const bool spirv = g_spirv.load();
+  const std::wstring file = file_name(hash, vertex, FinalExtension());
+  if (file_exists(file_name(hash, vertex, spirv ? L"check.spv" : L"check.dxil")) || !file_exists(file)) return;
+  delete_file(file);
+  REXKRNL_WARN("GENATIVE shader {:016X}: the graphics driver refused it and its file has no checksum; the next start "
+               "translates it again", hash);
 }
 
 bool CompileDxil(const std::string& source, const wchar_t* profile, std::vector<uint8_t>& dxil, std::string& errors) {

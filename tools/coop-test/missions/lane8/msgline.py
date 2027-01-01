@@ -4,7 +4,7 @@ sys.path.insert(0, sys.argv[3])
 from lib8 import *
 import q1lib as q1
 wait_fp(P); settle(P)
-def lines(x): b = x.read(0x82F1F480, 1010); return [b[202 * i:202 * i + 200].decode('utf-16-be', 'replace').split('\0')[0].strip() for i in range(5)]
+def lines(x): b = x.read(0x830CCC80, 1010); return [b[202 * i:202 * i + 200].decode('utf-16-be', 'replace').split('\0')[0].strip() for i in range(5)]
 def q(x): return x.s32(0x82F1F958), x.s32(0x82F1F95C), [x.s32(player(x, i) + 4740) for i in (0, 1)]
 on = [True]
 def watch(x, n):

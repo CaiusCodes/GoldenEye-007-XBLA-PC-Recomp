@@ -15,8 +15,8 @@
 // file is first written beside its target as <name>.update-new; then each
 // target becomes <name>.update-old and the new file takes its name. Any error
 // in the second step renames everything back. The old files are deleted
-// afterwards; one still in use (this launcher's own exe) is deleted at the next
-// start, where an update cut off half-way is also put back: while both
+// afterwards; one still in use (this launcher's own exe) is moved into
+// resources\.update and deleted when the game or the launcher starts next, where an update cut off half-way is also put back: while both
 // *.update-new and *.update-old files are there, the second step had not
 // finished, so every old file goes back (RecoverInterruptedUpdate). This
 // launcher is replaced last. Adapted from the Perfect Dark XBLA PC port.
@@ -293,6 +293,18 @@ bool Install(const Paths& p, const fs::path& release, std::wstring* error) {
   return true;
 }
 
+// This running exe's old copy can be renamed but not deleted: it goes into
+// resources\.update, so the game's folder shows one GoldenEye 007.exe at once.
+// The game (ge_update_cleanup.h) or the next start removes that folder.
+void PutOldLauncherAway(const Paths& p) {
+  const fs::path old = WithSuffix(p.root / kGameExe, kOldSuffix), work = p.resources / L".update";
+  if (GetFileAttributesW(old.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+  std::error_code ec;
+  fs::create_directories(work, ec);
+  if (!MoveFileExW(old.c_str(), (work / L"old-launcher.tmp").c_str(), MOVEFILE_REPLACE_EXISTING))
+    Log(L"Update: the old launcher stays until the next start (error " + std::to_wstring(GetLastError()) + L")");
+}
+
 }  // namespace
 
 void RecoverInterruptedUpdate(const Paths& p) {
@@ -565,6 +577,7 @@ void UpdateWindow::Work() {
     return fail(L"The update could not be installed: " + why + L".");
   }
   fs::remove_all(work, ec);
+  PutOldLauncherAway(p_);
   Log(L"Update: installed v" + update::Widen(release.version) + L".");
   Set(Stage::Updated);
 }

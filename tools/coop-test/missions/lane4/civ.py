@@ -5,7 +5,7 @@ sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[3])
 from l4 import *
 P = Pair(sys.argv[2], sys.argv[3], sys.argv[4]); h, g = P.h, P.g; plan = sys.argv[5] if len(sys.argv) > 5 else ''
 SCI = tuple(int(v) for v in sys.argv[6].split(',')) if len(sys.argv) > 6 else (0x49, 0x4a, 0x4b, 0x54, 0x55)   # Facility: 51,52,53,54,55,58,59,60
-def count(x): return [x.u32(0x82F1FAB0 + 112 * i + 0x6C) for i in (0, 1)]
+def count(x): return [x.u32(0x830CC900 + 112 * i + 0x6C) for i in (0, 1)]
 def show(n): say(n, 'civilian counts [host Bond, guest Bond]: host PC', count(h), 'guest PC', count(g), 'dead', [hex(s) for s in SCI if is_dead(h, s)], '/', [hex(s) for s in SCI if is_dead(g, s)], flags(P))
 if plan: wait_fp(P); settle(P)
 if plan: together(P)

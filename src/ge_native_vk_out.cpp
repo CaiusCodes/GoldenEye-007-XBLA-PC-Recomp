@@ -29,6 +29,8 @@
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
+namespace ge::names { void Showing(uint32_t k); }  // ge_names.cpp
+
 namespace ge::native_vk {
 namespace {
 
@@ -711,6 +713,7 @@ void Present(uint32_t k, const void* constants, int backdrop_kind, const uint16_
     }
     s.fence_pending[i] = true;
     s.read_by[k] = int(i);
+    ge::names::Showing(k);
     return true;
   });
 }

@@ -111,6 +111,8 @@ REXCVAR_DEFINE_INT32(ge_coop_test_spawn, 0, "Debug",
 REXCVAR_DEFINE_INT32(ge_coop_test_text, -1, "Debug",
                      "Co-op online, tests only: the host shows this text id as a guard's script message (bottom line) "
                      "on every PC");
+REXCVAR_DEFINE_BOOL(ge_coop_test_spawn_unseen, false, "Debug",
+                    "Co-op online tests: ge_coop_test_spawn's guards only come where nobody sees them");
 REXCVAR_DEFINE_BOOL(ge_coop_test_spawn_at_bond, false, "Debug",
                     "Co-op online, tests only: ge_coop_test_spawn makes its copies beside the host's Bond");
 REXCVAR_DEFINE_INT32(ge_coop_test_firewall, 0, "Debug",
@@ -161,6 +163,7 @@ constexpr uint32_t kPlayerTable = ge::mp::kPlayerTable;
 constexpr uint32_t kCurrentPlayerIndex = 0x82F1FC70;
 constexpr uint32_t kObjectivePtrs = 0x82F1FC94;   // the 10 objectives' setup records (START, criteria.., END)
 constexpr uint32_t kObjectiveMaxIndex = 0x82424BB8;
+constexpr uint32_t kAlarmTimer = 0x82F34354u;     // > 0 while the alarm rings (sub_820DF4E0 on, sub_820DF548 off)
 constexpr uint32_t kStageFlags = 0x83062BC4;      // the level script's objective flags (N64 objectiveregisters1)
 constexpr uint32_t kInventory = 4744;             // player: inventory list (entry: +0 type, 2 = prop; +4 prop; +12 next)
 constexpr uint32_t kKeyAnalyzer = 4376;           // player: key analyzer used (COPY_ITEM objectives)
@@ -170,7 +173,7 @@ constexpr uint8_t kVersion = 17;
 enum : uint8_t { kHello = 1, kAck = 2, kGuards = 3, kHits = 4, kRemoved = 5, kBondDamage = 6, kObjState = 7, kObjReport = 8,
                  kObjHits = 9, kObjDestroyed = 10, kEvents = 11, kVehicles = 12, kResult = 13, kShare = 14,
                  kStats = 15, kIntro = 16, kTank = 17, kView = 18, kStuck = 19,
-                 kGuns = 20, kGot = 21 };
+                 kGuns = 20, kGot = 21, kScore = 22 };
 constexpr uint32_t kSceneCameraMode = 0x82F1F920;  // 7 in a closing scene
 constexpr uint32_t kGoldenEyeKey = 61;
 constexpr uint32_t kThrowingKnife = 3;
@@ -283,6 +286,9 @@ struct StuckEntry {
   uint8_t pos[12], mtx[64], stan[4], rooms[8];
   uint8_t embed[64];  // where it sits on that part
 };
+struct ScoreEntry {
+  uint16_t kills[4], deaths[4];
+};
 struct RemovedEntry {
   uint32_t prop;
   uint32_t frame;  // host level frame it was removed on
@@ -357,7 +363,8 @@ struct ObjStateEntry {
   uint32_t stage_flags;
   uint32_t flags;
   uint8_t status[10];
-  uint8_t count, pad;
+  uint8_t count;
+  uint8_t alarm;  // the host's alarm: 1 silent, 2 ringing (0: a host that does not say)
 };
 // Client -> host every 10 frames (header count = the client's player index):
 // the criteria flags its Bond set, the mission items (collect/deposit
@@ -371,7 +378,9 @@ struct ObjStateEntry {
 struct ObjReportEntry {
   uint32_t flags;
   uint32_t held;
-  uint8_t key, left, pad[2];
+  uint8_t key, left;
+  uint8_t alarm;  // 1: the alarm rings on this PC only (a camera saw its Bond)
+  uint8_t pad;
   uint32_t script_set;
 };
 // A client's damage to an object outside the game's damage table (sent 3
@@ -458,6 +467,7 @@ struct State {
     int sends_left;
   };
   std::vector<PendingHit> hits_out;
+  std::vector<DamageEntry> shots_in;  // host: teammates' shots that hit its own Bond
   uint32_t next_seq = 1;
   std::set<std::pair<uint32_t, uint32_t>> removals_done;  // client: (prop, host frame)
   // host: hits to apply this frame, hits already applied, guards removed lately
@@ -549,6 +559,9 @@ struct State {
   bool obj_known = false;                  // client: the host's objective state has come
   ObjStateEntry obj_state{};
   uint32_t script_written = 0;             // client: the level script flags as last written here
+  uint8_t alarm_host = 0;                  // client: the host's alarm as last taken over
+  bool alarm_ask = false;                  // client: rings here only, the host is asked to start it too
+  std::chrono::steady_clock::time_point alarm_differs{};  // client: since when it differs from the host's
   uint32_t script_pending = 0;             // client: flags this PC's scripts set, until the host has them
   bool level_left = false;                 // client: its game asked for the level's end
   int level_left_by = -1;                  // host: the first client whose game did
@@ -616,6 +629,10 @@ struct State {
   bool intro_group_skipped = false;
   uint32_t intro_after = 0;  // frames this PC's intro has been over
   bool stats_known = false;
+  // Guard kills and deaths for the match menu's table (host -> clients, kScore).
+  ScoreEntry score{};
+  bool score_known = false;
+  uint32_t score_sent_at = 0;  // host: the level frame
   uint32_t rejected = 0;  // packets or entries refused (wrong sender, bad values)
   // when each PC (0 = the host, on a client) was last heard, and whether its
   // silence was reported
@@ -1067,14 +1084,17 @@ bool Near(const uint8_t* a, const uint8_t* b) {  // not moved to another place a
     if (!(std::fabs(BeFloat(a + 4 * i) - BeFloat(b + 4 * i)) < 200.f)) return false;
   return true;
 }
-// An animation's frame (slot: its animation, +8 frame, +0x20 speed) between two
-// updates; as it is when the animation changed or its frame jumped.
-float FrameBetween(uint8_t* base, const uint8_t* at, const uint8_t* to, float t) {
-  const float a = BeFloat(at + 8), b = BeFloat(to + 8);
+// An animation's frame between two updates; as it is when the animation changed or
+// its frame jumped. The slot: the animation, then flags and the frame for a
+// model's first one, the frame at once for the second (the one it comes from:
+// read at +8 like the first, its place between two frames was taken for the
+// frame, and every change of movement began with a jump; 2026-12-30).
+float FrameBetween(uint8_t* base, const uint8_t* at, const uint8_t* to, float t, uint32_t frame = 8) {
+  const float a = BeFloat(at + frame), b = BeFloat(to + frame);
   uint32_t anim;
   std::memcpy(&anim, at, 4);
   anim = __builtin_bswap32(anim);
-  if (std::memcmp(at, to, 8) != 0 || a == b || !std::isfinite(a) || !std::isfinite(b) || !GuestAddrOk(anim)) return a;
+  if (std::memcmp(at, to, frame) != 0 || a == b || !std::isfinite(a) || !std::isfinite(b) || !GuestAddrOk(anim)) return a;
   const float length = float(LD32(base, anim + 4) >> 16);
   float d = b - a;
   if ((base[anim + 7] & 1) && length > 0 && std::fabs(d) > length / 2) d += d > 0 ? -length : length;
@@ -1083,6 +1103,24 @@ float FrameBetween(uint8_t* base, const uint8_t* at, const uint8_t* to, float t)
   if (length > 0 && v < 0) v += length;
   if (length > 0 && v >= length) v -= length;
   return v;
+}
+
+// The game works out a guard's place anew from his root data: between the places
+// of the two key frames round his animation's frame (+0x34 to +0x24, facing +0x30
+// to +0x20; +0x4C to +0x40 for the animation he comes from), height from the
+// ground. Those belong to the update's own frame: on a frame between two updates
+// they put him a key frame back every other picture, so he shook (Boris in
+// Bunker 1, everyone who walks; 2026-12-30). Both ends on the place between the
+// updates: it comes out as that, whatever the frame.
+void RootAt(uint8_t* root) {
+  const float ground = BeFloat(root + 0x04), y = BeFloat(root + 0x0C);
+  if (!std::isfinite(ground) || !std::isfinite(y)) return;
+  for (const uint32_t at : {0x24u, 0x34u, 0x40u, 0x4Cu}) {
+    std::memcpy(root + at, root + 0x08, 12);
+    PutFloat(root + at + 4, y - ground);
+  }
+  std::memcpy(root + 0x20, root + 0x14, 4);
+  std::memcpy(root + 0x30, root + 0x14, 4);
 }
 
 void Receive(uint8_t* base) {
@@ -1160,7 +1198,7 @@ void Receive(uint8_t* base) {
         ++g.rejected;
         static int logged = 0;
         const uint32_t ip = ntohl(from.sin_addr.s_addr);
-        if (logged++ < 10)
+        if (logged++ < ge::coop::LogLimit(10))
           REXKRNL_WARN("GECOOP net: join as player {} from {}.{}.{}.{} refused", player, ip >> 24, (ip >> 16) & 255,
                        (ip >> 8) & 255, ip & 255);
         continue;
@@ -1200,7 +1238,7 @@ void Receive(uint8_t* base) {
       for (uint16_t i = 0; i < h.count; ++i) {
         HitEntry e;
         std::memcpy(&e, buf.data() + sizeof(Header) + i * sizeof(HitEntry), sizeof(e));
-        if (e.shooter != sender || !GuestAddrOk(e.prop)) {
+        if (e.shooter != sender || (e.hitpart == kBondPart ? e.prop > 3 : !GuestAddrOk(e.prop))) {
           ++g.rejected;
           continue;
         }
@@ -1227,6 +1265,8 @@ void Receive(uint8_t* base) {
         // A script text the host printed more than 5 s ago (sent again after
         // the connection stopped for a while): too late to show.
         if (e.kind == kEvText && h.frame - uint32_t(e.c) > 300) continue;
+        // A cry of its own hits this PC played at once; one half a second old is too late.
+        if ((e.kind == kEvCry || e.kind == kEvThud) && (e.a == LocalPlayerIndex(base) || h.frame - uint32_t(e.b) > 30)) continue;
         g.events_in.push_back({e, LD32(base, kLevelFrame)});
       }
       // Every one before `oldest` is no longer sent; then those that have come.
@@ -1302,6 +1342,10 @@ void Receive(uint8_t* base) {
         g.intro_group = progress;
         g.intro_group_skipped = g.intro_group_skipped || skipped;
       }
+    } else if (!g.host && h.type == kScore) {
+      if (size_t(n) < sizeof(Header) + sizeof(g.score)) continue;
+      std::memcpy(&g.score, buf.data() + sizeof(Header), sizeof(g.score));
+      g.score_known = true;
     } else if (!g.host && h.type == kStats) {
       if (size_t(n) < sizeof(Header) + sizeof(g.host_stats)) continue;
       std::memcpy(g.host_stats, buf.data() + sizeof(Header), sizeof(g.host_stats));
@@ -1608,6 +1652,14 @@ void HostSend(uint8_t* base) {
 // the current player (damage scaling, stats and kill credit go to them).
 void HostApplyHit(PPCContext& frame_ctx, uint8_t* base, const HitEntry& hit) {
   const uint32_t prop = hit.prop;
+  if (hit.hitpart == kBondPart) {  // friendly fire
+    if (!FriendlyFire() || prop > 3 || prop == hit.shooter) return;
+    float v[3];
+    std::memcpy(v, hit.vec, sizeof(v));
+    if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || v[0] <= 0.f) return;
+    NetBondShot(base, int(prop), v[0], v[1], v[2]);
+    return;
+  }
   if (prop < 0x82000000u || prop >= 0x84000000u || base[prop] != 3) return;
   const auto sp = g.spawn_of.find(prop);
   if ((sp != g.spawn_of.end() ? sp->second : 0u) != hit.spawn) return;  // another guard there now
@@ -1626,13 +1678,15 @@ void HostApplyHit(PPCContext& frame_ctx, uint8_t* base, const HitEntry& hit) {
   ctx.r5.u64 = hit.has_vec ? args : 0;
   ctx.r6.s64 = hit.weapon;
   ctx.r7.s64 = hit.isplayer;
-  if (hit.hitpart == kBlastPart) {
+  if (hit.hitpart == kBlastPart) {  // that client plays no cry of its own for a blast
     ctx.r4.u64 = args;
     ctx.f1.f64 = double(hit.weapon) / 1000.0;
     ctx.r6.s64 = 1;
     sub_82129610(ctx, base);
   } else {
+    g_hit_shooter = hit.shooter;
     sub_82128FA8(ctx, base);
+    g_hit_shooter = -1;
   }
   ctx.r3.u64 = saved_player;
   sub_820C9B40(ctx, base);
@@ -1657,6 +1711,25 @@ void HostSendDamage(uint8_t* base) {
   g.damage_out.erase(std::remove_if(g.damage_out.begin(), g.damage_out.end(),
                                     [](const State::PendingDamage& d) { return d.sends_left <= 0; }),
                      g.damage_out.end());
+}
+
+// Host: the players' guard kills and deaths, twice a second and at a change.
+// A client with an older version leaves the packet alone.
+void HostSendScore(uint8_t* base) {
+  ScoreEntry now{};
+  for (int i = 0; i < 4; ++i) {
+    now.kills[i] = uint16_t(std::min(BondKills(i), 65535u));
+    now.deaths[i] = uint16_t(std::min(BondDeaths(i), 65535u));
+  }
+  const uint32_t frame = LD32(base, kLevelFrame);
+  if (std::memcmp(&now, &g.score, sizeof(now)) == 0 && frame - g.score_sent_at < 30) return;
+  g.score = now;
+  g.score_sent_at = frame;
+  uint8_t pkt[sizeof(Header) + sizeof(now)];
+  const Header h = MakeHeader(base, kScore, 1);
+  std::memcpy(pkt, &h, sizeof(h));
+  std::memcpy(pkt + sizeof(h), &now, sizeof(now));
+  for (auto& [player, addr] : g.clients) SendTo(addr, pkt, sizeof(pkt));
 }
 
 // Client: a guard on the host hit this PC's Bond. Apply it with the game's own
@@ -1786,7 +1859,7 @@ void TestSpawn(PPCContext& frame_ctx, uint8_t* base) {
   test_frame = LD32(base, kLevelFrame);
   if (test_list == 0) test_list = LD32(base, src + 260);
   ctx.r8.u64 = test_list;
-  ctx.r9.u64 = 0x10;
+  ctx.r9.u64 = REXCVAR_GET(ge_coop_test_spawn_unseen) ? 0 : 0x10;
   sub_821272D0(ctx, base);
   const uint32_t made = ctx.r3.u32;
   REXKRNL_INFO("GECOOP test: copy of guard {:08X} (body {}) made at {:08X}, {} more", best, base[src + 15], made,
@@ -1905,6 +1978,7 @@ void ClientSendObjectives(uint8_t* base) {
   r.key = LD32(base, player + kKeyAnalyzer) != 0;
   r.script_set = g.script_pending;
   r.left = g.level_left ? 1 : 0;
+  r.alarm = g.alarm_ask ? 1 : 0;
   std::array<uint8_t, sizeof(Header) + sizeof(ObjReportEntry)> pkt;
   const Header h = MakeHeader(base, kObjReport, uint16_t(me));
   std::memcpy(pkt.data(), &h, sizeof(h));
@@ -1950,6 +2024,38 @@ void ClientApplyObjectives(uint8_t* base) {
   SetObjFlags(base, g.obj_state.flags);
 }
 
+// Client: ring the alarm when the host's rings. Guards press the buttons on
+// the host only, so a client heard no siren, and scripts that wait for the
+// alarm (Bunker 1's music) never went on there. A Bond's press of a button is
+// used on every PC by itself (kShareSwitch); one second is left for it.
+void ClientAlarm(PPCContext& ctx, uint8_t* base) {
+  if (!g.obj_known || g.obj_state.alarm == 0) return;
+  const bool here = int32_t(LD32(base, kAlarmTimer)) > 0, there = g.obj_state.alarm == 2;
+  const auto now = std::chrono::steady_clock::now();
+  if (here == there) {
+    g.alarm_host = g.obj_state.alarm;
+    g.alarm_differs = {};
+    g.alarm_ask = false;
+    return;
+  }
+  if (g.alarm_differs == std::chrono::steady_clock::time_point{}) g.alarm_differs = now;
+  const bool changed = g.obj_state.alarm != g.alarm_host;
+  // (An alarm that stops by itself after 30 s may do so here a moment earlier.)
+  if (!changed && now - g.alarm_differs < std::chrono::seconds(there ? 3 : 1)) return;
+  if (here && !changed) {
+    if (!g.alarm_ask) REXKRNL_INFO("GECOOP alarm: rings on this PC only; the host is asked to start it");
+    g.alarm_ask = true;
+    return;
+  }
+  GuestFrame frame(ctx);
+  if (there) sub_820DF4E0(ctx, base);
+  else sub_820DF548(ctx, base);
+  g.alarm_host = g.obj_state.alarm;
+  g.alarm_differs = {};
+  g.alarm_ask = false;
+  REXKRNL_INFO("GECOOP alarm: {} here, as on the host", there ? "rings" : "silent");
+}
+
 // Host: fold the clients' reports in, work out every objective and send it all.
 void HostObjectives(PPCContext& frame_ctx, uint8_t* base) {
   g.remote_held.clear();
@@ -1963,6 +2069,12 @@ void HostObjectives(PPCContext& frame_ctx, uint8_t* base) {
       REXKRNL_INFO("GECOOP objectives: player {}'s level script set flags {:08X}; set here too", player, add);
     }
     r.script_set = 0;
+    if (r.alarm && int32_t(LD32(base, kAlarmTimer)) <= 0) {
+      GuestFrame frame(frame_ctx);
+      sub_820DF4E0(frame_ctx, base);
+      REXKRNL_INFO("GECOOP alarm: player {} set it off; rings here too", player);
+    }
+    r.alarm = 0;
     if (r.left && player >= 0 && player < 4) g.level_left_from[player] = true;
     if (r.left && g.level_left_by < 0) {
       g.level_left_by = player;
@@ -1977,6 +2089,7 @@ void HostObjectives(PPCContext& frame_ctx, uint8_t* base) {
   e.flags = LocalObjFlags(base);
   const int32_t count = std::clamp(int32_t(LD32(base, kObjectiveMaxIndex)) + 1, 0, 10);
   e.count = uint8_t(count);
+  e.alarm = int32_t(LD32(base, kAlarmTimer)) > 0 ? 2 : 1;
   {
     GuestFrame frame(frame_ctx);
     PPCContext& ctx = frame_ctx;
@@ -2430,12 +2543,29 @@ void ApplyEvents(PPCContext& frame_ctx, uint8_t* base) {
         ctx.r5.s64 = e.b;
         sub_82127680(ctx, base);
         break;
+      case kEvCry:
+        ctx.r3.u64 = chr;
+        sub_82121F40(ctx, base);
+        break;
+      case kEvThud: {  // as sub_8212AAD0 plays it: the next of 11 sounds, at the guard
+        static uint32_t next = 0;
+        ctx.r3.u64 = LD32(base, 0x83064DE0u);
+        ctx.r4.u64 = 123 + next++ % 11;
+        ctx.r5.u64 = 0;
+        ctx.r6.u64 = LD32(base, 0x83064DE8u);
+        ctx.r7.u64 = 0x82006F44u;  // the game's source file and line
+        ctx.r8.u64 = 4776;
+        sub_82144920(ctx, base);
+        ctx.r4.u64 = m->second + 12;
+        sub_820DD8D8(ctx, base);
+        break;
+      }
       default:
         break;
     }
     ++g.events_applied;
     static int logged = 0;
-    if (logged++ < 80)
+    if (logged++ < ge::coop::LogLimit(80))
       REXKRNL_INFO("GECOOP net: guard event {} ({}, {}, {}) from the host done on {:08X}", int(e.kind), e.a, e.b, e.c,
                    m->second);
   }
@@ -2464,7 +2594,7 @@ void NetHostGuardEvent(uint8_t* base, uint32_t chr, GuardEventKind kind, int32_t
   g.events_out.push_back({e, LD32(base, kLevelFrame)});
   g.events_new = true;
   static int logged = 0;
-  if (logged++ < 80)
+  if (logged++ < ge::coop::LogLimit(80))
     REXKRNL_INFO("GECOOP net: guard {:08X} (spawn {}) event {} ({}, {}, {})", prop, e.spawn, int(kind), a, b, c);
 }
 
@@ -2482,16 +2612,16 @@ void NetHostText(uint8_t* base, uint32_t id, bool top, bool level) {
                top ? "top" : "bottom");
 }
 
-void NetHostSceneCommand(uint8_t* base, uint32_t chr, uint32_t command) {
+bool NetHostSceneCommand(uint8_t* base, uint32_t chr, uint32_t command) {
   const uint32_t prop = LD32(base, chr + 24);
-  if (!NetIsHost() || prop == 0 || base[prop] != 3) return;  // a level script, or a Bond's
+  if (!NetIsHost() || prop == 0 || base[prop] != 3) return false;  // a level script, or a Bond's
   uint32_t size;
   switch (base[command]) {
     case 0xC4: size = 4; break;
     case 0xD5: size = 6; break;
     case 0xDA:
     case 0xDB: size = 1; break;
-    default: return;
+    default: return false;
   }
   EventEntry e{};
   e.seq = g.next_event_seq++;
@@ -2506,6 +2636,7 @@ void NetHostSceneCommand(uint8_t* base, uint32_t chr, uint32_t command) {
   g.events_out.push_back({e, LD32(base, kLevelFrame)});
   g.events_new = true;
   REXKRNL_INFO("GECOOP net: closing scene command {:02X} of guard {:08X}, sent to the clients", bytes[0], prop);
+  return true;
 }
 
 void NetHostObjectToPad(uint8_t* base, uint32_t prop, int32_t pad) {
@@ -2589,8 +2720,8 @@ bool NetApplyVehicle(PPCContext& ctx, uint8_t* base, uint32_t prop) {
     Between(e.root, to->root, t, sizeof(e.root) / 4, true);
     if ((e.has_model & 2) && (to->has_model & 2)) {
       next[0] = FrameBetween(base, e.anim, to->anim, t);
-      next[1] = FrameBetween(base, e.anim + kAnimSlot, to->anim + kAnimSlot, t);
-      if (std::memcmp(e.anim + kAnimSlot, to->anim + kAnimSlot, 8) == 0) Between(e.anim + kAnimBlend, to->anim + kAnimBlend, t, 1);
+      next[1] = FrameBetween(base, e.anim + kAnimSlot, to->anim + kAnimSlot, t, 4);
+      if (std::memcmp(e.anim + kAnimSlot, to->anim + kAnimSlot, 4) == 0) Between(e.anim + kAnimBlend, to->anim + kAnimBlend, t, 1);
       moved = true;
     }
   }
@@ -2730,7 +2861,7 @@ void NetObjectDamaged(uint8_t* base, uint32_t obj, double damage, const uint8_t*
   if (!ObjectProp(base, prop)) return;
   if (int32_t(LD32(base, prop + 56)) < 0) {
     static int logged = 0;
-    if (logged++ < 20)
+    if (logged++ < ge::coop::LogLimit(20))
       REXKRNL_WARN("GECOOP net: hit on object {:08X} (type {}) has no number for the host; it stays here only", prop,
                    base[obj + 3]);
     return;
@@ -3223,6 +3354,8 @@ bool NetTankDrivenElsewhere() {
   return g_net && g.tank_in_valid && g.tank_in.driving != 0 && TankAge() < 0.5;
 }
 
+bool NetDrivesTank(int player) { return NetTankDrivenElsewhere() && int(g.tank_in.origin) == player; }
+
 bool NetApplyTank(PPCContext& ctx, uint8_t* base, uint32_t prop) {
   if (!g_net || !g.tank_in_valid || g.tank_in.prop != prop || base[prop] != 1) return false;
   if (TankAge() > (g.tank_in.driving ? 0.5 : 1.5)) return false;
@@ -3352,6 +3485,8 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
                    sent ? "sent to its PC" : "applied here");
     }
     for (const HitEntry& hit : g.hits_in) HostApplyHit(ctx, base, hit);
+    for (const DamageEntry& d : g.shots_in) ClientApplyDamage(ctx, base, d);  // on the host's own Bond
+    g.shots_in.clear();
     g.hits_in.clear();
     TestSpawn(ctx, base);
     if (REXCVAR_GET(ge_coop_test_text) >= 0) {
@@ -3362,6 +3497,7 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
     }
     HostSend(base);
     HostSendDamage(base);
+    HostSendScore(base);
   } else {
     PlayFrame();
     ResolveGuards(ctx, base);
@@ -3415,6 +3551,7 @@ void NetFrame(PPCContext& ctx, uint8_t* base) {
     if (frame % 6 == 3) HostGuns(ctx, base);
   } else {
     ClientApplyObjectives(base);
+    ClientAlarm(ctx, base);
     if (frame % 10 == 5) ClientSendObjectives(base);
   }
   if (!g.host && (!g.acked ? frame % 15 == 0 : frame % 120 == 0)) {
@@ -3516,11 +3653,12 @@ bool NetApplyGuard(PPCContext& ctx, uint8_t* base, uint32_t prop) {
       Between(e.pos, to->pos, t, 3);
       Between(e.root + 0x04, to->root + 0x04, t, 4);        // ground, position
       Between(e.root + 0x14, to->root + 0x14, t, 1, true);  // facing
+      RootAt(e.root);
       Between(e.ground, to->ground, t, sizeof(e.ground) / 4);
     }
     next[0] = FrameBetween(base, e.anim, to->anim, t);
-    next[1] = FrameBetween(base, e.anim + kAnimSlot, to->anim + kAnimSlot, t);
-    if (std::memcmp(e.anim, to->anim, 8) == 0 && std::memcmp(e.anim + kAnimSlot, to->anim + kAnimSlot, 8) == 0)
+    next[1] = FrameBetween(base, e.anim + kAnimSlot, to->anim + kAnimSlot, t, 4);
+    if (std::memcmp(e.anim, to->anim, 8) == 0 && std::memcmp(e.anim + kAnimSlot, to->anim + kAnimSlot, 4) == 0)
       Between(e.anim + kAnimBlend, to->anim + kAnimBlend, t, 1);
     moved = true;
   }
@@ -3726,8 +3864,52 @@ bool NetHostBondDamage(uint8_t* base, int player, double amount, double dir1, do
   g.damage_out.push_back(d);
   ++g.damage_sent;
   static int logged = 0;
-  if (logged++ < 40) REXKRNL_INFO("GECOOP net: guard hit player {} for {:.3f}, sent to its PC", player, amount);
+  if (logged++ < ge::coop::LogLimit(40)) REXKRNL_INFO("GECOOP net: guard hit player {} for {:.3f}, sent to its PC", player, amount);
   return true;
+}
+
+// Friendly fire: this PC's Bond shot another PC's Bond, or (on the host) a guest's
+// shot arrived. The hit is worked out once, on the shooter's PC; the damage is
+// taken once, on the PC of the Bond that was hit, with the call a guard's hit
+// uses. That message is as old as co-op, so a Bond on v0.9.11 is hurt too; its
+// own shots at the others are dropped on its PC, as in that version.
+void NetBondShot(uint8_t* base, int player, double amount, double dir1, double dir2) {
+  if (!g_net || !g.role_known || player < 0 || player > 3) return;
+  if (g.host) {
+    // Every Bond's shots and blasts at another come through here. A guest's PC
+    // can't tell them from a guard's hit, so the host leaves them out.
+    if (SafeFromMates(base, player)) return;
+    if (player == LocalPlayerIndex(base)) {
+      DamageEntry d{};
+      d.player = uint8_t(player);
+      d.amount = float(amount), d.dir1 = float(dir1), d.dir2 = float(dir2);
+      d.credited = player;  // as a guard's hit: the match then tells the others about it
+      d.kind = 1;
+      g.shots_in.push_back(d);
+    } else {
+      NetHostBondDamage(base, player, amount, dir1, dir2, player, 1);
+    }
+    return;
+  }
+  State::PendingHit p{};
+  p.e.seq = g.next_seq++;
+  p.e.prop = uint32_t(player);
+  p.e.hitpart = kBondPart;
+  p.e.shooter = uint8_t(LocalPlayerIndex(base));
+  p.e.has_vec = 1;
+  const float v[3] = {float(amount), float(dir1), float(dir2)};
+  std::memcpy(p.e.vec, v, sizeof(v));
+  p.sends_left = 3;
+  g.hits_out.push_back(p);
+}
+
+bool NetScore(uint32_t (&kills)[4], uint32_t (&deaths)[4]) {
+  const bool sent = g.role_known && !g.host && g.score_known;
+  for (int i = 0; i < 4; ++i) {
+    kills[i] = sent ? g.score.kills[i] : BondKills(i);
+    deaths[i] = sent ? g.score.deaths[i] : BondDeaths(i);
+  }
+  return sent || NetIsHost();
 }
 
 }  // namespace ge::coop

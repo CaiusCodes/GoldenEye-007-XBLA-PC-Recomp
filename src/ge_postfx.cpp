@@ -8,6 +8,9 @@
 // dedicated shader pass and are intentionally out of scope here.
 
 #include "ge_postfx.h"
+#include "ge_speedrun.h"
+#include "ge_names.h"
+#include "ge_report.h"
 
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
@@ -52,6 +55,16 @@ REXCVAR_DEFINE_DOUBLE(ge_backdrop_window_aspect, 0.0, "Transient",
 
 REXCVAR_DEFINE_BOOL(ge_show_fps, false, "Video",
                     "Show the game's frame rate in the top-left corner");
+// Crosshair (Gameplay page): shown when not aiming.
+REXCVAR_DEFINE_STRING(ge_crosshair, "off", "Gameplay", "Crosshair when not aiming: off, dot, cross or circle")
+    .allowed({"off", "dot", "cross", "circle"});
+REXCVAR_DEFINE_STRING(ge_crosshair_color, "white", "Gameplay",
+                      "Crosshair colour: white, green, red, yellow, cyan, pink or orange")
+    .allowed({"white", "green", "red", "yellow", "cyan", "pink", "orange"});
+REXCVAR_DEFINE_DOUBLE(ge_crosshair_size, 1.0, "Gameplay", "Crosshair size (1 = normal)").range(0.5, 3.0);
+REXCVAR_DEFINE_DOUBLE(ge_crosshair_thickness, 1.0, "Gameplay", "Crosshair line thickness (1 = normal)")
+    .range(0.5, 3.0);
+REXCVAR_DEFINE_BOOL(ge_crosshair_outline, true, "Gameplay", "Dark edge around the crosshair, for bright places");
 
 namespace ge {
 bool BackdropActiveNow();  // ge_native_menu.cpp: the desk goes behind this frame
@@ -188,7 +201,7 @@ static ImFont* g_overlay_font = nullptr;
 
 void AddOverlayFont(ImFontAtlas* atlas) {
   if (!atlas) return;
-  static const ImWchar kRanges[] = {0x0020, 0x007E, 0};
+  static const ImWchar kRanges[] = {0x0020, 0x007E, 0x00A0, 0x017F, 0x2013, 0x201D, 0};  // and accented letters
   ImFontConfig config;
   config.OversampleH = config.OversampleV = 2;
 #if defined(_WIN32)
@@ -217,7 +230,9 @@ uint32_t GuestPresentCount();  // ge_hooks.cpp: frames the game has presented
 void GuestFrameTimes(double window_ms, std::vector<double>& out);  // ge_hooks.cpp
 uint64_t NativePicturesShown();  // ge_native_gpu.cpp: new pictures sent to the screen so far (repeats left out)
 bool NativeFrameRateOn();        // ge_native_gpu.cpp: Frame Rate above 60 now
-int CenterDots(float (&at)[4][2]);  // ge_hooks.cpp: Centre Dot is on and a player is in control
+int Crosshairs(float (&at)[4][2]);  // ge_hooks.cpp: where the shots of the players in control go
+bool CrosshairPageOpen();           // ge_native_menu.cpp
+bool MenuPointInWindow(float w, float h, float menu_x, float menu_y, float& x, float& y);  // ge_hooks.cpp
 bool MenuCrosshairInWindow(float w, float h, float& x, float& y, float& unit_px);  // ge_hooks.cpp
 namespace coop {
 bool SpectateHint(std::string& title, std::string& line);  // ge_coop_spectate.cpp: who this PC watches
@@ -303,27 +318,72 @@ void DrawSpectate(float W, float H) {
               line.c_str());
 }
 
-// Centre Dot: a small white dot at the centre of the picture, with a faint
-// dark edge so it shows on snow and sky. Shots go there when not aiming only
-// while the gun is not swaying: with Weapon Sway on (ge_gun_sway), turning
-// drifts the aim point off the centre (issue #26).
-void DrawCenterDot(float W, float H) {
+// Crosshair: a dot, a cross or a circle where the shots go when not aiming, with a
+// dark edge so it shows on snow and sky.
+void DrawCrosshairAt(ImDrawList* dl, ImVec2 c, float H, const std::string& shape) {
+  static constexpr struct { const char* name; ImU32 color; } kColors[] = {
+      {"white", IM_COL32(255, 255, 255, 235)}, {"green", IM_COL32(60, 255, 80, 235)},
+      {"red", IM_COL32(255, 50, 40, 235)},     {"yellow", IM_COL32(255, 230, 40, 235)},
+      {"cyan", IM_COL32(60, 235, 255, 235)},   {"pink", IM_COL32(255, 90, 220, 235)},
+      {"orange", IM_COL32(255, 150, 30, 235)}};
+  ImU32 color = kColors[0].color;
+  const std::string chosen = rex::cvar::GetFlagByName("ge_crosshair_color");
+  for (const auto& k : kColors)
+    if (chosen == k.name) color = k.color;
+  const float unit = std::max(2.0f, H * 0.0025f);  // the dot's radius
+  const float size = unit * static_cast<float>(REXCVAR_GET(ge_crosshair_size));
+  const float thick = unit * static_cast<float>(REXCVAR_GET(ge_crosshair_thickness));
+  const float edge = REXCVAR_GET(ge_crosshair_outline) ? std::max(1.0f, H / 1080.0f) : 0.0f;
+  c = ImVec2(std::floor(c.x) + 0.5f, std::floor(c.y) + 0.5f);
+  if (shape == "dot") {
+    if (edge > 0.0f) dl->AddCircleFilled(c, size + edge, IM_COL32(0, 0, 0, 110), 16);
+    dl->AddCircleFilled(c, size, color, size > 5.0f ? 32 : 16);
+  } else if (shape == "cross") {
+    // Whole pixels, an odd number across, so the four arms are alike and sharp.
+    const float half = std::floor(thick * 0.4f) + 0.5f;
+    const float gap = std::max(half + 1.0f, std::round(size * 1.6f) + 0.5f);
+    const float end = gap + std::max(3.0f, std::round(size * 3.2f));
+    const ImVec2 arms[4][2] = {{{c.x - end, c.y - half}, {c.x - gap, c.y + half}},
+                               {{c.x + gap, c.y - half}, {c.x + end, c.y + half}},
+                               {{c.x - half, c.y - end}, {c.x + half, c.y - gap}},
+                               {{c.x - half, c.y + gap}, {c.x + half, c.y + end}}};
+    if (edge > 0.0f)
+      for (const auto& a : arms)
+        dl->AddRectFilled(ImVec2(a[0].x - edge, a[0].y - edge), ImVec2(a[1].x + edge, a[1].y + edge),
+                          IM_COL32(0, 0, 0, 160));
+    for (const auto& a : arms) dl->AddRectFilled(a[0], a[1], color);
+  } else if (shape == "circle") {
+    const float radius = size * 4.0f, line = std::max(1.0f, thick * 0.8f);
+    if (edge > 0.0f) dl->AddCircle(c, radius, IM_COL32(0, 0, 0, 160), 48, line + edge * 2.0f);
+    dl->AddCircle(c, radius, color, 48, line);
+  }
+}
+
+void DrawCrosshairs(float W, float H) {
+  const std::string shape = rex::cvar::GetFlagByName("ge_crosshair");
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  if (ge::CrosshairPageOpen()) {  // its settings page: how it looks, on half dark, half bright
+    float x0, y0, x1, y1;
+    if (!ge::MenuPointInWindow(W, H, 110.0f, 256.0f, x0, y0) || !ge::MenuPointInWindow(W, H, 250.0f, 318.0f, x1, y1))
+      return;
+    const float mid = std::floor((x0 + x1) * 0.5f);
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(mid, y1), IM_COL32(52, 56, 60, 255));
+    dl->AddRectFilled(ImVec2(mid, y0), ImVec2(x1, y1), IM_COL32(205, 210, 215, 255));
+    DrawCrosshairAt(dl, ImVec2((x0 + mid) * 0.5f, (y0 + y1) * 0.5f), H, shape);
+    DrawCrosshairAt(dl, ImVec2((mid + x1) * 0.5f, (y0 + y1) * 0.5f), H, shape);
+    return;
+  }
+  if (shape == "off") return;
   float at[4][2];
-  const int dots = ge::CenterDots(at);
-  if (dots == 0) return;
+  const int count = ge::Crosshairs(at);
+  if (count == 0) return;
   // The picture inside the window (bars where the shapes differ).
   float ax = static_cast<float>(std::atoi(rex::cvar::GetFlagByName("present_aspect_x").c_str()));
   float ay = static_cast<float>(std::atoi(rex::cvar::GetFlagByName("present_aspect_y").c_str()));
   if (ax <= 0.0f || ay <= 0.0f) { ax = 16.0f; ay = 9.0f; }
   const float pw = std::min(W, H * ax / ay), ph = std::min(H, W * ay / ax);
-  ImDrawList* dl = ImGui::GetForegroundDrawList();
-  const float r = std::max(2.0f, H * 0.0025f);
-  for (int i = 0; i < dots; ++i) {
-    const ImVec2 c(std::floor((W - pw) * 0.5f + pw * at[i][0]) + 0.5f,
-                   std::floor((H - ph) * 0.5f + ph * at[i][1]) + 0.5f);
-    dl->AddCircleFilled(c, r + 1.0f, IM_COL32(0, 0, 0, 110), 16);
-    dl->AddCircleFilled(c, r, IM_COL32(255, 255, 255, 235), 16);
-  }
+  for (int i = 0; i < count; ++i)
+    DrawCrosshairAt(dl, ImVec2((W - pw) * 0.5f + pw * at[i][0], (H - ph) * 0.5f + ph * at[i][1]), H, shape);
 }
 }  // namespace
 
@@ -332,8 +392,11 @@ void BackdropBars::OnDraw(ImGuiIO& io) {
   if (W <= 0.0f || H <= 0.0f) return;
   DrawMatchStarting(W, H);
   DrawFps(W, H);
-  DrawCenterDot(W, H);
+  ge::speedrun::Draw(W, H, g_overlay_font ? g_overlay_font : ImGui::GetFont());
+  ge::names::Draw(W, H, g_overlay_font ? g_overlay_font : ImGui::GetFont());
+  DrawCrosshairs(W, H);
   DrawSpectate(W, H);
+  ge::report::Draw(W, H, g_overlay_font ? g_overlay_font : ImGui::GetFont());
   const float window = W / H;
   // Where the presenter shows the front end's picture (16:9, or the
   // present_aspect_x/y override), centred with bars on the long side.

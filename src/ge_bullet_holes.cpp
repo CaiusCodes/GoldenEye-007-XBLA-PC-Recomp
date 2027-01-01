@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "ge_guest_memory.h"
 #include "ge_init.h"  // PPCRegister/PPCContext + generated function decls
 #include <rex/cvar.h>
 #include <rex/hook.h>
@@ -368,5 +369,197 @@ extern "C" REX_FUNC(sub_821414D8) {
   for (uint32_t i = 0; i < kEntries; ++i) {
     const uint32_t e = olist + i * kEntrySize;
     if (LD32(base, e + kProp) == prop && static_cast<int8_t>(base[e + kClearGroup]) == group) ST16(base, e, 0xFFFFu);
+  }
+}
+
+// Bullets through Dam's grate. The N64 tests a bullet against a room's solid
+// surfaces only, never its see-through list, and the grate over the light shaft
+// (room 114, above the guards in room 109) is on that list: from the top you
+// can shoot a guard below. Rare's Xbox collision has the grate as a solid
+// sheet in both looks, and the marks hung in its openings (j, 2026-12-30). A
+// player's bullet that lands on the grate now goes on from just below it.
+//
+// Cradle's trusses and the open undersides of its walkways are the same case
+// (j, 2026-12-31): see-through pictures on the N64's second list, solid sheets
+// in the Xbox collision. (Its rails and cables are in neither.) The sheets are
+// the triangles of five draws of the level, so they are read from there: the
+// collision has the same numbers. Behind each walkway's underside the floor is
+// 15 units further, and still stops the bullet.
+REXCVAR_DEFINE_BOOL(ge_shoot_through_grates, true, "Gameplay",
+                    "Bullets go through Dam's grate over the light shaft and Cradle's open steelwork, as on the N64");
+namespace ge { uint32_t CradleList(bool classic); }  // ge_picture_edges.cpp
+namespace {
+thread_local bool g_player_shot = false;
+constexpr uint32_t kTeammateTrace = 0x8216E3E8u;  // return address of the trace in sub_8216E1D0
+
+struct Grate {
+  uint32_t stage;
+  float y;
+  float corner[3][2];  // x, z: one corner, then its two neighbours
+};
+// World units, from the N64 level (picture 809).
+constexpr Grate kGrates[] = {{33, -132.7f, {{14432.5f, 1472.4f}, {14368.3f, 1558.0f}, {14518.1f, 1532.3f}}}};
+
+bool OnGrate(uint32_t stage, float x, float y, float z) {
+  for (const Grate& g : kGrates) {
+    if (g.stage != stage || std::fabs(y - g.y) > 4.0f) continue;
+    const float ax = g.corner[1][0] - g.corner[0][0], az = g.corner[1][1] - g.corner[0][1];
+    const float bx = g.corner[2][0] - g.corner[0][0], bz = g.corner[2][1] - g.corner[0][1];
+    const float px = x - g.corner[0][0], pz = z - g.corner[0][1];
+    const float det = ax * bz - az * bx;
+    const float u = (px * bz - pz * bx) / det, v = (ax * pz - az * px) / det;
+    if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) return true;
+  }
+  return false;
+}
+
+// Cradle: the draws of its open steelwork, the same in both looks. at = the draw
+// op from the list's start ({0x00100100, kind, count, index buffer}).
+struct LatticeDraw { uint16_t at; uint8_t kind; uint16_t count; };
+constexpr uint32_t kCradle = 41, kTriangles = 4, kQuads = 13;
+constexpr LatticeDraw kLattices[] = {{0x3D0, kTriangles, 0x6C}, {0x3E0, kQuads, 0xF8}, {0x4C4, kQuads, 0x10},
+                                     {0x5A8, kQuads, 0x80}, {0x68C, kQuads, 0x60}};
+constexpr uint32_t kVertexOp = 0x7C;  // {0x001C2E00, -, vertex buffer, ...}
+constexpr uint32_t kVertexSize[2] = {42984, 42960}, kVertexStride = 24;  // remastered, classic
+
+// Host address of a buffer the game holds by its physical address.
+const uint8_t* Buffer(uint8_t* base, uint32_t address) {
+  address &= ~3u;
+  return base + address + (address >= 0xE0000000u ? ge::E0HostOffset() : 0u);
+}
+
+// p in the level's own units, as the trace gives it.
+bool OnLattice(uint8_t* base, const float p[3]) {
+  const int look = base[kOldGraphics] ? 1 : 0;
+  const uint32_t list = ge::CradleList(look != 0);
+  if (!list || LD32(base, list + kVertexOp) != 0x001C2E00u) return false;
+  const uint32_t vertices = LD32(base, list + kVertexOp + 8u);
+  if (!vertices || LD32(base, vertices + 12u) != kVertexSize[look]) return false;
+  const uint8_t* const v = Buffer(base, LD32(base, vertices + 8u));
+  constexpr float kNear = 0.5f, kEdge = -0.01f;
+  for (const LatticeDraw& d : kLattices) {
+    if (LD32(base, list + d.at) != 0x00100100u || LD32(base, list + d.at + 4u) != d.kind ||
+        LD32(base, list + d.at + 8u) != d.count) return false;
+    const uint32_t indices = LD32(base, list + d.at + 12u);
+    if (!indices || LD32(base, indices + 28u) < d.count * 2u) return false;
+    const uint8_t* const ix = Buffer(base, LD32(base, indices + 24u));
+    const uint32_t step = d.kind == kQuads ? 4 : 3;
+    for (uint32_t i = 0; i + step <= d.count; i += step) {
+      float c[4][3];
+      for (uint32_t k = 0; k < step; ++k) {
+        const uint32_t n = static_cast<uint32_t>(ix[2 * (i + k)] << 8 | ix[2 * (i + k) + 1]);
+        if ((n + 1) * kVertexStride > kVertexSize[look]) return false;
+        for (uint32_t j = 0; j < 3; ++j) {
+          uint32_t w;
+          std::memcpy(&w, v + n * kVertexStride + 4 * j, 4);
+          w = __builtin_bswap32(w);
+          std::memcpy(&c[k][j], &w, 4);
+        }
+      }
+      for (uint32_t t = 0; t + 3 <= step; ++t) {  // a quad: 0 1 2 and 0 2 3
+        float a[3], b[3], q[3], m[3];
+        for (int j = 0; j < 3; ++j) {
+          a[j] = c[1 + t][j] - c[0][j];
+          b[j] = c[2 + t][j] - c[0][j];
+          q[j] = p[j] - c[0][j];
+        }
+        m[0] = a[1] * b[2] - a[2] * b[1], m[1] = a[2] * b[0] - a[0] * b[2], m[2] = a[0] * b[1] - a[1] * b[0];
+        const float mm = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+        const float dist = m[0] * q[0] + m[1] * q[1] + m[2] * q[2];
+        if (!(mm > 0.0f) || dist * dist > kNear * kNear * mm) continue;
+        const float u = ((q[1] * b[2] - q[2] * b[1]) * m[0] + (q[2] * b[0] - q[0] * b[2]) * m[1] +
+                         (q[0] * b[1] - q[1] * b[0]) * m[2]) / mm;
+        const float w = ((a[1] * q[2] - a[2] * q[1]) * m[0] + (a[2] * q[0] - a[0] * q[2]) * m[1] +
+                         (a[0] * q[1] - a[1] * q[0]) * m[2]) / mm;
+        if (u >= kEdge && w >= kEdge && u + w <= 1.0f - kEdge) return true;
+      }
+    }
+  }
+  return false;
+}
+}  // namespace
+
+namespace ge {
+// Whether a wall or floor of the level stands between two points: a bullet's own
+// trace, so grates that can be shot through do not count.
+bool LevelBetween(PPCContext& ctx, uint8_t* base, const float from[3], const float to[3]) {
+  const uint32_t coll = LD32(base, kCollision[base[kOldGraphics] != 0 ? 1 : 0]);
+  if (!coll) return false;
+  const bool before = g_player_shot;
+  g_player_shot = true;
+  float hit[3], normal[3];
+  uint32_t surface;
+  const bool blocked = Trace(ctx, base, coll, from, to, hit, normal, &surface);
+  g_player_shot = before;
+  return blocked;
+}
+}  // namespace ge
+
+// The player's gun: finds what the bullet hits.
+extern "C" REX_FUNC(sub_820CD078) {
+  const bool before = g_player_shot;
+  g_player_shot = true;
+  __imp__sub_820CD078(ctx, base);
+  g_player_shot = before;
+}
+
+// The trace against a level's collision: r4 from, r5 to, r6 the hit point, all
+// in trace units; r3 on return: hit or not.
+extern "C" REX_FUNC(sub_8209BED8) {
+  // Online, a teammate's shot is traced again here (sub_8216E1D0) for its mark.
+  const bool teammate = static_cast<uint32_t>(ctx.lr) == kTeammateTrace;
+  if ((!g_player_shot && !teammate) || !REXCVAR_GET(ge_shoot_through_grates)) {
+    __imp__sub_8209BED8(ctx, base);
+    return;
+  }
+  const PPCContext entry = ctx;
+  __imp__sub_8209BED8(ctx, base);
+  if (!(ctx.r3.u32 & 0xFFu)) return;
+  PPCContext c = entry;
+  c.r1.u64 = (entry.r1.u32 - 0x100u) & ~15u;
+  sub_820AE360(c, base);
+  const uint32_t stage = c.r3.u32;
+  if (stage != kCradle && stage != kGrates[0].stage) return;
+  c.r1.u64 = (entry.r1.u32 - 0x100u) & ~15u;
+  sub_821130E0(c, base);
+  const float unit = static_cast<float>(c.f1.f64) * LDF(base, kTraceUnit);
+  if (!(unit > 0.0f)) return;
+  float dir[3], len = 0.0f;
+  for (int j = 0; j < 3; ++j) {
+    dir[j] = LDF(base, entry.r5.u32 + 4u * j) - LDF(base, entry.r4.u32 + 4u * j);
+    len += dir[j] * dir[j];
+  }
+  len = std::sqrt(len);
+  if (!(len > 0.0f)) return;
+  // A line across Cradle can meet several sheets.
+  for (int sheet = 0; sheet < 16; ++sheet) {
+    float hit[3], left = 0.0f;
+    for (int j = 0; j < 3; ++j) {
+      hit[j] = LDF(base, entry.r6.u32 + 4u * j);
+      left += (LDF(base, entry.r5.u32 + 4u * j) - hit[j]) * dir[j];
+    }
+    const bool open = OnGrate(stage, hit[0] * unit, hit[1] * unit, hit[2] * unit) ||
+                      (stage == kCradle && OnLattice(base, hit));
+    if (REXCVAR_GET(ge_hole_log)) {
+      REXKRNL_INFO("GEHOLES {} shot meets {} at {:.1f} {:.1f} {:.1f}", teammate ? "a teammate's" : "the player's",
+                   open ? "open steelwork" : "the level", hit[0] * unit, hit[1] * unit, hit[2] * unit);
+    }
+    if (!open) return;
+    const float past = 2.0f / unit;  // go on 2 world units further
+    if (left / len <= past) {        // the line ends in the sheet
+      ctx.r3.u64 = 0;
+      return;
+    }
+    // The new start lies below the guest stack.
+    const uint32_t from = (entry.r1.u32 - 0x40u) & ~15u;
+    for (int j = 0; j < 3; ++j) STF(base, from + 4u * j, hit[j] + dir[j] / len * past);
+    c = entry;
+    c.r1.u64 = from - 0x100u;
+    c.r4.u64 = from;
+    __imp__sub_8209BED8(c, base);
+    const uint64_t r1 = ctx.r1.u64;
+    ctx = c;
+    ctx.r1.u64 = r1;
+    if (!(ctx.r3.u32 & 0xFFu)) return;
   }
 }

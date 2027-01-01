@@ -1,7 +1,9 @@
 # Bad co-op packets at a running two-copy match (host 127.0.0.5, guest 127.0.0.6, co-op port 41007, stage
-# given; protocol 9): junk, cut-short and out-of-range packets from an outsider address and from the host's address on
-# another port, and a fake player registering with the host. Afterwards: both copies alive, guards still
-# matching, and each log's "refused" count. Usage: fuzz.py <stage> <host folder> <guest folder>
+# given; the protocol's version is read from src/ge_coop_net.cpp): junk, cut-short and out-of-range packets from an
+# outsider address and from the host's address on another port, and a fake player registering with the host.
+# Afterwards: both copies alive, guards still matching, and each log's "refused" count (0 would mean that the
+# packets never got as far as the checks). Usage: fuzz.py <stage> <host folder> <guest folder>
+# GE_FUZZ_HOST, GE_FUZZ_GUEST: other addresses.
 import sys, os, time, socket, struct, random, glob, re, math
 sys.path.insert(0, os.path.dirname(__file__))
 from rig import attach, find_pid
@@ -10,12 +12,19 @@ stage = int(sys.argv[1])
 hf, gf = sys.argv[2], sys.argv[3]
 h, g = attach(hf, find_pid(hf)), attach(gf, find_pid(gf))
 PORT = 41007
-HOST, GUEST = ('127.0.0.5', PORT), ('127.0.0.6', PORT)
+HOST = (os.environ.get('GE_FUZZ_HOST', '127.0.0.5'), PORT)
+GUEST = (os.environ.get('GE_FUZZ_GUEST', '127.0.0.6'), PORT)
+SRC = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'src', 'ge_coop_net.cpp'), encoding='utf-8').read()
+VERSION = int(re.search(r'constexpr uint8_t kVersion = (\d+);', SRC).group(1))
+TYPES = max(int(n) for n in re.findall(r'\bk[A-Z][A-Za-z]+ = (\d+)', re.search(r'enum : uint8_t \{ kHello.*?\};', SRC, re.S).group(0))) + 1
 rng = random.Random(1219)
 
 
-def hdr(type_, count, version=9, magic=b'GECO', frame=999999, st=None):
-    return magic + struct.pack('<BBHII', version, type_, count, frame, stage if st is None else st)
+host_run = 0  # the host's number for this run of the mission: without it a packet is refused as a late one
+
+
+def hdr(type_, count, version=VERSION, magic=b'GECO', frame=999999, st=None):
+    return magic + struct.pack('<BBHIIHH', version, type_, count, frame, stage if st is None else st, 4321, host_run)
 
 
 def sock(addr):
@@ -24,8 +33,8 @@ def sock(addr):
     return s
 
 
-out_s = sock('127.0.0.9')      # not in the match
-spoof = sock('127.0.0.5')      # the host's address, another port
+out_s = sock(HOST[0].rsplit('.', 1)[0] + '.99')  # not in the match
+spoof = sock(HOST[0])                            # the host's address, another port
 sent = 0
 
 
@@ -35,21 +44,29 @@ def send(s, data, to):
     sent += 1
 
 
+# 0. the host answers a HELLO of another version, with its run in the header
+out_s.settimeout(3)
+try:
+    send(out_s, hdr(1, 1, version=9), HOST)
+    host_run = struct.unpack('<H', out_s.recv(64)[16:18])[0]
+except (socket.timeout, ConnectionResetError):
+    print('the host did not answer (is a match running at %s?)' % HOST[0])
+print('protocol', VERSION, 'host run', host_run)
 # 1. junk of every size
 for _ in range(300):
     n = rng.randint(0, 1400)
     data = bytes(rng.getrandbits(8) for _ in range(n))
     send(out_s, data, rng.choice((HOST, GUEST)))
 # 2. right magic, wrong version / old stage
-for t in range(1, 12):
-    send(out_s, hdr(t, 4, version=8) + bytes(400), HOST)
+for t in range(1, TYPES):
+    send(out_s, hdr(t, 4, version=VERSION - 1) + bytes(400), HOST)
     send(out_s, hdr(t, 4, st=stage + 1) + bytes(400), GUEST)
 # 3. counts larger than the packet holds
-for t in range(1, 12):
+for t in range(1, TYPES):
     send(out_s, hdr(t, 60000) + bytes(64), HOST)
     send(spoof, hdr(t, 60000) + bytes(64), GUEST)
 # 4. guard updates with bad props, from an outsider and from the host's address on another port
-GE = 352
+GE = int(re.search(r'sizeof\(GuardEntry\) == (\d+)', SRC).group(1))
 for bad in (0, 0x10, 0x7FFFFFF0, 0xFFFFFFF0, 0x82000000):
     entry = struct.pack('<II', bad, 0) + bytes(GE - 8)
     send(out_s, hdr(3, 4) + entry * 4, GUEST)

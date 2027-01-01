@@ -28,7 +28,7 @@ def shot(what, who):
 
 
 def bondp(x, j):
-    p = x.u32(0x82F1FA98 + 4 * j)
+    p = x.u32(0x830CC800 + 4 * j)
     q = x.u32(p + 428) if p else 0
     return tuple(round(x.f32(q + o)) for o in (12, 16, 20)) if q else None
 
@@ -101,7 +101,7 @@ if quit_:
     for s in (3, 10, 20, 30):
         time.sleep(s - (0 if s == 3 else {10: 3, 20: 10, 30: 20}[s]))
         print('+%2d s: %s' % (s, ' | '.join(compare(sorted(alive)))), 'menus', [G[q].menu() for q in sorted(alive)], 'stages', [G[q].stage() for q in sorted(alive)],
-              'player slots', [[bool(G[q].u32(0x82F1FA98 + 4 * j)) for j in range(N)] for q in sorted(alive)], flush=True)
+              'player slots', [[bool(G[q].u32(0x830CC800 + 4 * j)) for j in range(N)] for q in sorted(alive)], flush=True)
     shot('quit', sorted(alive))
     time.sleep(20); print('+50 s:', ' | '.join(compare(sorted(alive))), flush=True)
 stop.set(); time.sleep(1.5)

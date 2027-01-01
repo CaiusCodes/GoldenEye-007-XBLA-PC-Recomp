@@ -136,7 +136,7 @@ def hp(x, i):
 
 def kills(x, i):
     """The player's statistics row (shots, 6 hit places, kills) on this PC."""
-    b = 0x82F1FAB0 + 112 * i
+    b = 0x830CC900 + 112 * i
     return [x.u32(b + 4 * k) for k in range(8)]
 
 

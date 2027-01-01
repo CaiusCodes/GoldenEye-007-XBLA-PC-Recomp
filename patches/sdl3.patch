@@ -1,0 +1,303 @@
+diff --git a/src/audio/SDL_audio.c b/src/audio/SDL_audio.c
+index 8b82eff..ad34ce3 100644
+--- a/src/audio/SDL_audio.c
++++ b/src/audio/SDL_audio.c
+@@ -2393,6 +2393,7 @@ void SDL_DefaultAudioDeviceChanged(SDL_AudioDevice *new_default_device)
+     ObtainPhysicalAudioDeviceObj(new_default_device);
+ 
+     SDL_AudioDevice *current_default_device = ObtainPhysicalAudioDevice(current_devid);
++    bool open_failed = false;
+ 
+     if (current_default_device) {
+         // migrate any logical devices that were opened as a default to the new physical device...
+@@ -2426,9 +2427,23 @@ void SDL_DefaultAudioDeviceChanged(SDL_AudioDevice *new_default_device)
+             // New default physical device not been opened yet? Open at the OS level...
+             if (!OpenPhysicalAudioDevice(new_default_device, &spec)) {
+                 needs_migration = false;  // uhoh, just leave everything on the old default, nothing to be done.
++                open_failed = true;
+             }
+         }
+ 
++        if (open_failed) {
++            // GoldenEye: the old device stays SDL's default, as the streams are still there: otherwise the next
++            // change of the default would not move them, and this one could not be tried again.
++            SDL_LockRWLockForWriting(current_audio.subsystem_rwlock);
++            SDL_AudioDeviceID *default_id = recording ? &current_audio.default_recording_device_id : &current_audio.default_playback_device_id;
++            if (*default_id == new_default_device->instance_id) {
++                *default_id = current_devid;
++            } else {
++                open_failed = false;
++            }
++            SDL_UnlockRWLock(current_audio.subsystem_rwlock);
++        }
++
+         if (needs_migration) {
+             // we don't currently report channel map changes, so we'll leave them as NULL for now.
+             const bool spec_changed = !SDL_AudioSpecsEqual(&current_default_device->spec, &new_default_device->spec, NULL, NULL);
+@@ -2491,8 +2506,8 @@ void SDL_DefaultAudioDeviceChanged(SDL_AudioDevice *new_default_device)
+     ReleaseAudioDevice(new_default_device);
+ 
+     // Default device gets an extra ref, so it lives until a new default replaces it, even if disconnected.
+-    if (current_default_device) {  // (despite the name, it's no longer current at this point)
+-        UnrefPhysicalAudioDevice(current_default_device);
++    if (current_default_device) {  // (despite the name, it's no longer current at this point, unless the open failed)
++        UnrefPhysicalAudioDevice(open_failed ? new_default_device : current_default_device);
+     }
+ 
+     if (pending.next) {
+diff --git a/src/audio/pipewire/SDL_pipewire.c b/src/audio/pipewire/SDL_pipewire.c
+index d40453d..89a68d9 100644
+--- a/src/audio/pipewire/SDL_pipewire.c
++++ b/src/audio/pipewire/SDL_pipewire.c
+@@ -71,6 +71,7 @@ static void (*PIPEWIRE_pw_thread_loop_lock)(struct pw_thread_loop *);
+ static void (*PIPEWIRE_pw_thread_loop_unlock)(struct pw_thread_loop *);
+ static void (*PIPEWIRE_pw_thread_loop_signal)(struct pw_thread_loop *, bool);
+ static void (*PIPEWIRE_pw_thread_loop_wait)(struct pw_thread_loop *);
++static int (*PIPEWIRE_pw_thread_loop_timed_wait)(struct pw_thread_loop *, int);
+ static int (*PIPEWIRE_pw_thread_loop_start)(struct pw_thread_loop *);
+ static struct pw_context *(*PIPEWIRE_pw_context_new)(struct pw_loop *, struct pw_properties *, size_t);
+ static void (*PIPEWIRE_pw_context_destroy)(struct pw_context *);
+@@ -166,6 +167,7 @@ static bool load_pipewire_syms(void)
+     SDL_PIPEWIRE_SYM(pw_thread_loop_unlock);
+     SDL_PIPEWIRE_SYM(pw_thread_loop_signal);
+     SDL_PIPEWIRE_SYM(pw_thread_loop_wait);
++    SDL_PIPEWIRE_SYM(pw_thread_loop_timed_wait);
+     SDL_PIPEWIRE_SYM(pw_thread_loop_start);
+     SDL_PIPEWIRE_SYM(pw_context_new);
+     SDL_PIPEWIRE_SYM(pw_context_destroy);
+@@ -256,6 +258,17 @@ static int hotplug_init_seq_val;
+ static bool hotplug_init_complete;
+ static bool hotplug_events_enabled;
+ 
++// GoldenEye: guards hotplug_io_list for readers outside the hotplug thread. Opening a device looks up its
++// node while holding the SDL device lock, and the hotplug thread takes that lock while its loop is locked,
++// so the lookup must not wait for the loop. Never held while calling into SDL's audio core or PipeWire.
++static SDL_SpinLock hotplug_io_list_lock;
++
++// GoldenEye: devices waiting in PIPEWIRE_OpenDevice for their stream to start. See lock_opened_device.
++static SDL_AtomicInt pipewire_opening;
++
++// GoldenEye: the longest wait for a new stream, in seconds.
++#define PW_OPEN_TIMEOUT 5
++
+ static bool pipewire_have_session_services;
+ static bool pipewire_have_audio_service;
+ static int pipewire_version_major;
+@@ -284,10 +297,17 @@ static bool io_list_check_add(struct io_node *node)
+     }
+ 
+     // Add to the list if the node doesn't already exist
++    SDL_LockSpinlock(&hotplug_io_list_lock);
+     spa_list_append(&hotplug_io_list, &node->link);
++    SDL_UnlockSpinlock(&hotplug_io_list_lock);
+ 
+     if (hotplug_events_enabled) {
+-        SDL_AddAudioDevice(node->recording, node->name, &node->spec, PW_ID_TO_HANDLE(node->id));
++        SDL_AudioDevice *device = SDL_AddAudioDevice(node->recording, node->name, &node->spec, PW_ID_TO_HANDLE(node->id));
++        // The default can be announced before its node is known here.
++        const char *default_path = node->recording ? pipewire_default_source_id : pipewire_default_sink_id;
++        if (default_path && SDL_strcmp(node->path, default_path) == 0) {
++            SDL_DefaultAudioDeviceChanged(device);
++        }
+     }
+ 
+     return true;
+@@ -300,10 +320,16 @@ static void io_list_remove(Uint32 id)
+     // Find and remove the node from the list
+     spa_list_for_each_safe (n, temp, &hotplug_io_list, link) {
+         if (n->id == id) {
++            SDL_LockSpinlock(&hotplug_io_list_lock);
+             spa_list_remove(&n->link);
++            SDL_UnlockSpinlock(&hotplug_io_list_lock);
+ 
+             if (hotplug_events_enabled) {
+-                SDL_AudioDeviceDisconnected(SDL_FindPhysicalAudioDeviceByHandle(PW_ID_TO_HANDLE(id)));
++                SDL_AudioDevice *device = SDL_FindPhysicalAudioDeviceByHandle(PW_ID_TO_HANDLE(id));
++                if (device) {
++                    device->handle = NULL;  // PipeWire reuses IDs: a new node must not be taken for this dead one.
++                    SDL_AudioDeviceDisconnected(device);
++                }
+             }
+ 
+             SDL_free(n);
+@@ -323,15 +349,20 @@ static void io_list_clear(void)
+     }
+ }
+ 
+-static struct io_node *io_list_get_by_id(Uint32 id)
++// Returns a copy of the node's path (to be freed with SDL_free), or NULL.
++static char *io_list_get_path_by_id(Uint32 id)
+ {
+-    struct io_node *n, *temp;
+-    spa_list_for_each_safe (n, temp, &hotplug_io_list, link) {
++    char *path = NULL;
++    struct io_node *n;
++    SDL_LockSpinlock(&hotplug_io_list_lock);
++    spa_list_for_each (n, &hotplug_io_list, link) {
+         if (n->id == id) {
+-            return n;
++            path = SDL_strdup(n->path);
++            break;
+         }
+     }
+-    return NULL;
++    SDL_UnlockSpinlock(&hotplug_io_list_lock);
++    return path;
+ }
+ 
+ static void node_object_destroy(struct node_object *node)
+@@ -974,18 +1005,20 @@ static void initialize_spa_info(const SDL_AudioSpec *spec, struct spa_audio_info
+ 
+ static Uint8 *PIPEWIRE_GetDeviceBuf(SDL_AudioDevice *device, int *buffer_size)
+ {
+-    // See if a buffer is available. If this returns NULL, SDL_PlaybackAudioThreadIterate will return false, but since we own the thread, it won't kill playback.
+-    // !!! FIXME: It's not clear to me if this ever returns NULL or if this was just defensive coding.
++    // See if a buffer is available. If not, *buffer_size = 0 makes SDL_PlaybackAudioThreadIterate skip this round;
++    // returning NULL alone would have it treat the device as lost, and silent for good.
+ 
+     struct pw_stream *stream = device->hidden->stream;
+     struct pw_buffer *pw_buf = PIPEWIRE_pw_stream_dequeue_buffer(stream);
+     if (pw_buf == NULL) {
++        *buffer_size = 0;
+         return NULL;
+     }
+ 
+     struct spa_buffer *spa_buf = pw_buf->buffer;
+     if (spa_buf->datas[0].data == NULL) {
+         PIPEWIRE_pw_stream_queue_buffer(stream, pw_buf);
++        *buffer_size = 0;
+         return NULL;
+     }
+ 
+@@ -1008,6 +1041,42 @@ static bool PIPEWIRE_PlayDevice(SDL_AudioDevice *device, const Uint8 *buffer, in
+     return true;
+ }
+ 
++// Hands one buffer of silence to PipeWire, without the device lock.
++static void output_silence(SDL_AudioDevice *device)
++{
++    struct pw_stream *stream = device->hidden->stream;
++    struct pw_buffer *pw_buf = PIPEWIRE_pw_stream_dequeue_buffer(stream);
++    if (!pw_buf) {
++        return;
++    }
++
++    struct spa_data *spa = &pw_buf->buffer->datas[0];
++    const Uint32 size = spa->data ? SPA_MIN((Uint32)device->buffer_size, spa->maxsize) : 0;
++    if (size) {
++        SDL_memset(spa->data, device->silence_value, size);
++    }
++    spa->chunk->offset = 0;
++    spa->chunk->stride = device->hidden->stride;
++    spa->chunk->size = size;
++    PIPEWIRE_pw_stream_queue_buffer(stream, pw_buf);
++}
++
++/* GoldenEye: takes the lock of an open device from its stream's thread, or returns false while a device is being opened.
++   When the default device changes, SDL_DefaultAudioDeviceChanged holds the lock of the old device until the new one is
++   open. Blocking on it would stop the old stream's whole loop, which also answers the session manager, and that will not
++   connect the new stream before the old one has answered: nobody gets any further, and every other PipeWire client waits
++   too. At any other time the lock is held for a moment only, and the wait is worth it. */
++static bool lock_opened_device(SDL_AudioDevice *device)
++{
++    while (!SDL_TryLockMutex(device->lock)) {
++        if (SDL_GetAtomicInt(&pipewire_opening) > 0) {
++            return false;
++        }
++        SDL_DelayNS(SDL_US_TO_NS(100));
++    }
++    return true;
++}
++
+ static void output_callback(void *data)
+ {
+     SDL_AudioDevice *device = (SDL_AudioDevice *) data;
+@@ -1015,16 +1084,17 @@ static void output_callback(void *data)
+     // this callback can fire in a background thread during OpenDevice, while we're still blocking
+     // _with the device lock_ until the stream is ready, causing a deadlock. Write silence in this case.
+     if (device->hidden->stream_init_status != PW_READY_FLAG_ALL_BITS) {
+-        int bufsize = 0;
+-        Uint8 *buf = PIPEWIRE_GetDeviceBuf(device, &bufsize);
+-        if (buf && bufsize) {
+-            SDL_memset(buf, device->silence_value, bufsize);
+-        }
+-        PIPEWIRE_PlayDevice(device, buf, bufsize);
++        output_silence(device);
+         return;
+     }
+ 
+-    SDL_PlaybackAudioThreadIterate(device);
++    if (!lock_opened_device(device)) {
++        output_silence(device);
++        return;
++    }
++
++    SDL_PlaybackAudioThreadIterate(device);  // (the lock is recursive.)
++    SDL_UnlockMutex(device->lock);
+ }
+ 
+ static void PIPEWIRE_FlushRecording(SDL_AudioDevice *device)
+@@ -1085,10 +1155,14 @@ static void stream_add_buffer_callback(void *data, struct pw_buffer *buffer)
+         /* Clamp the output spec samples and size to the max size of the Pipewire buffer.
+            If they exceed the maximum size of the Pipewire buffer, double buffering will be used. */
+         if (device->buffer_size > buffer->buffer->datas[0].maxsize) {
+-            SDL_LockMutex(device->lock);
++            // GoldenEye: until the open is complete, OpenDevice holds the lock and is waiting for this callback. While
++            // another device is opened, the lock's holder is waiting for that, and leaves these fields alone.
++            const bool locked = (device->hidden->stream_init_status & PW_READY_FLAG_OPEN_COMPLETE) && lock_opened_device(device);
+             device->sample_frames = buffer->buffer->datas[0].maxsize / device->hidden->stride;
+             device->buffer_size = buffer->buffer->datas[0].maxsize;
+-            SDL_UnlockMutex(device->lock);
++            if (locked) {
++                SDL_UnlockMutex(device->lock);
++            }
+         }
+     }
+ 
+@@ -1239,12 +1313,11 @@ static bool PIPEWIRE_OpenDevice(SDL_AudioDevice *device)
+     //PIPEWIRE_pw_properties_set(props, PW_KEY_NODE_DONT_RECONNECT, "true");  // Requesting a specific device, don't migrate to new default hardware.
+ 
+     if (node_id != PW_ID_ANY) {
+-        PIPEWIRE_pw_thread_loop_lock(hotplug_loop);
+-        const struct io_node *node = io_list_get_by_id(node_id);
+-        if (node) {
+-            PIPEWIRE_pw_properties_set(props, PW_KEY_TARGET_OBJECT, node->path);
++        char *path = io_list_get_path_by_id(node_id);
++        if (path) {
++            PIPEWIRE_pw_properties_set(props, PW_KEY_TARGET_OBJECT, path);
++            SDL_free(path);
+         }
+-        PIPEWIRE_pw_thread_loop_unlock(hotplug_loop);
+     }
+ 
+     // Create the new stream
+@@ -1266,14 +1339,26 @@ static bool PIPEWIRE_OpenDevice(SDL_AudioDevice *device)
+         return SDL_SetError("Pipewire: Failed to start stream loop");
+     }
+ 
+-    // Wait until all pre-open init flags are set or the stream has failed.
++    // Wait until all pre-open init flags are set, the stream has failed, or it takes too long.
++    bool timed_out = false;
++    SDL_AddAtomicInt(&pipewire_opening, 1);
+     PIPEWIRE_pw_thread_loop_lock(priv->loop);
+     while (priv->stream_init_status != PW_READY_FLAG_ALL_PREOPEN_BITS &&
+            PIPEWIRE_pw_stream_get_state(priv->stream, NULL) != PW_STREAM_STATE_ERROR) {
+-        PIPEWIRE_pw_thread_loop_wait(priv->loop);
++        if (PIPEWIRE_pw_thread_loop_timed_wait(priv->loop, PW_OPEN_TIMEOUT) != 0) {
++            timed_out = (priv->stream_init_status != PW_READY_FLAG_ALL_PREOPEN_BITS);
++            break;
++        }
++    }
++    if (!timed_out) {
++        priv->stream_init_status |= PW_READY_FLAG_OPEN_COMPLETE;
+     }
+-    priv->stream_init_status |= PW_READY_FLAG_OPEN_COMPLETE;
+     PIPEWIRE_pw_thread_loop_unlock(priv->loop);
++    SDL_AddAtomicInt(&pipewire_opening, -1);
++
++    if (timed_out) {
++        return SDL_SetError("Pipewire: Timed out waiting for the stream to start");
++    }
+ 
+     if (PIPEWIRE_pw_stream_get_state(priv->stream, &error) == PW_STREAM_STATE_ERROR) {
+         return SDL_SetError("Pipewire: Stream error: %s", error);

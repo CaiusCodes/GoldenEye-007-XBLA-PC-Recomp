@@ -31,6 +31,14 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
 
+namespace ge {
+bool DrawPlastique(PPCContext& ctx, uint8_t* base);      // ge_plastique.cpp
+void PrepareSatellite(uint8_t* base, uint32_t model);  // ge_satellite.cpp
+void PrepareTitleLogo(uint8_t* base, uint32_t model);  // ge_title_logo.cpp
+bool LiftHeldGun(uint8_t* base, uint32_t model, float (&kept)[8][3], uint32_t& count);  // ge_held_guns.cpp
+void PutHeldGunBack(uint8_t* base, uint32_t model, const float (&kept)[8][3], uint32_t count);
+}
+
 namespace {
 
 constexpr uint32_t kClassicFlag = 0x82F0DF11u;  // byte: 1 = classic graphics
@@ -370,6 +378,9 @@ extern "C" REX_FUNC(sub_8211D328) {
 
 // Draws a model (model, pass, alpha, ...).
 extern "C" REX_FUNC(sub_8209AB98) {
+  if (ge::DrawPlastique(ctx, base)) return;
+  ge::PrepareSatellite(base, ctx.r3.u32);
+  ge::PrepareTitleLogo(base, ctx.r3.u32);
   if (IsHeli(base, ctx.r3.u32)) {
     if (base[kClassicFlag]) FixClassic(base);
     else FixRemastered(base);
@@ -388,5 +399,10 @@ extern "C" REX_FUNC(sub_8209AB98) {
     sub_82193198(ctx, base);
     return;
   }
+  float kept[8][3];  // a pistol in a character's hand: drawn a little higher
+  uint32_t held = 0;
+  const uint32_t model = ctx.r3.u32;
+  const bool lifted = ge::LiftHeldGun(base, model, kept, held);
   __imp__sub_8209AB98(ctx, base);
+  if (lifted) ge::PutHeldGunBack(base, model, kept, held);
 }

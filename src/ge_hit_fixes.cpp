@@ -61,6 +61,8 @@ REXCVAR_DEFINE_BOOL(ge_n64_glass_hits, true, "Gameplay",
 REXCVAR_DEFINE_BOOL(ge_hit_log, false, "Diagnostics",
                     "Test-only: log each shot that hits a door or camera (hit point in model space)");
 
+void ge_picture_edges(uint8_t* base, uint32_t res);  // ge_picture_edges.cpp
+
 namespace {
 
 inline uint32_t LD32(uint8_t* b, uint32_t ga) {
@@ -532,10 +534,14 @@ void PlantLeavesDone(uint8_t* base) {
 REXCVAR_DEFINE_BOOL(ge_fix_plant_leaves, true, "Gameplay",
                     "Jungle: plant leaves are hidden by nearer leaves (the original game draws some over them)");
 
+namespace ge { void LevelArt(uint8_t* base, uint32_t res); }  // ge_level_art.cpp
+
 void ge_door_draw_begin(PPCRegister& r31) {
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
   if (REXCVAR_GET(ge_classic_heads_rigid)) ClassicHeadRigid(base, r31.u32);
   PlantLeavesCutOut(base, r31.u32, REXCVAR_GET(ge_fix_plant_leaves));
+  ge_picture_edges(base, r31.u32);
+  ge::LevelArt(base, r31.u32);
   if (g_broken_models.empty() || !g_drawing_model) return;
   const auto it = g_broken_models.find(g_drawing_model);
   if (it == g_broken_models.end()) return;

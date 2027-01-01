@@ -7,7 +7,7 @@ OBJ_MAX = 0x82424BB8       # the last objective's index
 STAGE_FLAGS = 0x83062BC4   # the level script's objective flags
 PADS = 0x82F303B8          # [pad table]: 44-byte pads, +0 position, +40 floor tile
 PROPS = 0x82F3038C         # [prop list]: +0 type, +4/+8 object, +12 position, +40 next
-PLAYERS = 0x82F1FA98
+PLAYERS = 0x830CC800
 
 
 def player(g, i):
@@ -194,8 +194,10 @@ class Pair:
 
     def log_lines(self, folder, pattern, n=3):
         import glob, os
-        f = sorted(glob.glob(self.M + folder + '/logs/*.log'), key=os.path.getmtime)[-1]
-        lines = [l.split('GECOOP', 1)[-1].strip() for l in open(f, encoding='utf-8', errors='replace') if pattern in l]
+        f = sorted(glob.glob(self.M + folder + '/logs/*.log'), key=os.path.getmtime)[-1].replace('\\', '/')
+        stem = os.path.basename(f).split('.')[0]  # a log of 5 MB goes on in a new file: ge_12.1.log is the older part of ge_12.log
+        parts = sorted((q for q in glob.glob(self.M + folder + '/logs/' + stem + '.*log')), key=os.path.getmtime)
+        lines = [l.split('GECOOP', 1)[-1].strip() for q in parts for l in open(q, encoding='utf-8', errors='replace') if pattern in l]
         return lines[-n:]
 
     def report(self, what):

@@ -39,6 +39,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cwctype>
 
 namespace stfs {
@@ -83,7 +84,44 @@ bool SafeName(const std::string& name) {
   return name.back() != '.' && name.back() != ' ';
 }
 
+uint32_t Rotate(uint32_t v, int by) { return (v << by) | (v >> (32 - by)); }
+
 }  // namespace
+
+std::array<uint8_t, 20> Sha1(const uint8_t* data, size_t size) {
+  uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
+  auto add = [&h](const uint8_t* p) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; ++i) w[i] = BE32(p + 4 * i);
+    for (int i = 16; i < 80; ++i) w[i] = Rotate(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (int i = 0; i < 80; ++i) {
+      const uint32_t f = i < 20 ? ((b & c) | (~b & d)) + 0x5A827999
+                       : i < 40 ? (b ^ c ^ d) + 0x6ED9EBA1
+                       : i < 60 ? ((b & c) | (b & d) | (c & d)) + 0x8F1BBCDC
+                                : (b ^ c ^ d) + 0xCA62C1D6;
+      const uint32_t t = Rotate(a, 5) + f + e + w[i];
+      e = d;
+      d = c;
+      c = Rotate(b, 30);
+      b = a;
+      a = t;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+  };
+  size_t at = 0;
+  for (; at + 64 <= size; at += 64) add(data + at);
+  uint8_t last[128] = {};
+  const size_t rest = size - at, end = rest < 56 ? 64 : 128;
+  std::copy(data + at, data + size, last);
+  last[rest] = 0x80;
+  for (int i = 0; i < 8; ++i) last[end - 1 - i] = uint8_t(uint64_t(size) * 8 >> (8 * i));
+  add(last);
+  if (end == 128) add(last + 64);
+  std::array<uint8_t, 20> out;
+  for (int i = 0; i < 20; ++i) out[i] = uint8_t(h[i / 4] >> (24 - 8 * (i % 4)));
+  return out;
+}
 
 Package::~Package() { Close(); }
 
@@ -114,6 +152,16 @@ bool Package::NextBlock(uint32_t block, uint32_t* next) const {
   if (value >= 0xFFFFFF || value == 0xFFFFFE) return false;
   *next = value;
   return true;
+}
+
+// Each 4 KB block's SHA-1 stands in the hash table. The console refuses a block
+// that does not match it, so a package that works there always passes.
+bool Package::BlockIntact(uint32_t block) const {
+  const uint64_t at = BlockToAddress(block);
+  const uint64_t record = (Level0HashBlock(block, shift_) << 12) + first_hash_table_ + uint64_t(block % 0xAA) * 0x18;
+  if (at + 0x1000 > size_ || record + 0x18 > size_) return false;
+  const std::array<uint8_t, 20> hash = Sha1(data_ + at, 0x1000);
+  return std::equal(hash.begin(), hash.end(), data_ + record);
 }
 
 bool Package::Open(const std::wstring& path, std::wstring* error) {
@@ -173,11 +221,14 @@ bool Package::Open(const std::wstring& path, std::wstring* error) {
   const uint32_t table_blocks = LE16(data_ + 0x37C);
   uint32_t block = LE24(data_ + 0x37E);
 
-  // The file table: 64 entries of 0x40 bytes per block.
+  // The file table: 64 entries of 0x40 bytes per block. A folder is named by its place
+  // in the table, where deleted entries (no name) count too.
+  std::vector<int> at_place;  // place in the table -> index in entries_, or -1
   for (uint32_t read = 0; read < table_blocks; ++read) {
     const uint64_t at = BlockToAddress(block);
     for (int i = 0; i < 64; ++i) {
       const uint64_t entry_at = at + uint64_t(i) * 0x40;
+      at_place.push_back(-1);
       if (entry_at + 0x40 > size_) break;
       const uint8_t* e = data_ + entry_at;
       const int name_length = e[0x28] & 0x3F;
@@ -199,10 +250,15 @@ bool Package::Open(const std::wstring& path, std::wstring* error) {
         Close();
         return false;
       }
+      at_place.back() = static_cast<int>(entries_.size());
       entries_.push_back(std::move(entry));
     }
+    at_place.resize((size_t(read) + 1) * 64, -1);
     if (read + 1 < table_blocks && !NextBlock(block, &block)) break;
   }
+
+  for (Entry& entry : entries_)
+    if (entry.parent >= 0) entry.parent = entry.parent < static_cast<int>(at_place.size()) ? at_place[entry.parent] : -1;
 
   // Full relative paths. A parent chain longer than the table is a loop.
   for (Entry& entry : entries_) {
@@ -257,6 +313,10 @@ bool Package::Read(const Entry& entry, const std::function<bool(const uint8_t*, 
     const size_t take = static_cast<size_t>(std::min<uint64_t>(remaining, 0x1000));
     if (at + take > size_) {
       *error = L"The package ends early. It may be incomplete or damaged.";
+      return false;
+    }
+    if (!BlockIntact(block)) {
+      *error = L"A file in the package is damaged. Copy the package again from where you got it, then try once more.";
       return false;
     }
     if (!sink(data_ + at, take)) return false;

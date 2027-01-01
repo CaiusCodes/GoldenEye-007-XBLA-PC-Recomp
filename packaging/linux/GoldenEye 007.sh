@@ -42,7 +42,7 @@ say() {  # message box when a desktop is there, else the terminal
   elif command -v zenity >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
     zenity --title="$TITLE" "--$kind" --no-wrap --text="$*" 2>/dev/null && return
   fi
-  echo "$TITLE: $*" >&2
+  printf '%s: %b\n' "$TITLE" "$*" >&2
 }
 
 # --update: download, check and install the latest release (resources/runtime/ge_update.py,
@@ -57,7 +57,10 @@ run_update() {
     say error "Updating needs Python 3 (python3), which was not found."
     return 1
   fi
-  exec 9>"$RES/.update.lock"
+  if ! { exec 9>"$RES/.update.lock"; } 2>/dev/null; then
+    say error "This folder can't be written to, so GoldenEye 007 can't be updated here:\n$HERE"
+    return 1
+  fi
   if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
     say error "An update is already running."
     return 1

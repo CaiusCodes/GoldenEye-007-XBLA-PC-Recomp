@@ -102,7 +102,8 @@ YOUR DATA
 
 Saves and settings are in resources/userdata (settings: resources/userdata/
 ge.toml), the imported game data in resources/assets, logs in
-resources/runtime/logs. Nothing is written outside this folder, except the
+resources/runtime/logs. Your own music files go in resources/music (READ ME.txt
+there lists the names) and texture packs in resources/texture-packs. Nothing is written outside this folder, except the
 application menu entry if you tick that extra
 (~/.local/share/applications/goldeneye-007-xbla-pc-recomp.desktop).
 

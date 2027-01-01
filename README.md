@@ -20,18 +20,19 @@ Free and open-source.
 
 </div>
 
-## New in 0.9.11
+## New in 1.0.0
 
-- **Online co-op without the huge lag:** the host sends about 95% less data, which suits slower connections such as Radmin VPN
-- **Guards' guns** no longer look like they fire without stopping on the other players' screens
-- **LAN without a router:** PCs joined by a cable or a switch can join each other
-- **Co-op is easier to find:** choose **Co-op Campaign (Experimental)** under **Scenario** when you create a match
+- **Your own music and texture packs:** play your own music files in place of the game's tracks, and use texture packs, including packs made for N64 emulators
+- **Speedrun timer:** every mission, or a full run from Dam to Cradle with splits, and your best times
+- **Better co-op:** one lobby for every mission, friendly fire, kills and deaths on the scoreboard, and many fixes
+- **New options:** crosshair shapes, Weapon FOV, Faster Forward Run, Skip Intro and Teammate Names
+- **Many fixes to levels and graphics,** in both the Remastered and the Classic look
 
 Everyone in a match needs the same version, so update every PC.
 
-New in 0.9.10: matches for up to 8 players, a clearer Help & Options, Hold to Crouch, Faster Pause, weapon keys and safer saves.
+New in 0.9.11: online co-op without the huge lag, and LAN without a router.
 
-New in 0.9.9: co-op missions for up to four players (Experimental), sound options and LAN play on Linux.
+New in 0.9.10: matches for up to 8 players, a clearer Help & Options, Hold to Crouch, Faster Pause, weapon keys and safer saves.
 
 [Everything that changed](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest)
 
@@ -40,17 +41,19 @@ New in 0.9.9: co-op missions for up to four players (Experimental), sound option
 **Graphics**
 - Switch between the original N64 look and the remaster at any time
 - Widescreen and ultrawide (16:9, 21:9 and 32:9) as well as 4:3, up to 4K
+- Texture packs for both looks
 - Sharper picture options: higher render resolution, anti-aliasing, texture filtering and colour adjustments
 - 60 FPS, with optional higher frame rates up to 240 or Unlimited (Experimental)
 
 **Controls**
 - Keyboard and mouse with your own keys and sensitivity
 - Xbox controllers and the Steam Deck, with an optional modern feel for the right stick
-- Optional extras: hold to crouch, a faster pause watch and a centre dot
+- Optional extras: hold to crouch, a faster pause watch and a crosshair of your choice
 - Turn off vibration, camera bob or weapon sway
 
 **Sound**
 - Surround, stereo or mono, with optional bass in stereo
+- Your own music in place of the game's tracks
 - Mute the game while you use another window
 
 **Multiplayer**
@@ -61,6 +64,7 @@ New in 0.9.9: co-op missions for up to four players (Experimental), sound option
 
 **And more**
 - Fixes for missions, levels, characters, weapons and sound that were unfinished in the original
+- A speedrun timer with splits and best times
 - Optional 100% completion: every mission, difficulty and cheat unlocked
 - Everything stays in one folder, and updates install from the game's menu
 
@@ -137,11 +141,26 @@ Everything is in **Help & Options** on the main menu:
 | Page | What you can change |
 |---|---|
 | Controls | Keys, mouse, controller sticks and vibration |
-| Display | Fullscreen, resolution, screen ratio, V-Sync, frame rate, FPS counter, brightness and colour |
-| Graphics | Render scale, upscaling, texture filtering and anti-aliasing |
-| Audio | Volume, speakers, bass and mute in background |
-| Gameplay | Crosshair, ammo counter, camera bob, weapon sway, Hold to Crouch and Faster Pause |
-| LAN Play | Your player name and network address |
+| Display | Fullscreen, resolution, screen ratio, V-Sync, frame rate, Weapon FOV, FPS counter, brightness and colour |
+| Graphics | Render scale, upscaling, texture filtering, anti-aliasing and texture packs |
+| Audio | Volume, speakers, bass, mute in background and custom music |
+| Gameplay | Crosshair, ammo counter, camera bob, weapon sway, Hold to Crouch, Faster Pause, Faster Forward Run and Skip Intro |
+| Speedrun | An on-screen timer for solo missions, full runs from Dam to Cradle with splits, your best times and your recent times |
+| LAN Play | Your player name, network address and Teammate Names (a co-op teammate's name over their head while your crosshair is on them) |
+
+### Your Own Music
+
+1. Put your music in `resources\music`, named after the track it replaces, such as `Dam.mp3`. MP3, FLAC, OGG and WAV all work.
+2. Turn on **Help & Options → Audio → Custom Music**.
+
+**Music Folder** on the same page opens the folder, and `READ ME.txt` in it lists every track name. No music is included.
+
+### Texture Packs
+
+1. Put each pack in its own folder in `resources\texture-packs`.
+2. Choose it in **Help & Options → Graphics → Texture Packs** as Graphics 1 or Graphics 2.
+
+Toggle Graphics (F) switches between the two while you play. Packs made for N64 emulators and DDS packs made for the other GoldenEye recompilation both work. To make your own, **Dump All Textures** on the same page saves every texture in the game. No packs are included.
 
 ## Playing Together
 
@@ -150,7 +169,7 @@ Play on your home network, or over the internet with a free virtual LAN such as 
 1. One player chooses **Multiplayer → LAN or Virtual LAN → Create Match**.
 2. The others choose **Join Match**.
 3. **For more than 4 players,** the host raises **Max Players** to 6 or 8 on the match settings page.
-4. **For co-op,** the host selects **Scenario** on the same page, chooses **Co-op Campaign (Experimental)** at the bottom of the list and picks a mission. Co-op is for up to 4 players.
+4. **For co-op,** the host selects **Scenario** on the same page, chooses **Co-op Campaign (Experimental)** at the bottom of the list and picks a mission. Co-op is for up to 4 players, and friendly fire is on unless the host turns it off.
 
 Co-op and matches for more than 4 are new, so expect some rough edges, and please tell us what goes wrong. If you can't see each other's match, [Multiplayer setup](docs/multiplayer.md) has the steps and firewall help.
 

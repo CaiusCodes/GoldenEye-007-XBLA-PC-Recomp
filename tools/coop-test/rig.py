@@ -122,7 +122,7 @@ class Game:
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = 4  # SW_SHOWNOACTIVATE
-        self.proc = subprocess.Popen(args, cwd=self.folder, startupinfo=si)
+        self.proc = subprocess.Popen(args, cwd=self.folder, startupinfo=si, creationflags=0x4000)
         name = os.path.basename(os.path.normpath(self.folder))
         slot = ord(name[-1].upper()) - ord('A') if name.upper().startswith('COOP') else 0
         # give focus back to whatever the user had in front, and put the window in its corner
@@ -209,7 +209,7 @@ class Game:
 def players(g):
     out = []
     for i in range(4):
-        p = g.u32(0x82F1FA98 + 4 * i)
+        p = g.u32(0x830CC800 + 4 * i)
         out.append(p)
     return out
 

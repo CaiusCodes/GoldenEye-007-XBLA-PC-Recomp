@@ -6,7 +6,7 @@ T0=time.time()
 def st():
     t=find_body(h,8)
     return '%5.1f trev %s | guest at %s | flags %08X | cam %s/%s match %s/%s'%(time.time()-T0,('act %d at %s dmg %.1f'%(t[3],[round(v) for v in t[2]],h.f32(t[1]+0xFC))) if t else 'gone',
-        ([round(v) for v in bpos(g,1)] if g.u32(0x82F1FA98+4) else None),h.u32(STAGE_FLAGS),h.u32(0x82F1F920),g.u32(0x82F1F920),h.u32(0x830878DC),g.u32(0x830878DC))
+        ([round(v) for v in bpos(g,1)] if g.u32(0x830CC800+4) else None),h.u32(STAGE_FLAGS),h.u32(0x82F1F920),g.u32(0x82F1F920),h.u32(0x830878DC),g.u32(0x830878DC))
 print(st(),flush=True)
 used={}
 for rnd in range(150):

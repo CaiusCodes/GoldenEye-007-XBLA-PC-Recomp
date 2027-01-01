@@ -25,6 +25,9 @@
 #include <cstring>
 
 #include "ge_coop.h"
+#include "ge_report.h"
+#include "ge_speedrun.h"
+#include "ge_names.h"
 #include "ge_mp_players.h"
 #include "ge_init.h"   // PPCRegister/PPCContext + generated function decls
 #include "ge_gpu_detect.h"  // DisplayRefreshHz
@@ -49,6 +52,7 @@
 #include "ge_win32_compat.h"  // <windows.h>, or its SDL3 stand-in elsewhere
 #include "ge_guest_memory.h"  // E0HostOffset
 #include "ge_paths.h"         // DataRoot
+#include "ge_texture_made.h"
 #if defined(_WIN32)
 #include <shellapi.h>  // ShellExecuteW (WIN32_LEAN_AND_MEAN excludes it)
 #include <winevt.h>    // EvtQuery: Windows' crash records, copied into the log
@@ -79,7 +83,7 @@ void ge_fix_mp_menu_branch() {
 // The game window (found when it has focus); defined with the mouse code.
 HWND g_game_hwnd_for_resize();
 namespace ge { void ApplyPlayerName(const std::string& requested); }
-namespace ge { void PersistSettings(); }  // ge_native_menu.cpp: save ge.toml
+namespace ge { void PersistSettings(); void FinishSaving(); }  // ge_native_menu.cpp: save ge.toml
 namespace ge { bool NativeRendererActive(); }  // ge_native_menu.cpp: fixed for the run
 namespace ge { void NativeRefreshTextures(uint32_t phys_lo, uint32_t phys_hi); }  // ge_native_gpu.cpp / ge_native_stubs.cpp
 namespace ge { void TestEnterText(const std::string& text); }  // ge_native_menu.cpp
@@ -252,6 +256,7 @@ void RestartAfterDeviceLoss(const char* how) {
 // close button does (ReXApp::OnClosing), instead of running the whole emulator teardown, which on
 // Windows ended in a heap-corruption crash (0xc0000374) every time.
 void ExitGame(const char* why) {
+  FinishSaving();
   REXLOG_INFO("Game {}", why);
   rex::FlushLogging();
   _exit(0);
@@ -516,6 +521,7 @@ void RestartSelf(const char* arg) {
 // close button does (ReXApp::OnClosing), instead of running the whole emulator teardown, which
 // ended in a heap-corruption crash (0xc0000374) every time.
 void ExitGame(const char* why) {
+  FinishSaving();
   log_closing(why);
   TerminateProcess(GetCurrentProcess(), 0);
   for (;;) {
@@ -1364,6 +1370,15 @@ constexpr uint8_t kControlLiftPanelBottom[4] = {0x42, 0x8B, 0x1B, 0x8C};  // 69.
 constexpr uint8_t kControlFloorDither[8] = {0x83, 0xFF, 0x7C, 0x1F, 0xEE, 0xAA, 0xAE, 0xBA};
 constexpr uint8_t kControlFloorFlat[8] = {0x83, 0xFF, 0x7C, 0x1F, 0xAA, 0xAA, 0xAA, 0xAA};
 
+// The dithered blocks at [from, to), and those flattened already.
+int ge_control_floor_blocks(const uint8_t* from, const uint8_t* to) {
+  int n = 0;
+  for (; from + 8 <= to; from += 8)
+    n += std::memcmp(from, kControlFloorDither, 8) == 0 || std::memcmp(from, kControlFloorFlat, 8) == 0;
+  return n;
+}
+constexpr int kControlFloorPage = 16;  // a 4 KB page with this many is the floor's
+
 struct GeControlPatch {
   int walls = 0, panels = 0, floor_blocks = 0;
   uint32_t floor_lo = 0xFFFFFFFFu, floor_hi = 0;  // guest addresses of the floor blocks rewritten
@@ -1382,10 +1397,7 @@ void ge_patch_control_in(uint8_t* base, uint32_t lo, uint32_t size, GeControlPat
         uint8_t* const page = base + ((q - base) & ~ptrdiff_t(0xFFF));
         if (page != checked_page) {
           checked_page = page;
-          int n = 0;
-          for (uint8_t* b = std::max(page, p); b + 8 <= std::min(page + 0x1000, region_end); b += 8)
-            n += std::memcmp(b, kControlFloorDither, 8) == 0 || std::memcmp(b, kControlFloorFlat, 8) == 0;
-          floor_page = n >= 16;
+          floor_page = ge_control_floor_blocks(std::max(page, p), std::min(page + 0x1000, region_end)) >= kControlFloorPage;
         }
         if (floor_page) {
           std::memcpy(q + 4, kControlFloorFlat + 4, 4);
@@ -1434,11 +1446,130 @@ void ge_fix_control_lift(uint8_t* base) {
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   }
 }
+// Cradle (stage 0x29): three things in Rare's level data, put right in the
+// player's copy in memory. A block of vertices is only touched when all of it is
+// what the game's own file holds (length and hash).
+//  - Vertices that lost their colour and are drawn white. On the N64 the painted
+//    shadows of the rails, ladders and pylons are black and some beams and floor
+//    shadows grey. The classic graphics have white shadows; the remastered ones
+//    black (04) except on the three far pylons.
+//  - Remastered, the machine in each of the two houses: the underside of its
+//    round foot lies exactly in the floor, so a grey fan came through and was
+//    seen from below. Nobody can see that disc otherwise. It becomes
+//  - the missing cover under the hollow outer walls of the same house: from below
+//    you could look up between the wall's two sides at the light door frame, a
+//    bright gap in the corner of the floor. The strip is as dark as the wall's inside.
+struct GeCradleColour { uint16_t first, count; uint8_t grey; };
+constexpr GeCradleColour kCradleClassicA[] = {{1513, 16, 0}, {1553, 5, 0},  {1562, 19, 0}, {1584, 1, 0},
+                                              {1592, 4, 0},  {1602, 20, 0}, {1630, 16, 0}, {1654, 16, 0}};
+constexpr GeCradleColour kCradleClassicB[] = {{88, 4, 85},  {92, 8, 167}, {1395, 12, 119}, {1794, 7, 85},
+                                              {1802, 2, 85}, {1929, 6, 85}, {2154, 4, 85}};
+constexpr GeCradleColour kCradleClassicC[] = {{11, 7, 136}, {19, 1, 136}, {21, 1, 136}, {23, 1, 136},
+                                              {25, 1, 136}, {27, 1, 136}, {29, 1, 136}, {31, 4, 136}};
+constexpr GeCradleColour kCradleRemastered[] = {{1514, 16, 4}, {1627, 16, 4}, {1651, 16, 4}};
+struct GeCradleBlock {
+  uint32_t first_word, size;
+  uint64_t hash;  // FNV-1a
+  const GeCradleColour* colours;
+  size_t colour_runs;
+};
+constexpr GeCradleBlock kCradleBlocks[] = {
+    {0x44F3C000u, 42960, 0x4EE490E5D5D09B1Aull, kCradleClassicA, std::size(kCradleClassicA)},
+    {0x44C1C000u, 162552, 0xD3517EAF0F7E7436ull, kCradleClassicB, std::size(kCradleClassicB)},
+    {0x45AABE63u, 1008, 0x15C56CC481D57DE9ull, kCradleClassicC, std::size(kCradleClassicC)},
+    {0x44F3C000u, 42984, 0x53D214FC16C5FC97ull, kCradleRemastered, std::size(kCradleRemastered)},
+};
+// The two machines' feet: 13 vertices of 24 bytes each, the third one the middle of the disc.
+constexpr uint32_t kCradleFootSize = 13 * 24;
+constexpr uint32_t kCradleFootWord[2] = {0x440944C6u, 0xC40944C6u};
+constexpr uint64_t kCradleFootHash[2] = {0x95E3C607930BA6D4ull, 0x80ED018A21545DD4ull};
+
+uint64_t ge_fnv1a(const uint8_t* p, size_t n) {
+  uint64_t h = 0xCBF29CE484222325ull;
+  for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+  return h;
+}
+
+// The rim in drawing order: each triangle is rim[i], rim[i + 1], middle.
+constexpr uint8_t kCradleFootRing[12] = {4, 3, 0, 1, 12, 11, 10, 9, 8, 7, 6, 5};
+
+// An L of two strips under the walls, a fan round the house's outer
+// corner (the first house is the second one turned half round).
+void ge_cradle_foot_to_cover(uint8_t* q, float side) {
+  constexpr float kOuterX = -1116.6667f, kInnerX = -1108.3333f, kOuterZ = -241.6667f, kInnerZ = -233.3333f;
+  constexpr float kDoorZ = -25.0f, kFarX = -466.6667f;
+  constexpr float kRing[5][2] = {{kFarX, kOuterZ}, {kFarX, kInnerZ}, {kInnerX, kInnerZ}, {kInnerX, kDoorZ}, {kOuterX, kDoorZ}};
+  auto put = [&](int v, float x, float z) {
+    uint8_t* const p = q + 24 * v;
+    const float xz[2] = {x * side, z * side};
+    for (int c = 0; c < 2; ++c) {
+      uint32_t w;
+      std::memcpy(&w, &xz[c], 4);
+      w = __builtin_bswap32(w);
+      std::memcpy(p + 8 * c, &w, 4);
+    }
+    std::memcpy(p + 16, q + 24 * 2 + 16, 4);  // one point of the texture
+    p[21] = p[22] = p[23] = 0x1F;             // the colour of the wall's inside
+  };
+  for (int i = 0; i < 12; ++i) {
+    if (i < 5) put(kCradleFootRing[i], kRing[i][0], kRing[i][1]);
+    else put(kCradleFootRing[i], kOuterX, kOuterZ);
+  }
+  put(2, kOuterX, kOuterZ);
+}
+
+struct GeCradlePatch { int blocks = 0, covers = 0; };
+
+void ge_patch_cradle_in(uint8_t* base, uint32_t lo, uint32_t size, GeCradlePatch& r) {
+  ge_for_each_readable(base + lo, base + lo + size, [&](uint8_t* p, uint8_t* const region_end) {
+    for (uint8_t* q = p; q + kCradleFootSize <= region_end; q += 4) {
+      if ((q[0] & 0x7F) < 0x44 || (q[0] & 0x7F) > 0x45) continue;
+      uint32_t w;
+      std::memcpy(&w, q, 4);
+      w = __builtin_bswap32(w);
+      for (const GeCradleBlock& b : kCradleBlocks) {
+        if (w != b.first_word || static_cast<size_t>(region_end - q) < b.size || ge_fnv1a(q, b.size) != b.hash) continue;
+        for (size_t i = 0; i < b.colour_runs; ++i) {
+          const GeCradleColour& c = b.colours[i];
+          for (uint32_t v = c.first; v < uint32_t(c.first) + c.count; ++v) std::memset(q + 24 * v + 21, c.grey, 3);
+        }
+        ++r.blocks;
+      }
+      for (int i = 0; i < 2; ++i) {
+        if (w != kCradleFootWord[i] || ge_fnv1a(q, kCradleFootSize) != kCradleFootHash[i]) continue;
+        ge_cradle_foot_to_cover(q, i ? 1.0f : -1.0f);
+        ++r.covers;
+      }
+    }
+  });
+}
+
+void ge_fix_cradle(uint8_t* base) {
+  static uint32_t last_stage = 0;
+  static int calls = 0;
+  const uint32_t stage = LD32(base, 0x82423E00u);
+  if (stage != last_stage) {
+    last_stage = stage;
+    calls = 0;
+  }
+  if (stage != 0x29u) return;
+  if (calls++ >= 5 && calls % 5 != 0) return;  // as ge_fix_control_lift
+  const auto t0 = std::chrono::steady_clock::now();
+  GeCradlePatch r;
+  ge_patch_cradle_in(base, 0xA0000000u, 0x20000000u, r);
+  if (r.blocks || r.covers) {
+    REXKRNL_INFO("GECRADLE recoloured {} block(s) of vertices drawn white, turned {} machine foot disc(s) into the "
+                 "cover under the wall (search {:.0f} ms)",
+                 r.blocks, r.covers,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  }
+}
 }  // namespace
 
 // Started from the per-frame input hook, alongside the mouse thread. Also runs
 // the Train gangway fix (#42), the Bunker 1 helipad ring fix (#41), the
-// Aztec shuttle tank fix (#44) and the Control lift and floor fixes (#49, #48).
+// Aztec shuttle tank fix (#44), the Control lift and floor fixes (#49, #48) and
+// the Cradle fixes.
 void ge_start_dam_spike_fix_once(uint8_t* base) {
   static std::atomic<bool> started{false};
   bool expected = false;
@@ -1451,6 +1582,7 @@ void ge_start_dam_spike_fix_once(uint8_t* base) {
       ge_fix_bunker_ring(base);
       ge_fix_shuttle_tank(base);
       ge_fix_control_lift(base);
+      ge_fix_cradle(base);
     }
   }).detach();
 }
@@ -3170,6 +3302,14 @@ enum GESettingFlag {
   GE_SET_LookAhead = 0x80,
 };
 
+}  // namespace
+namespace ge::music {  // ge_custom_music.cpp
+void BeforeStart(PPCContext& ctx, uint8_t* base, uint32_t slot);
+void AfterStart(PPCContext& ctx, uint8_t* base, uint32_t slot, uint32_t id);
+bool PauseSlot(uint32_t slot, bool pause);
+}  // namespace ge::music
+namespace {
+
 // The XBLA AI interpreter recognizes opcodes F4/F5, but its handlers only call
 // printf. They are the original music_xtrack_play/music_xtrack_stop commands.
 // Keep their four-slot timing semantics here, then drive the XBLA mission-music
@@ -3215,6 +3355,7 @@ bool ge_pause_native_music_cue(PPCContext& source_ctx, uint8_t* base,
   if (!wrapper) return false;
   const uint32_t cue = LD32(base, wrapper);
   if (!cue || (expected_cue && cue != expected_cue)) return false;
+  if (ge::music::PauseSlot(slot, pause)) return true;  // the player's own file plays there
   const uint32_t vtable = LD32(base, cue);
   const uint32_t pause_method = vtable ? LD32(base, vtable + 0x30u) : 0u;
   if (!pause_method) return false;
@@ -3314,7 +3455,24 @@ void ge_set_mission_music_state(PPCContext& source_ctx, uint8_t* base,
 }
 
 void ge_refresh_xtrack_state(PPCContext& ctx, uint8_t* base) {
-  const uint32_t state = LD32(base, GE_MUSIC_STATE);
+  uint32_t state = LD32(base, GE_MUSIC_STATE);
+
+  // State 6: a death's tune in a match. The game goes back to 1 only while the
+  // dead still lie there, their screens red; in co-op a Bond can be up again
+  // before that, and the X-tracks (the alarm's, an ending's) then never came
+  // for the rest of the mission on that PC. Back to 1 once its Bond is up; an
+  // X-track asked for meanwhile waits.
+  if (state == 6u && ge::coop::g_net) {
+    const uint32_t player = ge_first_view_player(base);
+    if (!player || LD32(base, player + GE_OFF_DEAD) != 0u) return;
+    PPCContext call_ctx = ctx;
+    call_ctx.r3.u32 = 1u;
+    sub_82144C60(call_ctx, base);
+    state = LD32(base, GE_MUSIC_STATE);
+    // Not a restart (below): an X-track that played when he died goes on.
+    g_xtrack_last_music_state = state;
+    REXKRNL_INFO("GEXTRACK state 6 -> {}: this PC's Bond is up again", state);
+  }
 
   const bool supported_mission_state =
       state == 1u || state == 2u || state == 4u || state == 5u;
@@ -3575,6 +3733,18 @@ void ge_missing_music_tick(PPCContext& ctx, uint8_t* base) {
   }
 }
 }  // namespace
+
+// Surface 2's capture scene (stage table, X-track 60 as on the N64) had no
+// music: the Xbox music bank has no cue under 60. The recording is there, one
+// place too early, under 59, which nothing asks for ("Captured! (surface)";
+// it matches the N64's track 60).
+extern "C" REX_FUNC(sub_82144BA8) {
+  if (ctx.r4.u32 == 60u) ctx.r4.u64 = 59u;
+  const uint32_t slot = ctx.r3.u32, id = ctx.r4.u32;
+  ge::music::BeforeStart(ctx, base, slot);
+  __imp__sub_82144BA8(ctx, base);
+  ge::music::AfterStart(ctx, base, slot, id);
+}
 
 // AI opcode F4: music_xtrack_play(slot, minimum_seconds, total_seconds).
 // The original XBLA block at 0x82135BF0 advances r30 by four bytes and then
@@ -4494,7 +4664,8 @@ bool ge_is_missing_texture(uint8_t* base, uint32_t tex, bool dxt5 = false) {
 // Egyptian stone pieces (cryptdoor models, see ge_see_through_doors_tick) have
 // only their N64 textures, in both graphics modes. With remastered graphics,
 // SetTexture is given remastered temple textures of the same level instead:
-// the 32x32 sandstone pair becomes the big sandstone blocks, the 64x64 carved
+// the 32x32 sandstone pair becomes the big sandstone blocks (the temple's wall on
+// the door of three pieces, see stone_door_courses), the 64x64 carved
 // panel becomes the carved relief panel. Textures are told apart by a hash of
 // their first 256 bytes of picture data (the same in every load); the temple
 // textures are picked up as the level sets them.
@@ -4507,17 +4678,18 @@ uint32_t ge_tex_hash(uint8_t* base, const GeTexInfo& t) {
 }  // namespace
 REXCVAR_DEFINE_BOOL(ge_egypt_stone_textures, true, "Video",
                     "Egyptian: remastered textures on the stone doors and panels with remastered graphics");
+namespace ge { bool StoneDoorDrawn(); }  // ge_level_art.cpp: cryptdoor2a/2b's list is being drawn
 bool ge_egypt_set_texture(uint8_t* base, PPCRegister& r5) {
   constexpr uint32_t kSandSmallA = 0x190BEAD6u, kSandSmallB = 0xA3CF8E73u, kPanel = 0x6717A4A1u;
-  constexpr uint32_t kBlocks = 0x854BE3D1u, kRelief = 0x7081B850u;  // remastered temple textures
+  constexpr uint32_t kBlocks = 0x854BE3D1u, kRelief = 0x7081B850u, kWall = 0x9DF54A06u;  // remastered temple textures
   static std::unordered_map<uint32_t, uint32_t> hashes;               // object -> hash (0 = not a candidate)
-  static uint32_t stage_seen = 0, blocks = 0, relief = 0;
+  static uint32_t stage_seen = 0, blocks = 0, relief = 0, wall = 0;
   const uint32_t tex = r5.u32;
   const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
   if (stage != stage_seen) {  // a new level: its textures are new objects
     stage_seen = stage;
     hashes.clear();
-    blocks = relief = 0;
+    blocks = relief = wall = 0;
   }
   if (stage != 0x20u || !REXCVAR_GET(ge_egypt_stone_textures)) return false;
   auto it = hashes.find(tex);
@@ -4530,10 +4702,11 @@ bool ge_egypt_set_texture(uint8_t* base, PPCRegister& r5) {
     it = hashes.emplace(tex, h).first;
     if (h == kBlocks && !blocks) blocks = tex;
     if (h == kRelief && !relief) relief = tex;
+    if (h == kWall && !wall) wall = tex;
   }
   if (base[0x82F0DF11u] != 0) return false;  // classic graphics: the N64 look
   const uint32_t h = it->second;
-  const uint32_t to = (h == kSandSmallA || h == kSandSmallB) ? blocks : h == kPanel ? relief : 0;
+  const uint32_t to = (h == kSandSmallA || h == kSandSmallB) ? (wall && ge::StoneDoorDrawn() ? wall : blocks) : h == kPanel ? relief : 0;
   if (!to) return false;
   r5.u64 = to;
   return true;
@@ -4778,6 +4951,36 @@ void aztec_put_level(const std::vector<AztecRgb>& img, uint32_t w, uint32_t h, u
     }
   }
 }
+// A 512x512 texture (consumed) as the game's level textures are stored: 0x30000 bytes.
+void aztec_put_texture(std::vector<AztecRgb>& img, uint32_t kSize, uint8_t* raw) {
+  // Base level, then the mips as the wall's are stored: levels 1-4 each in their own
+  // 32x32-block tiles (4 KB aligned) from the mip address, levels 5-9 packed in one tile.
+  aztec_put_level(img, kSize, kSize, raw, kSize / 4, 0, 0);
+  uint8_t* level = raw + 0x20000;
+  for (uint32_t l = 1, w = kSize / 2; w >= 1; ++l, w /= 2) {
+    std::vector<AztecRgb> half(size_t(w) * w);
+    const uint32_t pw = w * 2;
+    for (uint32_t y = 0; y < w; ++y) {
+      for (uint32_t x = 0; x < w; ++x) {
+        const AztecRgb* q[4] = {&img[size_t(2 * y) * pw + 2 * x], &img[size_t(2 * y) * pw + 2 * x + 1],
+                                &img[size_t(2 * y + 1) * pw + 2 * x], &img[size_t(2 * y + 1) * pw + 2 * x + 1]};
+        half[size_t(y) * w + x] = {uint8_t((q[0]->r + q[1]->r + q[2]->r + q[3]->r + 2) / 4),
+                                   uint8_t((q[0]->g + q[1]->g + q[2]->g + q[3]->g + 2) / 4),
+                                   uint8_t((q[0]->b + q[1]->b + q[2]->b + q[3]->b + 2) / 4)};
+      }
+    }
+    img.swap(half);
+    const uint32_t blocks_w = std::max(1u, w / 4);
+    if (l < 5) {
+      aztec_put_level(img, w, w, level, blocks_w, 0, 0);
+      level += size_t((blocks_w + 31) & ~31u) * ((blocks_w + 31) & ~31u) * 8;
+    } else {  // the packed tail (square texture: 16 >> n along x, then 16 >> (n - 2) along y)
+      const uint32_t n = l - 5;
+      const uint32_t ox = n < 3 ? (16u >> n) / 4 : 0, oy = n < 3 ? 0 : (16u >> (n - 2)) / 4;
+      aztec_put_level(img, w, w, level, 4, ox, oy);
+    }
+  }
+}
 // Bicubic (a = -0.5) resize of one axis, edges clamped to the source (as Pillow's).
 void aztec_resize_axis(const std::vector<AztecRgb>& src, uint32_t sw, uint32_t sh, uint32_t dn, bool horizontal,
                        std::vector<AztecRgb>& dst) {
@@ -4810,21 +5013,12 @@ void aztec_resize_axis(const std::vector<AztecRgb>& src, uint32_t sw, uint32_t s
     }
   }
 }
-// The doors' texture: a new texture object in guest memory, made from the wall's.
-uint32_t ge_aztec_build_door_texture(uint8_t* base, uint32_t wall) {
+// The doors' picture, made from the wall's (512x512 DXT1, tiled): 0x30000 bytes at `raw`.
+void aztec_make_door(const uint8_t* wall, uint8_t* raw) {
   constexpr uint32_t kSize = 512, kCrop = 170, kCropX = 330, kCropY = 140;
   constexpr float kTint[3] = {0.219f, 0.268f, 0.290f};  // walls' colour x 1.05 on screen (measured)
-  const auto t0 = std::chrono::steady_clock::now();
-  const GeTexInfo wt = ge_tex_info(base, wall);
-  auto* memory = rex::system::kernel_state()->memory();
-  const uint32_t data = memory->SystemHeapAlloc(0x30000, 0x1000, rex::memory::kSystemHeapPhysical);
-  const uint32_t obj = memory->SystemHeapAlloc(0x80);
-  if (!wt.data || data < 0xE0000000u || !obj) {
-    REXKRNL_WARN("GEAZTECDOOR no memory for the doors' texture ({:08X} {:08X})", data, obj);
-    return 0;
-  }
   std::vector<AztecRgb> full, crop(size_t(kCrop) * kCrop), wide, img;
-  aztec_decode_dxt1(base + wt.data, kSize, kSize, full);
+  aztec_decode_dxt1(wall, kSize, kSize, full);
   double full_mean[3] = {};
   for (const AztecRgb& p : full) full_mean[0] += p.r, full_mean[1] += p.g, full_mean[2] += p.b;
   for (uint32_t y = 0; y < kCrop; ++y)
@@ -4862,34 +5056,20 @@ uint32_t ge_aztec_build_door_texture(uint8_t* base, uint32_t wall) {
   for (AztecRgb& p : img)
     p = {uint8_t(std::min(255L, std::lround(p.r * gain[0]))), uint8_t(std::min(255L, std::lround(p.g * gain[1]))),
          uint8_t(std::min(255L, std::lround(p.b * gain[2])))};
-  // Base level, then the mips as the wall's are stored: levels 1-4 each in their own
-  // 32x32-block tiles (4 KB aligned) from the mip address, levels 5-9 packed in one tile.
-  uint8_t* raw = base + data + ge::E0HostOffset();
-  aztec_put_level(img, kSize, kSize, raw, kSize / 4, 0, 0);
-  uint8_t* level = raw + 0x20000;
-  for (uint32_t l = 1, w = kSize / 2; w >= 1; ++l, w /= 2) {
-    std::vector<AztecRgb> half(size_t(w) * w);
-    const uint32_t pw = w * 2;
-    for (uint32_t y = 0; y < w; ++y) {
-      for (uint32_t x = 0; x < w; ++x) {
-        const AztecRgb* q[4] = {&img[size_t(2 * y) * pw + 2 * x], &img[size_t(2 * y) * pw + 2 * x + 1],
-                                &img[size_t(2 * y + 1) * pw + 2 * x], &img[size_t(2 * y + 1) * pw + 2 * x + 1]};
-        half[size_t(y) * w + x] = {uint8_t((q[0]->r + q[1]->r + q[2]->r + q[3]->r + 2) / 4),
-                                   uint8_t((q[0]->g + q[1]->g + q[2]->g + q[3]->g + 2) / 4),
-                                   uint8_t((q[0]->b + q[1]->b + q[2]->b + q[3]->b + 2) / 4)};
-      }
-    }
-    img.swap(half);
-    const uint32_t blocks_w = std::max(1u, w / 4);
-    if (l < 5) {
-      aztec_put_level(img, w, w, level, blocks_w, 0, 0);
-      level += size_t((blocks_w + 31) & ~31u) * ((blocks_w + 31) & ~31u) * 8;
-    } else {  // the packed tail (square texture: 16 >> n along x, then 16 >> (n - 2) along y)
-      const uint32_t n = l - 5;
-      const uint32_t ox = n < 3 ? (16u >> n) / 4 : 0, oy = n < 3 ? 0 : (16u >> (n - 2)) / 4;
-      aztec_put_level(img, w, w, level, 4, ox, oy);
-    }
+  aztec_put_texture(img, kSize, raw);
+}
+// The doors' texture: a new texture object in guest memory.
+uint32_t ge_aztec_build_door_texture(uint8_t* base, uint32_t wall) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const GeTexInfo wt = ge_tex_info(base, wall);
+  auto* memory = rex::system::kernel_state()->memory();
+  const uint32_t data = memory->SystemHeapAlloc(0x30000, 0x1000, rex::memory::kSystemHeapPhysical);
+  const uint32_t obj = memory->SystemHeapAlloc(0x80);
+  if (!wt.data || data < 0xE0000000u || !obj) {
+    REXKRNL_WARN("GEAZTECDOOR no memory for the doors' texture ({:08X} {:08X})", data, obj);
+    return 0;
   }
+  aztec_make_door(base + wt.data, base + data + ge::E0HostOffset());
   // The object: the wall's, pointing at the new levels, mirrored addressing.
   for (uint32_t i = 0; i < 64; i += 4) ST32(base, obj + i, LD32(base, wall + i));
   ST32(base, obj + 28, LD32(base, wall + 28) | (1u << 10) | (1u << 13));
@@ -4900,6 +5080,34 @@ uint32_t ge_aztec_build_door_texture(uint8_t* base, uint32_t wall) {
   return obj;
 }
 }  // namespace
+std::vector<uint8_t> ge::made::AztecDoors(const uint8_t* wall) {
+  if (!REXCVAR_GET(ge_aztec_stone_doors)) return {};
+  std::vector<uint8_t> raw(0x30000);
+  aztec_make_door(wall, raw.data());
+  return raw;
+}
+// 512x512 RGB texels as the game stores such a picture (ge_plastique.cpp).
+std::vector<uint8_t> ge_encode_texture_512(const uint8_t* rgb) {
+  std::vector<AztecRgb> img(size_t(512) * 512);
+  std::memcpy(img.data(), rgb, img.size() * 3);
+  std::vector<uint8_t> raw(0x30000);
+  aztec_put_texture(img, 512, raw.data());
+  return raw;
+}
+// A texture object of our own from 512x512 RGB texels (ge_plastique.cpp); 0 = no memory.
+uint32_t ge_make_texture_512(uint8_t* base, const uint8_t* rgb) {
+  auto* memory = rex::system::kernel_state()->memory();
+  const uint32_t data = memory->SystemHeapAlloc(0x30000, 0x1000, rex::memory::kSystemHeapPhysical);
+  const uint32_t obj = memory->SystemHeapAlloc(0x80);
+  if (data < 0xE0000000u || !obj) return 0;
+  const std::vector<uint8_t> raw = ge_encode_texture_512(rgb);
+  std::memcpy(base + data + ge::E0HostOffset(), raw.data(), raw.size());
+  // As the game's own 512x512 DXT1 objects, with ten levels.
+  const uint32_t words[16] = {3, 1, 0, 0, 0, 0xFFFF0000u, 0xFFFF0000u, 0x84000002u, data | 0x52u, 0x003FE1FFu,
+                              0x00000D10u, 9u << 6, (data + 0x20000u) | 0xA00u, 0, 0, 0};
+  for (uint32_t i = 0; i < 16; ++i) ST32(base, obj + 4 * i, words[i]);
+  return obj;
+}
 bool ge_aztec_door_set_texture(uint8_t* base, PPCRegister& r5) {
   constexpr uint32_t kDoorN64 = 0x8C86A9C3u;  // 64x64 N64 stone block (the door models)
   constexpr uint32_t kWall = 0x8363515Fu;     // 512x512 remastered stone wall with ivy
@@ -4968,11 +5176,27 @@ uint32_t ge_train_wall_plate(uint8_t* base, uint32_t bound, uint32_t before) {
   return plate;
 }
 
+namespace ge { uint32_t PlastiqueTexture(); }  // ge_plastique.cpp: while it draws its block
+namespace ge { uint32_t SharperTexture(uint8_t* base, uint32_t texture); }  // ge_sharper.cpp
+namespace ge { uint32_t CaiusTexture(uint8_t* base, uint32_t texture); }  // ge_caius_crates.cpp: while it draws one of its crates
+
 void ge_jungle_set_texture(PPCRegister& r5) {
+  if (const uint32_t block = ge::PlastiqueTexture(); block && r5.u32) {
+    r5.u64 = block;
+    return;
+  }
+  if (const uint32_t word = ge::CaiusTexture(rex::system::kernel_state()->memory()->virtual_membase(), r5.u32)) {
+    r5.u64 = word;
+    return;
+  }
   if (r5.u32 && ge_egypt_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   if (r5.u32 && ge_egypt_palm_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   if (r5.u32 && ge_aztec_door_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   if (r5.u32 && ge_aztec_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
+  if (const uint32_t big = ge::SharperTexture(rex::system::kernel_state()->memory()->virtual_membase(), r5.u32)) {
+    r5.u64 = big;
+    return;
+  }
   // The level's checker objects (it has two) and the leaf each one becomes.
   struct Swap { uint32_t missing, leaf; };
   static Swap swaps[4];
@@ -5022,15 +5246,22 @@ void ge_jungle_set_texture(PPCRegister& r5) {
 // chosen TV, so the frame is presented at that shape too (4:3, 21:9 and 32:9;
 // 16:9 is the frame's own), with bars where the window differs.
 //
-// 32:9 is the game's own 21:9 mode made wider: the game keeps option 13 and
+// Screens sold as 21:9 are a little wider than that (3440x1440 is 2.39,
+// 2560x1080 2.37, 3840x1600 2.4), which left thin bars at the sides. So with
+// 21:9, on Auto or chosen, a mission takes the window's own shape when the
+// window is an ultrawide one (2.2 to 2.9), and fills it edge to edge.
+//
+// Those shapes and 32:9 are the game's own 21:9 mode made wider: the game keeps option 13 and
 // takes its 21:9 code paths, and four hooks swap the one shape-specific
 // number each of those paths uses (see ge_wide_*). The game asks for the
 // picture's shape through one getter (sub_820C32B8: 4/3, 16/9 or 21/9), and the
 // view, HUD and split-screen layouts all follow that number.
 REXCVAR_DEFINE_STRING(ge_screen_ratio, "auto", "Video",
                       "Screen ratio: auto (follow the window's shape), 4:3, 16:9, 21:9 or 32:9");
-// The screen ratio is 32:9 in a mission (the game's 21:9 mode widened).
-std::atomic<bool> g_ratio_32x9{false};
+// The picture's shape in a mission when the game's 21:9 mode is made wider (or
+// narrower) than 21:9: 32/9, or an ultrawide window's own. 0 = the game's own numbers.
+std::atomic<float> g_wide_shape{0.0f};
+constexpr double kGameWideShape = 21.0 / 9.0;
 // Window shape -> ratio for Auto: 0 4:3, 1 16:9, 2 21:9, 3 32:9. 2.9 sits
 // between 21:9 screens (2.33 to 2.39) and 32:9 ones (3.56).
 int ge_ratio_for_window(float aspect) {
@@ -5038,14 +5269,14 @@ int ge_ratio_for_window(float aspect) {
 }
 
 // The picture's shape, sub_820C32B8: its 21:9 return (lfs f1 at 0x820C330C)
-// becomes 32/9.
+// becomes the shape in use.
 void ge_wide_aspect(PPCRegister& f1) {
-  if (g_ratio_32x9.load(std::memory_order_relaxed)) f1.f64 = static_cast<double>(32.0f / 9.0f);
+  if (const float shape = g_wide_shape.load(std::memory_order_relaxed); shape > 0.0f) f1.f64 = static_cast<double>(shape);
 }
 // The pause watch's own perspective (sub_820C4A68 picks 4/3, 16/9 or 21/9
 // inline; its 21:9 load is at 0x820C4C48).
 void ge_wide_watch_aspect(PPCRegister& f2) {
-  if (g_ratio_32x9.load(std::memory_order_relaxed)) f2.f64 = static_cast<double>(32.0f / 9.0f);
+  if (const float shape = g_wide_shape.load(std::memory_order_relaxed); shape > 0.0f) f2.f64 = static_cast<double>(shape);
 }
 // The pause watch at 32:9. Raising the watch brings Bond's arm up at the
 // game's 60 degree view, then zooms in on the face. The arm model stops just
@@ -5060,6 +5291,18 @@ void ge_wide_watch_aspect(PPCRegister& f2) {
 // zoom is narrower than that (about 39 degrees) nothing changes, so the open
 // watch is the game's own. Eased in and out over about an eighth of a second
 // as the arm comes up (states 3-7, 12; 1, 2 and 8 move the gun).
+//
+// Weapon FOV (Display; ge_weapon_fov, issue #37) uses the same pass: the gun and
+// hands alone are drawn with a wider view, so they look smaller and further off;
+// the level, the crosshair and where shots go stay as they are. A zoomed view
+// widens the gun by the same proportion. Not while the watch arm is up. The view
+// also keeps the FOV for its crosshair and culling maths (player+4440..4552), so
+// ge_view_turn_end sets the real one again once the hands are drawn.
+REXCVAR_DEFINE_INT32(ge_weapon_fov, 60, "Video",
+                     "Field of view the gun and hands are drawn with, in degrees (60 = original); the level's view stays")
+    .range(60, 80);  // wider shows where some models end (D5K stock, watch laser arms)
+static double g_hands_view_fov = 0.0;  // the view's own FOV while the hands are drawn with another
+
 void ge_wide_watch_hands(PPCRegister& f1) {
   using clock = std::chrono::steady_clock;
   static double blend = 0.0;
@@ -5075,11 +5318,21 @@ void ge_wide_watch_hands(PPCRegister& f1) {
   const uint32_t st = player ? LD32(base, player + 0x2E8u) : 0u;
   const bool arm_up = (st >= 3 && st <= 7) || st == 12;
   blend = arm_up ? std::min(1.0, blend + dt / 0.125) : std::max(0.0, blend - dt / 0.125);
-  if (blend <= 0.0 || !cam || !g_ratio_32x9.load(std::memory_order_relaxed)) return;
-  const double aspect = LDF32(base, cam + 12u);  // this view's shape (split-screen views are not 32:9)
-  if (!(aspect > 2.4)) return;
+  g_hands_view_fov = 0.0;
+  if (const int weapon = REXCVAR_GET(ge_weapon_fov); weapon > 60 && blend < 1.0 && f1.f64 > 0.0) {
+    constexpr double kHalfDegree = 3.14159265358979323846 / 360.0;
+    const double wider = std::tan(std::min(weapon, 80) * kHalfDegree) / std::tan(60.0 * kHalfDegree);
+    const double scale = 1.0 + (wider - 1.0) * (1.0 - blend);
+    g_hands_view_fov = f1.f64;
+    f1.f64 = static_cast<double>(static_cast<float>(std::atan(std::tan(f1.f64 * kHalfDegree) * scale) / kHalfDegree));
+  }
+  if (blend <= 0.0 || !cam || !(g_wide_shape.load(std::memory_order_relaxed) > 0.0f)) return;
+  const double aspect = LDF32(base, cam + 12u);  // this view's shape (split-screen views are not this wide)
+  if (!(aspect > 2.34)) return;
   constexpr double kHalf = 3.14159265358979323846 / 360.0;
-  const double max_across = std::tan(60.0 * kHalf) * 2.15;  // a little narrower than 21:9 (2.33): 21:9 itself only just hides the end
+  // 32:9: a little narrower than 21:9 (2.33), which itself only just hides the end.
+  // An ultrawide screen's 2.37 to 2.4: exactly what 21:9 shows, so the arm looks as it does there.
+  const double max_across = std::tan(60.0 * kHalf) * (aspect < 2.9 ? kGameWideShape : 2.15);
   const double across = std::tan(f1.f64 * kHalf) * aspect;
   if (across <= max_across) return;
   const double want = across + (max_across - across) * blend;
@@ -5087,24 +5340,25 @@ void ge_wide_watch_hands(PPCRegister& f1) {
 }
 // Aiming with a gamepad (sub_820B99E8 -> sub_820A4828): the stick moves the
 // crosshair across a part of the screen's width, 0.75 of it in 16:9 and 0.8333
-// in 21:9 (lfs f0 at 0x820BBBFC). 32:9 keeps 21:9's reach in degrees (the same
+// in 21:9 (lfs f0 at 0x820BBBFC). A wider shape keeps 21:9's reach in degrees (the same
 // part of the view as 21:9), not in screen widths, so aiming feels the same
 // and the crosshair does not wander off to the edges of a very wide screen.
 void ge_wide_aim_reach(PPCRegister& f0) {
-  if (g_ratio_32x9.load(std::memory_order_relaxed))
-    f0.f64 = static_cast<double>(static_cast<float>(f0.f64 * (21.0 / 32.0)));
+  if (const float shape = g_wide_shape.load(std::memory_order_relaxed); shape > 0.0f)
+    f0.f64 = static_cast<double>(static_cast<float>(f0.f64 * (kGameWideShape / shape)));
 }
 
 // The health and armour bars shown when Bond is hit (sub_820B3338) are drawn
 // in a fixed 1600x1200 view (left -800, right 800 in f3/f4 for sub_8238B608),
 // whatever the screen's shape, so the game's wide modes stretch them with the
 // picture: at 21:9 they are 1.3x as wide as at 16:9, and at 32:9 they would be
-// 2x. 32:9 widens that view by 32/21, so the bars keep their 21:9 size and
+// 2x. That view is widened as the picture is (32/21 at 32:9), so the bars keep their 21:9 size and
 // place (the same distance from the middle as on a 21:9 screen).
 void ge_wide_health_bars(PPCRegister& f3, PPCRegister& f4) {
-  if (!g_ratio_32x9.load(std::memory_order_relaxed)) return;
-  f3.f64 = static_cast<double>(static_cast<float>(f3.f64 * (32.0 / 21.0)));
-  f4.f64 = static_cast<double>(static_cast<float>(f4.f64 * (32.0 / 21.0)));
+  const float shape = g_wide_shape.load(std::memory_order_relaxed);
+  if (!(shape > 0.0f)) return;
+  f3.f64 = static_cast<double>(static_cast<float>(f3.f64 * (shape / kGameWideShape)));
+  f4.f64 = static_cast<double>(static_cast<float>(f4.f64 * (shape / kGameWideShape)));
 }
 
 void ge_screen_ratio_tick(uint8_t* base) {
@@ -5145,12 +5399,18 @@ void ge_screen_ratio_tick(uint8_t* base) {
   if (ratio >= 2 && LD32(base, GE_CURRENT_STAGE) == GE_TITLE_STAGE) ratio = 1;
   const uint32_t word = LD32(base, profile + 0x298u);
   const uint32_t want = (word & ~0x3000u) | (ratio >= 2 ? 0x2000u : ratio == 1 ? 0x1000u : 0u);
-  // The 32:9 numbers go in with the option bit, so the game never sees 21:9
-  // with 32:9 numbers or the other way round.
-  g_ratio_32x9.store(ratio == 3, std::memory_order_relaxed);
+  // 21:9 in an ultrawide window: the window's own shape (see above).
+  const bool fill = ratio == 2 && ge_ratio_for_window(aspect) == 2;
+  // The shape goes in with the option bit, so the game never sees one without
+  // the other.
+  g_wide_shape.store(ratio == 3 ? 32.0f / 9.0f : fill ? aspect : 0.0f, std::memory_order_relaxed);
   if (want != word) ST32(base, profile + 0x298u, want);
-  if (ratio == shown) return;
+  static int fill_w = 0, fill_h = 0;  // the window the shape was taken from (0 = not taken from it)
+  const int fw = fill ? static_cast<int>(rc.right) : 0, fh = fill ? static_cast<int>(rc.bottom) : 0;
+  if (ratio == shown && fw == fill_w && fh == fill_h) return;
   shown = ratio;
+  fill_w = fw;
+  fill_h = fh;
   if (applied_at < 0) {
     applied_at = polls;
     REXKRNL_INFO("GEBOOTCOVER first ratio at poll {}", polls);
@@ -5158,21 +5418,22 @@ void ge_screen_ratio_tick(uint8_t* base) {
   static const char* const kX[] = {"4", "0", "21", "32"};
   static const char* const kY[] = {"3", "0", "9", "9"};
   static const char* const kName[] = {"4:3", "16:9", "21:9", "32:9"};
-  rex::cvar::SetFlagByName("present_aspect_x", kX[ratio]);
-  rex::cvar::SetFlagByName("present_aspect_y", kY[ratio]);
-  REXKRNL_INFO("GERATIO window {}x{} -> screen ratio {}", rc.right, rc.bottom, kName[ratio]);
+  rex::cvar::SetFlagByName("present_aspect_x", fill ? std::to_string(fw) : std::string(kX[ratio]));
+  rex::cvar::SetFlagByName("present_aspect_y", fill ? std::to_string(fh) : std::string(kY[ratio]));
+  REXKRNL_INFO("GERATIO window {}x{} -> screen ratio {}{}", rc.right, rc.bottom, kName[ratio],
+               fill ? " (the window's own shape)" : "");
 }
 
-// Watch Options tab: Centre Dot is added as draw row 3 (selection 5) and the
+// Watch Options tab: Crosshair is added as draw row 3 (selection 5) and the
 // game's rows from Show Aim Crosshair down move one place (ge_native_menu.cpp);
 // Screen Letterbox and Screen Ratio are not drawn (the row loop in sub_820C61A8,
 // checked at 0x820C69F8, stops after draw row 8) and up/down wraps within
 // selections 0..10 (sub_820C3780, 0x820C3840).
-namespace ge { void WatchCenterDotRow(uint8_t* base); }
+namespace ge { void WatchCrosshairRow(uint8_t* base); }
 void ge_watch_hide_ratio_draw(PPCRegister& r27) {
   if (r27.s32 == 2) {
     uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
-    ge::WatchCenterDotRow(base);
+    ge::WatchCrosshairRow(base);
   } else if (r27.s32 == 8) {
     uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
     // Entering the tab from below selects 11 (Screen Ratio): use 10.
@@ -5205,18 +5466,27 @@ void ge_watch_hide_ratio_nav(PPCRegister& r11) {
 REXCVAR_DEFINE_BOOL(ge_watch_fit, true, "Video",
                     "Pause watch: keep the health and armour arcs on screen on every tab "
                     "(off = the game's own closer zoom on Equipment, Controls, Options and Briefing)");
-constexpr double kWatchFitFov = 6.3;   // degrees; arcs fit with a small margin at any width
+// Degrees; arcs fit with a small margin at any width. A float's 6.3:
+// the menu only opens once the view, a float, equals its target exactly.
+constexpr double kWatchFitFov = 6.3f;
 float g_watch_fit_scale = 1.0f;        // 2D page scale in use (1 = the game's own)
 
 // sub_820B14A0 sets the zoom target in f1 on a tab change. Only while the watch
-// is up (bondview+0x2E8), so a zoom of any other kind is never touched. Raising
-// the watch sets its own target (sub_820B1548); ge_watch_fit_tick eases that
-// one out to the fit once the watch is open.
+// is up (bondview+0x2E8), so a zoom of any other kind is never touched.
 void ge_watch_zoom_target(PPCRegister& f1) {
   if (!REXCVAR_GET(ge_watch_fit) || f1.f64 >= kWatchFitFov) return;
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
   const uint32_t player = LD32(base, 0x82F1FAACu);
   if (player && LD32(base, player + 0x2E8u) != 0u) f1.f64 = kWatchFitFov;
+}
+
+// Raising the watch zooms to the open tab's own view, which sub_820B1548 asks
+// for here (its only caller). It has to end at the fit as well: it used to go on
+// to the game's closer view, and the view then moved back out to the fit just as
+// the menu came up (issue #64).
+extern "C" REX_FUNC(sub_820C35E8) {
+  __imp__sub_820C35E8(ctx, base);
+  if (REXCVAR_GET(ge_watch_fit) && ctx.f1.f64 < kWatchFitFov) ctx.f1.f64 = kWatchFitFov;
 }
 
 // 2D matrices the watch page draws through that the game sets now and then
@@ -5261,9 +5531,10 @@ void ge_watch_fit_tick(uint8_t* base) {
   const bool single_player = LD32(base, ge::mp::kPlayerTable + 4u) == 0u;
   const uint32_t tab = LD32(base, 0x82F1F970u);
   const bool in_level = LD32(base, 0x82423E00u) != 90u;
-  const uint32_t player = LD32(base, 0x82F1FAACu);
-  const bool open = REXCVAR_GET(ge_watch_fit) && in_level && single_player && player &&
-                    LD32(base, 0x82F1E70Cu) == 1u && tab <= 4u;
+  const uint32_t reader = in_level ? ge::coop::WatchReader(base) : 0u;  // online co-op
+  const uint32_t player = reader ? reader : LD32(base, 0x82F1FAACu);
+  const bool open = REXCVAR_GET(ge_watch_fit) && in_level && player && tab <= 4u &&
+                    (reader || (single_player && LD32(base, 0x82F1E70Cu) == 1u));
   float k = 1.0f;
   if (open) {
     // The FOV the game laid this tab out for, read from its own table.
@@ -5284,7 +5555,10 @@ void ge_watch_fit_tick(uint8_t* base) {
       const PPCContext saved = *ctx;
       ctx->f1.f64 = kWatchFitFov;
       ctx->f2.f64 = 10.0;  // frames, like a short tab change
+      const uint32_t current = LD32(base, 0x82F1FAACu);  // the Bond it zooms for
+      ST32(base, 0x82F1FAACu, player);
       sub_820B14A0(*ctx, base);
+      ST32(base, 0x82F1FAACu, current);
       *ctx = saved;
     }
   }
@@ -5365,6 +5639,15 @@ void ge_watch_fit_draw_matrix(PPCRegister& r3) {
 // part that lies on the desk beside it (ge_postfx.cpp). The mouse may take the
 // crosshair anywhere in the window (ge_menu_cursor_limits).
 namespace ge {
+// A place on the menus (440 x 330 units) as a point in a w x h window.
+bool MenuPointInWindow(float w, float h, float menu_x, float menu_y, float& x, float& y) {
+  const RECT rc{0, 0, static_cast<LONG>(w), static_cast<LONG>(h)};
+  const PictureRect box = ge_menu_rect(rc);
+  if (box.w < 1.f || box.h < 1.f) return false;
+  x = box.x + menu_x / 440.f * box.w;
+  y = box.y + menu_y / 330.f * box.h;
+  return true;
+}
 bool MenuCrosshairInWindow(float w, float h, float& x, float& y, float& unit_px) {
   auto* ks = rex::system::kernel_state();
   if (!ks || !ks->memory()) return false;
@@ -5383,18 +5666,36 @@ bool MenuCrosshairInWindow(float w, float h, float& x, float& y, float& unit_px)
 }
 }  // namespace ge
 
-// Other Settings rows: see ge_other_rows_draw / ge_other_row_select in
-// ge_native_menu.cpp (Screen Ratio hidden, Centre Dot added).
-
-// Centre Dot (ge_center_dot): the white centre dot is drawn by the overlay
-// (ge_postfx.cpp) only while the local player is in control in a mission:
-// not on the front end, paused (watch), in a cutscene or aiming (the game draws
-// its own crosshair then).
+// The solo mission's time in 60ths of a second, for the speedrun timer
+// (ge_speedrun.cpp); false when it is not to be drawn. It is the game's own level clock, the one the
+// mission report gives in whole seconds: it starts when the player gets control
+// (sub_820BDC80 counts it in first person only), stands still while the watch is
+// up and in cutscenes, and starts again with the mission.
 namespace ge {
-// One dot for each view of this PC (split screen has several), at the middle of
-// that view, as fractions of the picture. Returns how many.
-int CenterDots(float (&at)[4][2]) {
-  if (rex::cvar::GetFlagByName("ge_center_dot") != "true") return 0;
+bool MissionTime(uint32_t& ticks) {
+  auto* ks = rex::system::kernel_state();
+  if (!ks || !ks->memory()) return false;
+  uint8_t* base = ks->memory()->virtual_membase();
+  const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
+  if (stage == GE_TITLE_STAGE || stage >= 0x40u) return false;
+  const uint32_t player = LD32(base, ge::mp::kPlayerTable);
+  if (!player || LD32(base, ge::mp::kPlayerTable + 4u) != 0u || ge::coop::g_net) return false;  // solo only
+  if (LD32(base, GE_PAUSE_FLAG) != 0u || LD32(base, player + GE_OFF_WATCH) != 0u) return false;  // under the watch
+  ticks = LD32(base, 0x82F1F41Cu);
+  return ticks != 0u;  // 0: the opening cutscene
+}
+}  // namespace ge
+
+// Other Settings rows: see ge_other_rows_draw / ge_other_row_select in
+// ge_native_menu.cpp (Screen Ratio hidden, Crosshair added).
+
+// Crosshair (ge_crosshair): drawn by the overlay (ge_postfx.cpp) only while the
+// local player is in control in a mission: not on the front end, paused (watch),
+// in a cutscene or aiming (the game draws its own crosshair then).
+namespace ge {
+// One crosshair for each view of this PC (split screen has several), where that
+// player's shots go, as fractions of the picture. Returns how many.
+int Crosshairs(float (&at)[4][2]) {
   auto* ks = rex::system::kernel_state();
   if (!ks || !ks->memory()) return 0;
   uint8_t* base = ks->memory()->virtual_membase();
@@ -5415,8 +5716,15 @@ int CenterDots(float (&at)[4][2]) {
     const float x = LD16(base, p + 0x904u) / 320.f, y = LD16(base, p + 0x906u) / 240.f;
     const bool whole = !several || w <= 0.f || h <= 0.f || x + w > 1.01f || y + h > 1.02f ||
                        (w > 0.9f && x < 0.05f && std::fabs(y + h * 0.5f - 0.5f) < 0.02f);
-    at[n][0] = whole ? 0.5f : x + w * 0.5f;
-    at[n][1] = whole ? 0.5f : y + h * 0.5f;
+    // Shots go to the game's own crosshair (sub_820A49A0), which it keeps when not
+    // aiming too: -1..1 across the view, 0 in the middle. Weapon Sway drifts it as
+    // the player turns, and auto-aim moves it to its target (issue #26).
+    float ch_x = LDF32(base, p + GE_OFF_CH_X), ch_y = LDF32(base, p + GE_OFF_CH_Y);
+    ch_x = std::isfinite(ch_x) ? std::clamp(ch_x, -1.f, 1.f) : 0.f;
+    ch_y = std::isfinite(ch_y) ? std::clamp(ch_y, -1.f, 1.f) : 0.f;
+    const float view_w = whole && w <= 0.9f ? 1.f : w, view_h = whole && h <= 0.5f ? 1.f : std::min(h, 1.f);
+    at[n][0] = (whole ? 0.5f : x + w * 0.5f) + ch_x * 0.5f * view_w;
+    at[n][1] = (whole ? 0.5f : y + h * 0.5f) + ch_y * 0.5f * view_h;
     ++n;
   }
   return n;
@@ -6130,8 +6438,8 @@ void ge_weapon_back_tick(bool input_active) {  // once per controller poll
 
 // ---------------------------------------------------------------------------
 // Watch (the in-mission pause menu) with the mouse. The pointer is shown while
-// the watch is open. Clicking a tab bar steps the game's own tab switch
-// (LT/RT); pointing at a row selects it; clicking a row activates it (A) or,
+// the watch is open. Clicking a tab bar goes to that tab (ge_watch_go_tab);
+// pointing at a row selects it; clicking a row activates it (A) or,
 // on a choice, steps the game's own left/right to it; dragging on the Music
 // or FX bar holds left/right until the bar reaches the pointer; right click is
 // B. Everything goes through the game's own input handling, so its sounds and
@@ -6156,6 +6464,48 @@ POINT g_watch_last{-1, -1};
 
 void ge_watch_press(uint32_t press, int times = 1) {
   for (int i = 0; i < times; ++i) g_watch_queue.push_back(press);
+}
+
+// Issue #64: tabs and the equipment list, set the way the game's own input does.
+constexpr uint32_t GE_WATCH_BUSY = 0x82F1F98Cu;          // the page takes no input while this is set
+constexpr uint32_t GE_WATCH_EQUIP_CURSOR = 0x82F1F9A0u;  // float: the list's place, selection = its whole part
+constexpr uint32_t GE_WATCH_EQUIP_STILL = 0x82F1F9A4u;   // 1 once the list has scrolled to the selection
+constexpr uint32_t GE_WATCH_ROW_CENTRE = 0x82003D38u;    // float: what the game adds to a row for the cursor
+int g_watch_goal_tab = -1, g_watch_goal_polls = 0;       // a clicked tab waiting for the page to take input
+uint32_t g_watch_last_tab = UINT32_MAX;                  // the tab at the last poll (UINT32_MAX: watch closed)
+
+// The tab change sound (with its flicker of static), sub_820C3558.
+void ge_watch_tab_sound() {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  const PPCContext saved = *ctx;
+  sub_820C3558(*ctx, base);
+  *ctx = saved;
+}
+
+// Goes straight to a tab, with what the game's own tab changes set (sub_820C76A8,
+// 7790, 78C8, 79C0 and 7AB8). Stepping there with LT / RT showed every tab in
+// between for a moment.
+void ge_watch_go_tab(uint8_t* base, uint32_t tab) {
+  switch (tab) {
+    case 0:
+      ST32(base, 0x82F1F988u, 0u);
+      if (static_cast<int32_t>(LD32(base, GE_WATCH_SEL_MAIN)) >= 6) ST32(base, GE_WATCH_SEL_MAIN, 2u);
+      break;
+    case 2: ST32(base, GE_WATCH_SEL_CONTROLS, 0u); break;
+    case 3: ST32(base, GE_WATCH_SEL_OPTIONS, 0u); break;
+    default: break;
+  }
+  ST32(base, GE_WATCH_TAB, tab);
+  ge_watch_tab_sound();
+  PPCContext* ctx; uint8_t* b; getcb(ctx, b);
+  const PPCContext saved = *ctx;
+  const uint32_t current = LD32(base, 0x82F1FAACu);  // the Bond it zooms for
+  if (const uint32_t reader = ge::coop::WatchReader(base)) ST32(base, 0x82F1FAACu, reader);
+  sub_820C35E8(*ctx, b);  // f1 = the tab's view
+  ctx->f2.f64 = LDF32(base, 0x82003864u);  // over the game's own time for a tab change
+  sub_820B14A0(*ctx, b);
+  ST32(base, 0x82F1FAACu, current);
+  *ctx = saved;
 }
 
 struct WatchBars { float x0, pitch, y; };
@@ -6210,7 +6560,7 @@ int ge_watch_row(uint8_t* base, uint32_t tab, float x, float y) {
       if (x < 230.f || x > 1160.f) return -1;
       if (y >= 88.f && y <= 136.f) return 0;
       if (y >= 150.f && y <= 200.f) return 1;
-      for (int r = 3; r <= 10; ++r)  // 5 = Centre Dot; 11 (ratio) is hidden
+      for (int r = 3; r <= 10; ++r)  // 5 = Crosshair; 11 (ratio) is hidden
         if (std::fabs(y - (268.f + 45.f * (r - 3))) <= 22.f) return r;
       return -1;
     default:
@@ -6298,8 +6648,8 @@ int ge_mp_menu_row(uint8_t* base, uint32_t player, float x, float y) {
 }
 
 // Runs every controller poll: plays queued presses into the slot-0 pad buffer.
-// Equipment list: goal row for the wheel / click, pressed towards until reached.
-int g_equip_goal = -1, g_equip_tries = 0, g_equip_settle = 0;
+// Equipment list: goal row for the wheel / click.
+int g_equip_goal = -1, g_equip_tries = 0;
 bool g_equip_press_a = false;
 
 int ge_equip_count() {  // the game's own item count for the Equipment page
@@ -6320,7 +6670,17 @@ void ge_watch_mouse(uint8_t* base) {
   const uint32_t mp_player = in_level ? ge_mp_paused_player(base) : 0u;
   const bool open = REXCVAR_GET(ge_mouselook_enable) && in_level &&
                     ((LD32(base, GE_WATCH_PAUSED) == 1u && single_player && tab <= 4u) ||
-                     mp_player != 0u);
+                     (tab <= 4u && ge::coop::WatchReader(base) != 0u) || mp_player != 0u);
+  // The game gives a tab change its sound except between Controls and Options
+  // (their views are the same, so it has no zoom to start): play it there, for a
+  // controller with Mouse Look off as well.
+  if (in_level && tab <= 4u && !mp_player &&
+      ((LD32(base, GE_WATCH_PAUSED) == 1u && single_player) || ge::coop::WatchReader(base) != 0u)) {
+    if ((g_watch_last_tab == 2u && tab == 3u) || (g_watch_last_tab == 3u && tab == 2u)) ge_watch_tab_sound();
+    g_watch_last_tab = tab;
+  } else {
+    g_watch_last_tab = UINT32_MAX;
+  }
   if (open != g_watch_open.load(std::memory_order_relaxed)) {
     g_watch_open.store(open, std::memory_order_relaxed);
     REXKRNL_INFO("GEWATCH {} (tab {})", open ? "open, pointer shown" : "closed", tab);
@@ -6328,6 +6688,7 @@ void ge_watch_mouse(uint8_t* base) {
     g_watch_queue.clear();
     g_watch_phase = 0;
     g_watch_slider = -1;
+    g_watch_goal_tab = -1;
     g_watch_last = {-1, -1};
     // Ignore a button that was already down as the watch opened.
     g_watch_lmb = (GeKeyState(VK_LBUTTON) & 0x8000) != 0;
@@ -6348,8 +6709,8 @@ void ge_watch_mouse(uint8_t* base) {
     const bool list_page = mp_player != 0u || tab <= 3u;
     const int net = down - up;
     if (!mp_player && tab == 1u) {
-      // Equipment: the game drops some d-pad taps while the list scrolls, so the
-      // wheel and clicks set a goal row and the presses repeat until it is reached.
+      // Equipment: the wheel and clicks set a goal row, and the list's own cursor
+      // is put there below. (Tapping the d-pad there took a third of a second a row.)
       if (net != 0) {
         const int from = g_equip_goal >= 0 ? g_equip_goal : static_cast<int32_t>(LD32(base, GE_WATCH_SEL_EQUIP));
         g_equip_goal = std::clamp(from + net, 0, std::max(0, ge_equip_count() - 1));
@@ -6363,18 +6724,27 @@ void ge_watch_mouse(uint8_t* base) {
   if (tab != 1u || mp_player) {
     g_equip_goal = -1;
   } else if (g_equip_goal >= 0 && g_watch_queue.empty() && g_watch_phase == 0) {
-    if (g_equip_settle > 0) {
-      --g_equip_settle;
-    } else {
-      const int sel = static_cast<int32_t>(LD32(base, GE_WATCH_SEL_EQUIP));
-      if (sel == g_equip_goal || ++g_equip_tries > 40) {
-        if (sel == g_equip_goal && g_equip_press_a) ge_watch_press(BTN_A);
-        g_equip_goal = -1;
-        g_equip_press_a = false;
-      } else {
-        ge_watch_press(g_equip_goal > sel ? BTN_DPAD_DOWN : BTN_DPAD_UP);
-        g_equip_settle = 8;
-      }
+    // The game takes the selection from the cursor at its next update and scrolls
+    // the list to it. A clicked item is chosen once the list is there.
+    const int sel = static_cast<int32_t>(LD32(base, GE_WATCH_SEL_EQUIP));
+    const bool there = sel == g_equip_goal && (!g_equip_press_a || LD32(base, GE_WATCH_EQUIP_STILL) != 0u);
+    if (there || ++g_equip_tries > 240) {
+      if (there && g_equip_press_a) ge_watch_press(BTN_A);
+      g_equip_goal = -1;
+      g_equip_press_a = false;
+    } else if (sel != g_equip_goal && LD32(base, GE_WATCH_BUSY) == 0u) {
+      STF32(base, GE_WATCH_EQUIP_CURSOR, static_cast<float>(g_equip_goal) + LDF32(base, GE_WATCH_ROW_CENTRE));
+    }
+  }
+
+  // A clicked tab.
+  if (!mp_player && g_watch_goal_tab >= 0) {
+    if (g_watch_goal_tab == static_cast<int>(tab) || ++g_watch_goal_polls > 120) {
+      g_watch_goal_tab = -1;
+    } else if (tab > 1u || LD32(base, GE_WATCH_BUSY) == 0u) {  // the main and equipment pages wait, as in the game
+      ge_watch_go_tab(base, static_cast<uint32_t>(g_watch_goal_tab));
+      g_watch_last_tab = static_cast<uint32_t>(g_watch_goal_tab);  // its sound has been played
+      g_watch_goal_tab = -1;
     }
   }
 
@@ -6457,11 +6827,11 @@ void ge_watch_mouse(uint8_t* base) {
       const WatchBars bars = ge_watch_bars(tab);
       const uint32_t sel_addr = ge_watch_sel_addr(tab);
       if (std::fabs(y - bars.y) <= 22.f) {
-        // Tab bars: step the game's own tab switch to the clicked one.
+        // Tab bars: straight to the clicked one (from the next poll on).
         const int i = static_cast<int>(std::floor((x - bars.x0) / bars.pitch + 0.5f));
         if (click && !busy && i >= 0 && i <= 4 && i != static_cast<int>(tab)) {
-          const int d = i - static_cast<int>(tab);
-          ge_watch_press(d > 0 ? kWatchRT : kWatchLT, std::abs(d));
+          g_watch_goal_tab = i;
+          g_watch_goal_polls = 0;
         }
       } else if (tab == 2u && ge::WatchKeyboardPage()) {
         // Keyboard Controls rows: 29.7 px apart from y 159 (720p), x about 330..830.
@@ -6551,6 +6921,32 @@ void ge_hold_crouch_input(PPCRegister& r15, PPCRegister& r20, PPCRegister& r21, 
   r21.u64 = crouch ? 1u : 0u;
   r20.u64 = stand ? 1u : 0u;
   r15.u64 = crouch || stand ? 1u : 0u;
+}
+
+// Faster Forward Run (issue #60). Bond's forward and sideways speeds are worked
+// out apart (player+640 and +632, each at most 1 on the stick, forward times 1.08
+// and up to 1.25 more after three seconds of running), so running diagonally is
+// about 1.5 times as fast as straight ahead. With the setting on, straight ahead
+// gets the speed of that diagonal, less of it the more he also strafes, so every
+// forward direction is as fast as the old best one and none is faster. Not in
+// multiplayer matches, where it would be an advantage over the others; online
+// co-op has it. Just after the game has worked out the forward speed (r11 = its
+// address, r10 = the player).
+REXCVAR_DEFINE_BOOL(ge_fast_forward_run, false, "Gameplay",
+                    "Run straight ahead as fast as running diagonally (off = the original speed; not in matches)");
+
+void ge_fast_forward_run_speed(PPCRegister& r10, PPCRegister& r11) {
+  if (!REXCVAR_GET(ge_fast_forward_run)) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  if (LD32(base, ge::mp::kPlayerTable + 4u) != 0u && !ge::coop::g_net) return;  // a match
+  const uint32_t player = r10.u32;
+  if (!player || (base[GE_NET_FLAG] != 0 && static_cast<int32_t>(LD32(base, player + 8528u)) == -1)) return;
+  const float forward = LDF32(base, r11.u32);
+  const float factor = 1.08f * LDF32(base, player + 644u);  // the game's own, with its run boost
+  if (forward <= 0.f || factor <= 0.f) return;
+  const float walk = std::min(1.f, forward / factor);  // the stick
+  const float side = std::clamp(std::fabs(LDF32(base, player + 632u)), 0.f, 1.f);
+  STF32(base, r11.u32, std::sqrt(forward * forward + walk * walk * (1.f - side * side)));
 }
 
 // Faster Pause (issue #37). Raising the watch takes about 1.7 s the first time
@@ -6897,6 +7293,15 @@ bool MigrateKeymap() {
   return true;
 }
 
+// Centre Dot (ge_center_dot, up to v0.9.11) is now one of the Crosshair's shapes: a
+// copy that had it on keeps its dot. Returns true when ge.toml needs saving.
+bool MigrateCenterDot() {
+  if (rex::cvar::GetFlagByName("ge_center_dot") != "true") return false;
+  if (rex::cvar::GetFlagByName("ge_crosshair") == "off") rex::cvar::SetFlagByName("ge_crosshair", "dot");
+  rex::cvar::SetFlagByName("ge_center_dot", "false");
+  return true;
+}
+
 // Key capture in the Keyboard & Mouse page: a wheel notch since the last call,
 // as "WheelUp" / "WheelDown" (GetAsyncKeyState cannot see the wheel).
 std::string TakeWheelNotch() {
@@ -6914,6 +7319,8 @@ std::string TakeWheelNotch() {
 // left stick / triggers when their keys are held (pad input is preserved).
 void ge_mouse_camera(uint8_t* base);  // defined above
 void ge_apply_ce_data_patches(uint8_t* base);  // ge_ce_patches.cpp
+void ge_help_natalya_tick(uint8_t* base);      // ge_coop.cpp
+void ge_coop_watch_tick(uint8_t* base);        // ge_coop.cpp
 void ge_fix_level_doorways(uint8_t* base);     // ge_level_doorways.cpp
 void ge_multiplayer_level_titles(uint8_t* base);  // ge_native_menu.cpp
 namespace ge { void ApplyPortraitTable(uint8_t* base); }  // ge_portraits.cpp
@@ -7156,22 +7563,69 @@ std::vector<std::pair<uint32_t, size_t>> g_see_through_found;
 // Remastered (with the temple textures swapped in): a flat warm stone grey.
 // The Frigate door: the grey of its other side. Which vertices were broken
 // comes from the stock block.
+//
+// The remastered cryptdoor2a and 2b (a stone door of three pieces: 2b over 2a over
+// a 2b turned upside down) also get new texture coordinates: they were laid out for
+// the N64's plain sand, so the temple wall's stones (see ge_egypt_set_texture) broke
+// off at every joint. The wall's picture lies on its side: its upright joints, 0.13
+// apart, are the courses here, and every piece's edges fall on one, whichever way
+// up it is.
+void stone_door_courses(uint8_t* base, const std::pair<uint32_t, size_t>& f) {
+  const SeeThroughModel& m = kSeeThroughModels[f.second];
+  const bool tall = std::strstr(m.rel, "new/prop/cryptdoor2a") != nullptr;
+  if (!tall && !std::strstr(m.rel, "new/prop/cryptdoor2b")) return;
+  const auto& stock = see_through_blocks()[f.second];
+  const auto at = [&](size_t v, int axis) {
+    uint32_t w;
+    std::memcpy(&w, stock.data() + v * kVertexStride + axis * 4, 4);
+    w = __builtin_bswap32(w);
+    float value;
+    std::memcpy(&value, &w, 4);
+    return value;
+  };
+  constexpr float kJoint = 0.238f, kCourse = 0.130f, kEnd = 0.09f;  // in the wall's picture
+  const float tile = tall ? 16384.0f : 8192.0f;                     // one picture in these coordinates
+  float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+  for (size_t v = 0; v < m.count; ++v)
+    for (int a = 0; a < 3; ++a) lo[a] = std::min(lo[a], at(v, a)), hi[a] = std::max(hi[a], at(v, a));
+  for (size_t q = 0; q + 4 <= m.count; q += 4) {
+    if (tall && q == 16) continue;  // the carved side
+    int flat = 0;                   // the axis this face looks along
+    for (int a = 1; a < 3; ++a)
+      if (at(q, a) == at(q + 1, a) && at(q, a) == at(q + 2, a)) flat = a;
+    for (size_t v = q; v < q + 4; ++v) {
+      const int down = flat == 1 ? 2 : 1, along = flat == 0 ? 2 : 0;
+      const float u = kJoint + kCourse * (hi[down] - at(v, down)) / 50.0f;  // four courses, two, or one
+      const float w = kEnd + 0.0018f * (at(v, along) - lo[along]);
+      const uint32_t uv = uint32_t(uint16_t(int16_t(u * tile))) << 16 | uint16_t(int16_t(w * tile));
+      ST32(base, f.first + uint32_t(v) * kVertexStride + 16u, uv);
+    }
+  }
+}
+
 void see_through_colour(uint8_t* base, const std::pair<uint32_t, size_t>& f, bool classic) {
   const auto& stock = see_through_blocks()[f.second];
   const SeeThroughModel& m = kSeeThroughModels[f.second];
   uint8_t* q = base + f.first;
+  bool courses = false;
   for (size_t v = 0; v < stock.size(); v += kVertexStride) {
     if (stock[v + 20] >= 0x80) continue;
     // Still our block (the game may have reused the memory): position unchanged.
     if (std::memcmp(q + v, stock.data() + v, 12) != 0) return;
+    if (!courses) {
+      stone_door_courses(base, f);
+      courses = true;
+    }
     uint8_t bgr[3] = {0xA0, 0xA0, 0xA0};
     if (m.stone && classic) {
       constexpr int tint[3] = {255, 240, 224};  // B, G, R: slightly cool, like the N64's
       for (int c = 0; c < 3; ++c)
         bgr[c] = static_cast<uint8_t>(std::clamp(0xE0 - stock[v + 21 + c] * 2, 0, 255) * tint[c] / 255);
     } else if (m.stone) {
-      const uint8_t grey[3] = {0x70, 0x7C, 0x88};
-      std::memcpy(bgr, grey, 3);
+      // The door of three pieces stands at the end of a dark passage.
+      const bool passage = std::strstr(m.rel, "cryptdoor2") != nullptr;
+      const uint8_t grey[2][3] = {{0x70, 0x7C, 0x88}, {0x36, 0x3C, 0x42}};
+      std::memcpy(bgr, grey[passage], 3);
     }
     q[v + 20] = 0xFF;
     std::memcpy(q + v + 21, bgr, 3);
@@ -7518,6 +7972,45 @@ struct PollTimer {
 };
 }  // namespace
 
+// Skip Intro (ge_skip_intro): the game starts on the main menu, without the legal
+// screen (menu 1), the logos (3, 4), the title (5) and the cast (25). Once a run:
+// the main menu goes back to menu 1 after 30 seconds without input, and that
+// show plays as ever (any button ends it).
+// Those screens each go to the main menu when a button is pressed (sub_820F68D0,
+// 69E8, 6AB8, 6B98 and 6C60), but not in the first show after the start
+// (0x8272B3A8 is 1 until the title has been): this does what they do then. The
+// main menu starts its own music. Menu 1 stays (behind the boot cover) until the
+// player's save has been read, or for as long as the game shows it.
+REXCVAR_DEFINE_BOOL(ge_skip_intro, false, "Gameplay",
+                    "Start on the main menu, without the logos and the gun barrel");
+static void ge_skip_intro_tick(PPCContext& ctx, uint8_t* base) {
+  static bool done = false;
+  if (done) return;
+  constexpr uint32_t kMenuCurrent = 0x8272B35Cu, kMenuRequested = 0x8272B360u;
+  const int32_t menu = static_cast<int32_t>(LD32(base, kMenuCurrent));
+  if (menu > 5 && menu != 24) {  // (24: between two screens)
+    done = true;
+    return;
+  }
+  if (!REXCVAR_GET(ge_skip_intro) || menu < 1 || menu > 5) return;
+  if (LD32(base, kMenuRequested) != 0xFFFFFFFFu) return;
+  const uint32_t profile = LD32(base, 0x83088228u);  // the first signed-in profile
+  if (menu == 1 && (!profile || base[profile + 1358u] == 0)) return;  // its save is not read yet
+  done = true;
+  ST32(base, 0x8272B3A8u, 0);  // the first show is over: a button ends the next ones
+  ST32(base, 0x82F61014u, 1);
+  ST32(base, 0x82F61018u, 0);
+  ST32(base, kMenuRequested, 7);
+  const PPCContext saved = ctx;
+  {
+    ge::coop::GuestFrame call(ctx);
+    ctx.r3.u64 = 0;
+    sub_820EE118(ctx, base);  // the crosshair on the main menu's first row
+  }
+  ctx = saved;
+  REXKRNL_INFO("GEBOOT intro skipped from menu {}", menu);
+}
+
 void ge_inject_keyboard(PPCRegister& /*r11*/) {
   PollTimer poll_timer;
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
@@ -7550,12 +8043,17 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   }
   ge_stan_edge_tick(base);
   ge_silo_missile_rooms_tick(base);
+  ge_help_natalya_tick(base);
+  ge_coop_watch_tick(base);
+  ge::report::Tick(base, ge_keys_have_focus() && (GeKeyState(VK_F8) & 0x8000) != 0);
   ge_dam_door_tick(base);
   ge_corpse_slots_tick(base);
   ge_see_through_doors_tick(base);
   ge_egypt_glass_tick(base);
   ge_credits_backdrop_tick(base);
 
+  ge_skip_intro_tick(*ctx, base);
+  ge::speedrun::Tick(*ctx, base);
   // Skip the boot screen that jokes about the Nintendo logo (menu 2, drawn by
   // sub_820ED378). The current menu is at 0x8272B35C and a requested change at
   // 0x8272B360 (-1 = none). The screen's own timeout in sub_820F69E8 sets
@@ -7794,6 +8292,17 @@ void ge_ce_near_clip(PPCRegister& r11) {
 // Frigate ocean wherever the low camera's view ray hits it within five units.
 void ge_ce_near_clip_projection(PPCRegister& f3) { f3.f64 = 2.0; }
 
+// Builds a projection matrix (r3 matrix, f1 field of view, f2 aspect, f3 near,
+// f4 far). The native renderer needs the near and far distances to keep exact
+// depth (g_reversed_z in ge_native_gpu.cpp).
+namespace ge { double g_projection_near = 0.0, g_projection_far = 0.0; }
+extern "C" REX_FUNC(__imp__sub_8238B530);
+extern "C" REX_FUNC(sub_8238B530) {
+  ge::g_projection_near = ctx.f3.f64;
+  ge::g_projection_far = ctx.f4.f64;
+  __imp__sub_8238B530(ctx, base);
+}
+
 // remove_original_graphics_mode_blur @0x82188E70: CE NOOPs `bne cr6,+0x19C` so
 // the blur path is never taken. Branch-replace -> always fall through.
 //   jump_on_true  = 0x8218900C (original target, never taken)
@@ -7859,6 +8368,25 @@ bool SpectateHideView(uint8_t* base, uint32_t player, bool hidden);
 void SpectateTurnEnd(uint8_t* base);
 int SpectateShownPlayer(uint8_t* base);
 }  // namespace ge::coop
+namespace {
+void hidden_consts_keep(uint8_t* base) {
+  const uint32_t dev = LD32(base, kGuestDevicePtr);
+  if (dev == 0) return;
+  std::memcpy(g_hidden_consts, base + dev + kDevConstBegin, sizeof(g_hidden_consts));
+  g_hidden_consts_dev = dev;
+}
+void hidden_consts_restore(uint8_t* base) {
+  if (g_hidden_consts_dev != 0 && LD32(base, kGuestDevicePtr) == g_hidden_consts_dev)
+    std::memcpy(base + g_hidden_consts_dev + kDevConstBegin, g_hidden_consts, sizeof(g_hidden_consts));
+  g_hidden_consts_dev = 0;
+}
+// The end of one player's turn in the loop that draws fading bodies (sub_820C9B40 below).
+void ge_fade_turn_end(uint8_t* base) {
+  ge::g_hidden_view = false;
+  hidden_consts_restore(base);
+  ge::coop::SpectateTurnEnd(base);
+}
+}  // namespace
 void ge_view_turn_begin() {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   const uint32_t player = LD32(base, 0x82F1FAACu);  // current player
@@ -7867,13 +8395,7 @@ void ge_view_turn_begin() {
   if (base[GE_NET_FLAG] != 0 && player != 0)
     ge::g_hidden_view = ge::coop::SpectateHideView(base, player, ge::g_hidden_view);
   g_hidden_consts_dev = 0;
-  if (ge::g_hidden_view && REXCVAR_GET(ge_lan_keep_hidden_consts)) {
-    const uint32_t dev = LD32(base, kGuestDevicePtr);
-    if (dev != 0) {
-      std::memcpy(g_hidden_consts, base + dev + kDevConstBegin, sizeof(g_hidden_consts));
-      g_hidden_consts_dev = dev;
-    }
-  }
+  if (ge::g_hidden_view && REXCVAR_GET(ge_lan_keep_hidden_consts)) hidden_consts_keep(base);
   if (g_test_die && player != 0 && static_cast<int32_t>(LD32(base, player + 8528u)) == 0 &&
       LD32(base, player + 480u) == 0) {  // test only: health 0, then the game's death routine
     g_test_die = false;
@@ -7936,12 +8458,44 @@ void ge_view_turn_begin() {
   }
 }
 void ge_view_turn_end() {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  ge::names::Capture(*ctx, base);  // Teammate Names: where the heads are in this view
   ge::g_hidden_view = false;
-  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
-  if (g_hidden_consts_dev != 0 && LD32(base, kGuestDevicePtr) == g_hidden_consts_dev)
-    std::memcpy(base + g_hidden_consts_dev + kDevConstBegin, g_hidden_consts, sizeof(g_hidden_consts));
-  g_hidden_consts_dev = 0;
+  if (g_hands_view_fov > 0.0) {  // Weapon FOV: the view's own again (ge_wide_watch_hands)
+    const PPCContext saved = *ctx;
+    ctx->f1.f64 = g_hands_view_fov;
+    g_hands_view_fov = 0.0;
+    sub_8210E310(*ctx, base);  // the FOV, for the crosshair and culling maths
+    sub_8210DF98(*ctx, base);  // the picture's projection
+    *ctx = saved;
+  }
+  hidden_consts_restore(base);
   if (base[GE_NET_FLAG] != 0) ge::coop::SpectateTurnEnd(base);
+}
+
+// Fading bodies and objects (alpha below 255) are drawn before the scene
+// (sub_82188B48), once for every player's view, into a picture that is laid over the
+// scene later. A teammate's view is off screen there too (see ge_view_turn_begin):
+// without the mark the native renderer drew his fading bodies, from his camera, over
+// this PC's walls, trees and smoke. Its loop picks the player at 0x82188B78; its last
+// call (sub_82099FC0) copies the picture and its depth.
+REXCVAR_DEFINE_BOOL(ge_lan_hide_fades, true, "Debug",
+                    "Network matches: other players' views draw no fading bodies into this PC's picture");
+extern "C" REX_FUNC(__imp__sub_820C9B40);
+extern "C" REX_FUNC(sub_820C9B40) {
+  const uint32_t from = static_cast<uint32_t>(ctx.lr);
+  __imp__sub_820C9B40(ctx, base);
+  if (from != 0x82188B7Cu || base[GE_NET_FLAG] == 0 || !REXCVAR_GET(ge_lan_hide_fades)) return;
+  ge_fade_turn_end(base);
+  const uint32_t player = LD32(base, 0x82F1FAACu);
+  ge::g_hidden_view = ge::coop::SpectateHideView(
+      base, player, player != 0 && static_cast<int32_t>(LD32(base, player + 8528u)) == -1);
+  if (ge::g_hidden_view && REXCVAR_GET(ge_lan_keep_hidden_consts)) hidden_consts_keep(base);
+}
+extern "C" REX_FUNC(__imp__sub_82099FC0);
+extern "C" REX_FUNC(sub_82099FC0) {
+  if (base[GE_NET_FLAG] != 0) ge_fade_turn_end(base);
+  __imp__sub_82099FC0(ctx, base);
 }
 
 // After the scene loop (0x8209EE08: sub_82099CD0 / sub_821974B8) and after the
@@ -7953,6 +8507,7 @@ void ge_view_turn_end() {
 // In a network match the pass is given this PC's own player instead, as
 // sub_820C9B40 would select it. Local games are untouched.
 void ge_lan_effects_player() {
+  ge::names::SceneDone();
   PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
   if (base[GE_NET_FLAG] == 0) return;
   const uint32_t current = LD32(base, 0x82F1FAACu);
@@ -8532,6 +9087,18 @@ void knob_texture(uint8_t* p, uint32_t bytes) {
   }
 }
 
+}  // namespace
+void ge::made::SmoothControlFloor(uint8_t* tiled, size_t bytes) {
+  for (size_t page = 0; page + 0x1000 <= bytes; page += 0x1000) {
+    uint8_t* const p = tiled + page;
+    if (ge_control_floor_blocks(p, p + 0x1000) < kControlFloorPage) continue;
+    for (size_t i = 0; i < 0x1000; i += 8)
+      if (std::memcmp(p + i, kControlFloorDither, 8) == 0) std::memcpy(p + i, kControlFloorFlat, 8);
+  }
+}
+void ge::made::LiftWatchKnob(uint8_t* tiled, size_t bytes) { knob_texture(tiled, static_cast<uint32_t>(bytes)); }
+namespace {
+
 void ge_watch_knob_blend(uint8_t* base, uint32_t rg, uint32_t block, uint32_t end) {
   uint32_t bones = 0, prim = 0, stop = 0;
   bool material = false;
@@ -8602,6 +9169,69 @@ void ge_watch_knob_blend(uint8_t* base, uint32_t rg, uint32_t block, uint32_t en
   REXKRNL_INFO("GEKNOB classic watch knobs drawn without their black squares");
 }
 
+// Classic watch arm, the line in Bond's skin beside the pause watch (issue #64).
+// The arm and the hand have a picture each, photographs from different sides, and
+// they meet in a ring round the wrist just clear of the watch. Their colours match
+// at the ring's corners only, so close up it shows as a line. The three corners the
+// pause view can see move 80 units up the arm, under the watch, straight on from the
+// hand's faces and picture, so what shows of the hand stays as it was. (Up the arm's
+// own faces the skin would rise out over the watch's edge: the wrist is narrowest at
+// the ring.) Every copy of a corner moves, one for each face and picture. Checked at
+// each draw, so an arm that was loaded again gets it too.
+REXCVAR_DEFINE_BOOL(ge_fix_watch_arm_seam, true, "Video",
+                    "Classic pause watch: no line in the skin beside the watch (the join is moved under the watch)");
+
+void ge_watch_arm_seam(uint8_t* base, uint32_t start, uint32_t end) {
+  constexpr uint32_t kStride = 32, kUv = 24, kBytes = 110944;  // vertices: position, bones, normal, uv, colour
+  constexpr uint32_t kProbe = 1030;                            // a copy of the middle corner
+  struct Corner { float at[3], to[3], uv[2][2], uv_to[2][2]; };  // uv: on the arm's picture, on the hand's
+  static constexpr Corner kCorners[] = {
+      {{1283.9f, -515.1f, 120.9f}, {1256.3f, -435.0f, 109.1f},
+       {{0.4397f, 0.4390f}, {0.1168f, 0.4543f}}, {{0.4125f, 0.4541f}, {0.0538f, 0.4820f}}},
+      {{1308.5f, -513.0f, 14.8f}, {1294.4f, -435.0f, 14.8f},
+       {{0.4470f, 0.5736f}, {0.1289f, 0.6255f}}, {{0.4200f, 0.5789f}, {0.0680f, 0.6300f}}},
+      {{1283.9f, -515.1f, -91.2f}, {1259.7f, -435.0f, -91.2f},
+       {{0.4574f, 0.7076f}, {0.1411f, 0.7966f}}, {{0.4299f, 0.7167f}, {0.0762f, 0.7760f}}},
+  };
+  if (!REXCVAR_GET(ge_fix_watch_arm_seam)) return;
+  uint32_t vbd = 0;
+  for (uint32_t p = start; p + 12 <= end && !vbd;) {
+    const uint32_t size = LD32(base, p) >> 16;
+    if (size < 4 || base[p + 3] != 0) return;
+    if (base[p + 2] == 0x2E && size >= 12) vbd = LD32(base, p + 8);
+    p += size;
+  }
+  if (!vbd || LD32(base, vbd) != kStride || (LD32(base, vbd + 12) & ~3u) != kBytes) return;
+  uint32_t vb = LD32(base, vbd + 8) & ~3u;
+  if (vb >= 0xE0000000u) vb += ge::E0HostOffset();
+  auto at = [&](uint32_t v, const Corner& c) {
+    for (uint32_t k = 0; k < 3; ++k)
+      if (std::fabs(LDF32(base, vb + v * kStride + 4 * k) - c.at[k]) > 0.1f) return false;
+    return true;
+  };
+  if (!at(kProbe, kCorners[1])) return;  // done already, or not the arm we know
+  constexpr float kUvUnit = 8192.0f;
+  int moved = 0;
+  for (uint32_t v = 0; v < kBytes / kStride; ++v) {
+    for (const Corner& c : kCorners) {
+      if (!at(v, c)) continue;
+      const uint32_t a = vb + v * kStride;
+      for (uint32_t k = 0; k < 3; ++k) STF32(base, a + 4 * k, c.to[k]);
+      float uv[2];
+      for (uint32_t k = 0; k < 2; ++k) uv[k] = static_cast<int16_t>(LD16(base, a + kUv + 2 * k)) / kUvUnit;
+      for (uint32_t i = 0; i < 2; ++i) {
+        if (std::fabs(uv[0] - c.uv[i][0]) > 0.002f || std::fabs(uv[1] - c.uv[i][1]) > 0.002f) continue;
+        for (uint32_t k = 0; k < 2; ++k)
+          ST16(base, a + kUv + 2 * k, static_cast<uint16_t>(std::lround(c.uv_to[i][k] * kUvUnit)));
+        break;
+      }
+      ++moved;
+      break;
+    }
+  }
+  REXKRNL_INFO("GECUFF classic arm: the join in the skin moved under the watch ({} vertices)", moved);
+}
+
 void ge_select_cuff(uint8_t* base, uint32_t res, bool remastered) {
   static std::unordered_map<uint32_t, CuffArm> arms;
   const uint32_t player = LD32(base, kCurrentPlayer);
@@ -8613,6 +9243,7 @@ void ge_select_cuff(uint8_t* base, uint32_t res, bool remastered) {
   const uint32_t start = hdr ? LD32(base, hdr) : 0;
   const uint32_t end = hdr ? LD32(base, hdr + 4) : 0;
   if (!start || end <= start || end - start > 0x10000) return;
+  if (!remastered) ge_watch_arm_seam(base, start, end);
   CuffArm& arm = arms[res];
   if (arm.stream != start) {  // first draw, or the model was loaded again
     arm = CuffArm{};

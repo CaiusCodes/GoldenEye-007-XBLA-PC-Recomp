@@ -18,6 +18,7 @@
 
 #include "../../src/ge_fw_ports.h"
 #include "resource.h"
+#include "config_line.h"
 #include "stfs.h"
 
 namespace ge {
@@ -639,12 +640,8 @@ bool SetUserDataLocation(Paths& p, const fs::path& folder, const AskSaves& ask, 
     DeleteFileW(p.userdata_pointer.c_str());
   } else {
     const std::string line = Narrow(target.wstring()) + "\r\n";
-    HANDLE out = CreateFileW(p.userdata_pointer.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-                             nullptr);
-    DWORD written = 0;
-    const bool ok = out != INVALID_HANDLE_VALUE && WriteFile(out, line.data(), DWORD(line.size()), &written, nullptr) &&
-                    written == line.size();
-    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+    // Written beside it and then put in place: a full disk leaves the old one as it was.
+    const bool ok = WriteAll(p.userdata_pointer, line);
     if (!ok) return *message = L"Could not record the saves folder in resources (is the folder read-only?).", false;
   }
   const fs::path from = p.userdata;
@@ -1224,15 +1221,9 @@ bool ReadConfig(const Paths& p, const std::string& key, std::string* value) {
   std::string text;
   if (!ReadAll(p.config, &text)) return false;
   for (const std::string& line : SplitLines(text)) {
-    size_t i = line.find_first_not_of(" \t");
-    if (i == std::string::npos || line.compare(i, key.size(), key) != 0) continue;
-    size_t j = line.find_first_not_of(" \t", i + key.size());
-    if (j == std::string::npos || line[j] != '=') continue;
-    std::string v = line.substr(j + 1);
-    v.erase(0, v.find_first_not_of(" \t"));
-    while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
-    if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
-    *value = v;
+    ConfigLine parsed;
+    if (!ParseConfigLine(line, key, &parsed)) continue;
+    *value = parsed.value;
     return true;
   }
   return false;
@@ -1249,11 +1240,9 @@ bool WriteConfig(const Paths& p, const std::string& key, const std::string& valu
   std::vector<std::string> lines = SplitLines(text);
   bool found = false;
   for (std::string& line : lines) {
-    size_t i = line.find_first_not_of(" \t");
-    if (i == std::string::npos || line.compare(i, key.size(), key) != 0) continue;
-    size_t j = line.find_first_not_of(" \t", i + key.size());
-    if (j == std::string::npos || line[j] != '=') continue;
-    line = key + " = " + value;
+    ConfigLine parsed;
+    if (!ParseConfigLine(line, key, &parsed)) continue;
+    line = key + " = " + value + (parsed.comment.empty() ? "" : "  " + parsed.comment);
     found = true;
   }
   if (!found) lines.push_back(key + " = " + value);

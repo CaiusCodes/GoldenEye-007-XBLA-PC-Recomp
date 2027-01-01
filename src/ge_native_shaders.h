@@ -35,6 +35,16 @@ void Request(uint64_t hash, std::vector<uint8_t> container);
 // finished with the cache files written (false: none queued, or it failed).
 bool Wait(uint64_t hash);
 
+// Reads a shader's compiled code from the cache; cb_bytes (the most it may be)
+// becomes the constant-buffer bytes it reads. False when it is not there or its
+// file is damaged: Request then translates it again.
+bool ReadCached(uint64_t hash, bool vertex, std::vector<uint8_t>& code, uint32_t& cb_bytes);
+
+// No pipeline could be made with this shader. A file from before the checksums
+// may be damaged in a way its sizes don't show: it is removed, once, so that the
+// next start translates it again.
+void Refused(uint64_t hash, bool vertex);
+
 // Compiles HLSL to DXIL with DXC for `profile` (e.g. L"cs_6_0"): the
 // renderer's own small passes. False (with `errors`) if DXC is missing.
 bool CompileDxil(const std::string& source, const wchar_t* profile, std::vector<uint8_t>& dxil, std::string& errors);

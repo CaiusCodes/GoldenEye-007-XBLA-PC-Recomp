@@ -228,7 +228,7 @@ def chr_num(x, num):
 
 
 KIA = 0x82F60FD4  # "a Bond was killed" (the debrief's KILLED IN ACTION)
-PDATA = 0x82F1FAB0  # the players' statistics, 112 bytes each: +0 shots, +4.. hits, +28 kills
+PDATA = 0x830CC900  # the players' statistics, 112 bytes each: +0 shots, +4.. hits, +28 kills
 
 
 def compare(P, what=''):

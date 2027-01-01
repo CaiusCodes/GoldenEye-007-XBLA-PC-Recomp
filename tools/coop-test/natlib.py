@@ -12,7 +12,7 @@ def chrs(x, body=None):
 def find_body(x, body):
     l=chrs(x, body); return l[0] if l else None
 def bpos(x,i):
-    p=x.u32(0x82F1FA98+4*i); pr=x.u32(p+428); return (x.f32(pr+12),x.f32(pr+16),x.f32(pr+20))
+    p=x.u32(0x830CC800+4*i); pr=x.u32(p+428); return (x.f32(pr+12),x.f32(pr+16),x.f32(pr+20))
 def d2(a,b): return math.hypot(a[0]-b[0],a[2]-b[2])
 def watch(h, g, body, secs, tag, step=1.0):
     t0=time.time(); last=None

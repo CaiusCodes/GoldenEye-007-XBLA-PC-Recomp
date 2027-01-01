@@ -102,7 +102,10 @@ Help & Options on the main menu holds the PC settings:
   Display            windowed or fullscreen, window size (up to 3840x2160),
                      screen ratio (4:3, 16:9, 21:9 or 32:9; the window
                      sizes offered follow it), Screen Letterbox, V-Sync,
-                     Frame Rate and the FPS counter.
+                     Frame Rate, Weapon FOV and the FPS counter.
+                     Weapon FOV (60 to 80, 60 by default) draws the gun
+                     and hands smaller and further away; the level, the
+                     crosshair and where shots go stay the same.
                      Frame Rate (Experimental, new renderer, 60 by
                      default): 90 to 240, Unlimited or your screen's
                      refresh rate. The game itself still runs at 60; above
@@ -119,24 +122,64 @@ Help & Options on the main menu holds the PC settings:
                      graphics card and restart the game when you leave the
                      page), upscaling (FSR or off), texture filtering and
                      anti-aliasing (4x by default with the new renderer)
+    Texture Packs      what Toggle Graphics switches between: Graphics 1
+                       (Remastered at first) and Graphics 2 (Classic at
+                       first), each of which can be a texture pack from
+                       resources\texture-packs. To make a pack, Dump All
+                       Textures saves every texture of the looks chosen in
+                       Graphics 1 and 2 (a few seconds); Dump Textures: While
+                       you play saves only the ones you see (READ ME.txt in
+                       the pack folder explains how). New renderer only
   Audio              music volume and sound effects volume, Speakers
                      (Surround, Stereo or Mono), Bass in Stereo (adds the
-                     bass channel to stereo and mono sound) and Mute in
-                     Background (no sound while you are in another window)
-  Gameplay           Centre Dot (a small dot at the centre of the screen
-                     when not aiming), the game's aiming crosshair, ammo
+                     bass channel to stereo and mono sound), Mute in
+                     Background (no sound while you are in another window),
+                     Custom Music (off at first: your own files in place of
+                     the game's tracks) and Music Folder (opens
+                     resources\music; READ ME.txt there lists the file
+                     names, such as Dam.mp3)
+  Gameplay           Crosshair (a dot, cross or circle where your shots go
+                     when not aiming, with its own page for the colour,
+                     size, thickness and dark outline; it was Centre Dot in
+                     older versions), the game's aiming crosshair, ammo
                      counter, aiming border and camera roll, Camera Bob
                      (turn off the head bob while walking), Weapon Sway,
                      Hold to Crouch (crouch only while the key or button is
-                     held; one setting for keyboard and controller) and
+                     held; one setting for keyboard and controller),
                      Faster Pause (raises and lowers the watch faster; off
-                     is the original speed).
+                     is the original speed), Faster Forward Run (straight
+                     ahead is as fast as running diagonally; off is the
+                     original speed, and it does nothing in matches) and
+                     Skip Intro (the game starts on the main menu, without
+                     the logos and the gun barrel).
                      Weapon Sway on (the original feel) lets the gun drift
                      as you turn, and shots go where it points, not always
                      to the centre of the screen; off keeps both centred
                      when not aiming. One setting for mouse and controller.
+  Speedrun           a timer in the top right corner of solo missions (off
+                     by default), alone or with your best time and the
+                     cheat's target time. Your best time for every mission
+                     and difficulty is kept to the hundredth, with a list of
+                     recent times. Full Run times all 18 missions from Dam
+                     to Cradle in order, with a split for each, against your
+                     best run or your best missions. Starting Dam always
+                     begins a new run; after that the time of failed and
+                     restarted attempts counts too. A run lasts until you
+                     close the game, and is kept once Cradle is done. Real
+                     time is shown as well. The clock is the mission report's: it
+                     stops while the watch is up. Times with cheats on, in 007
+                     mode or with the debug menu are not bests, and bests
+                     with Faster Forward Run are kept apart. Times are kept
+                     even while the timer is off, and Best Times also shows
+                     those of your game save (whole seconds). They are in
+                     speedrun-times.txt and speedrun-history.txt beside your
+                     saves; Reset All Times sets them aside as -old files (one
+                     set: the next reset replaces it)
   LAN Play           the player name, LAN Address (which network LAN play
-                     uses) and this PC's address (see MULTIPLAYER)
+                     uses), this PC's address (see MULTIPLAYER) and Teammate
+                     Names (in co-op missions, a teammate's name over
+                     their head while your crosshair is on them; off by
+                     default)
   Check for Updates  asks GitHub for a newer version (see UPDATING)
   Run Setup Again    closes the game and opens setup; asks first
 
@@ -175,8 +218,11 @@ match settings page. For more than 4, every player needs 0.9.10 or later.
 Co-op missions (Experimental): two to four players can play the solo
 missions together, each on their own PC. The host selects Scenario on the
 match settings page, chooses "Co-op Campaign (Experimental)" at the bottom
-of the list, then picks the mission, difficulty, respawns and shared or
-separate pickups. Every player needs the same version. Please report what
+of the list. In the lobby that opens, the host picks the mission, difficulty,
+respawns, shared or separate pickups and Friendly Fire; the others press
+READY, and START (bottom right) works once everybody is ready. After a
+mission everybody comes back there. During a mission, Back (Tab on the
+keyboard) shows each player's guard kills and deaths. Every player needs the same version. Please report what
 goes wrong, with the log from each PC.
 
 Still no matches?
@@ -214,6 +260,9 @@ Everything stays inside the extracted "GoldenEye 007" folder:
     assets\                   Game data imported from your package
     userdata\                 Saves, caches and ge.toml (display, audio and
                               control settings)
+    music\                    Your own music files (none come with the game)
+    texture-packs\            Your texture packs (none come with the game)
+    texture-dump\             What Dump Textures and Dump All Textures saved
 
 Paths are relative, so the folder can be moved or copied anywhere (a USB
 drive works too). To back up your progress, copy resources\userdata.

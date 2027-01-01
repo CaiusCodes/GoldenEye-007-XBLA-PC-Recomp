@@ -66,6 +66,8 @@ bool NativeRendererCanStart();  // false: no graphics API it needs starts here (
 // open its setup window and end the game.
 std::wstring LauncherPath();
 void RunSetupAgain();
+// Removes what an update left behind (the old launcher; ge_native_menu.cpp).
+void CleanUpAfterUpdate();
 // The renderer this run uses (changing it restarts; ge_native_menu.cpp).
 void SetActiveRenderer(bool native);
 bool NativeRendererActive();
@@ -84,6 +86,7 @@ void SetWindowSizeHandler(std::function<void(int, int)> handler);
 // ge_hooks.cpp.
 void InitMouseLook();
 bool MigrateKeymap();  // ge_hooks.cpp: true when saved action keys were reset
+bool MigrateCenterDot();  // ge_hooks.cpp: true when Centre Dot became the Crosshair setting
 // Suppress mouse-look while the pause menu is open (cursor is needed for the
 // menu, and motion shouldn't turn into look). Implemented in ge_hooks.cpp.
 void SetMouselookSuppressed(bool suppressed);
@@ -95,6 +98,7 @@ void SetPointerVisibleHandler(std::function<void(bool)> handler);
 // config, and save-and-restart for settings read at startup.
 void SetNativeMenuCallbacks(std::function<void(bool)> fullscreen, std::function<void()> persist,
                             std::function<void()> restart);
+void FinishSaving();  // waits for a save the menus asked for (ge_native_menu.cpp)
 }
 
 
@@ -211,6 +215,7 @@ class GeApp : public rex::ReXApp {
   // OnCreateDialogs hands it to the GPU plugin before the emulated GPU starts.
   void OnPreSetup(rex::RuntimeConfig& config) override {
     ge::InstallCrashLog();
+    ge::CleanUpAfterUpdate();
     // ge.toml could not be read in full (a hand edit gone wrong, a damaged
     // file): say so, and save what was read so the next start is clean.
     if (const std::string problem = rex::cvar::ConfigProblem(); !problem.empty()) {
@@ -394,6 +399,7 @@ class GeApp : public rex::ReXApp {
     // stays hidden except while the PC menu is open.
     if (window()) window()->SetCursorVisibility(rex::ui::Window::CursorVisibility::kHidden);
     if (ge::MigrateKeymap()) PersistConfig();
+    if (ge::MigrateCenterDot()) PersistConfig();
     // Windowed size chosen on the Display page. The SDK's own
     // window_width/height stay 1280x720: it also uses them as the guest video
     // mode, which must not change.
@@ -419,6 +425,12 @@ class GeApp : public rex::ReXApp {
   void OnGuestThreadExit(rex::system::XThread* thread) override {
     (void)thread;
     ge::ExitGame("closing (Exit Game)");
+  }
+
+  // The close button ends the process: settings changed just before it are written first.
+  bool OnWindowCloseRequested() override {
+    ge::FinishSaving();
+    return true;
   }
 
   // Tear down the menu, overlay and keybind before the drawer is destroyed.

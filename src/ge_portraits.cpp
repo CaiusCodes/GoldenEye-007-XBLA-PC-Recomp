@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "ge_init.h"
+#include "ge_texture_made.h"
 
 #include <rex/filesystem.h>
 #include <rex/logging.h>
@@ -159,6 +160,12 @@ std::vector<uint8_t> LoadPicture(const std::filesystem::path& path) {
 }
 #endif
 
+// Game\resources\portraits (beside the exe in older layouts).
+std::filesystem::path PicturesFolder() {
+  const std::filesystem::path dir = rex::filesystem::GetExecutableFolder() / "resources" / "portraits";
+  return std::filesystem::is_directory(dir) ? dir : rex::filesystem::GetExecutableFolder() / "portraits";
+}
+
 // Byte offset of texel (x, y) in a tiled 32-bit Xenos texture (width aligned to 32).
 uint32_t TiledOffset(uint32_t x, uint32_t y, uint32_t width) {
   const uint32_t log_bpp = 2;
@@ -215,9 +222,7 @@ void ge_portraits_load(PPCRegister& r30) {
     std::memset(base + g_slots, 0, kOurSlotCount * 16);
   }
   RefreshOurTable(base);
-  // Game\resources\portraits (beside the exe in older layouts).
-  std::filesystem::path dir = rex::filesystem::GetExecutableFolder() / "resources" / "portraits";
-  if (!std::filesystem::is_directory(dir)) dir = rex::filesystem::GetExecutableFolder() / "portraits";
+  const std::filesystem::path dir = PicturesFolder();
   uint32_t next = kGameSlotCount;
   int loaded = 0;
   for (const Pic& pic : kPics) {
@@ -249,6 +254,14 @@ void ge_portraits_load(PPCRegister& r30) {
 }
 
 namespace ge {
+std::vector<std::vector<uint8_t>> made::Portraits() {
+  std::vector<std::vector<uint8_t>> out;
+  const std::filesystem::path dir = PicturesFolder();
+  for (const Pic& pic : kPics)
+    if (std::vector<uint8_t> rgba = LoadPicture(dir / (std::string(pic.file) + ".png")); !rgba.empty()) out.push_back(std::move(rgba));
+  return out;
+}
+
 // After the Community Edition data patches (they write the character list on
 // the first controller poll, which can come after the pictures were loaded).
 void ApplyPortraitTable(uint8_t* base) { AssignPictures(base); }

@@ -989,6 +989,13 @@ address = 0x820BA454
 name = "ge_hold_crouch_input"
 registers = ["r15", "r20", "r21", "r28"]
 after_instruction = false
+# Faster Forward Run (ge_fast_forward_run, issue #60): the same input code has just
+# stored Bond's forward speed (r11 = its address, r10 = the player).
+[[midasm_hook]]
+address = 0x820BAF90
+name = "ge_fast_forward_run_speed"
+registers = ["r10", "r11"]
+after_instruction = true
 # Faster Pause (issue #37): the speed factor of Bond's watch arm (0x82424198,
 # 1.0, 1.1 times faster each time up to 1.7), where the game has just read it to
 # move the arm, the view and the watch (ge_fast_pause_speed in ge_hooks.cpp).

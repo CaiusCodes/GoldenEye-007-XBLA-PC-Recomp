@@ -13,7 +13,7 @@ def left(want=0x82D54848):
         while k >= 0: v.append(b[k + 9]); k = b.find(want.to_bytes(4, 'big'), k + 1)
         out.append(v)
     return out
-def stats(): return [[x.u32(0x82F1FAB0 + 112 * i + 108) for i in (0, 1)] for x in T.x]
+def stats(): return [[x.u32(0x830CC900 + 112 * i + 108) for i in (0, 1)] for x in T.x]
 if 'valentin' in sys.argv:  # first Valentin, for the longer clock
     vp = T.chr(31)[2]; warp(g, pads_near(h, vp[0], vp[2], 150, 600)[0][1], face=(vp[0], vp[2]))
     T.say('Valentin done', T.wait(lambda: T.flags()[0] & 0x20000, 60)); LIMIT = 365

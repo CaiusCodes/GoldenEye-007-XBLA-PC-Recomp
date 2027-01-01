@@ -12,8 +12,8 @@ cs = [attach(M + f, find_pid(M + f)) for f in ('COOPA', 'COOPB', 'COOPC', 'COOPD
 
 
 def err(g, me, other):
-    gp = g.u32(0x82F1FA98 + 4 * me)
-    op = g.u32(0x82F1FA98 + 4 * other)
+    gp = g.u32(0x830CC800 + 4 * me)
+    op = g.u32(0x830CC800 + 4 * other)
     x, y, z = bondpos(g, gp)
     ox, oy, oz = bondpos(g, op)
     lx, lz = look(g, gp)
